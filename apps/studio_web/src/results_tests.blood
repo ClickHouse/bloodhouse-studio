@@ -1,0 +1,204 @@
+namespace studio_web
+
+/// The page and the worker's session joined directly, with queries answered by the test.
+priv struct Rig {
+    app: studio_ui.StudioApp
+    web: WebResults
+    session: result_session.Session
+    /// Requests the worker sent to the server, by result ID.
+    fetches: Vec<result_session.Event>
+    texts: Vec<str>
+}
+
+priv fn Rig.new() -> Rig needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/r")?
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.tracks_runs = true
+    Rig { app, web: WebResults {}, session: result_session.Session.new("/r", "page", 100_000_000u64), fetches: [], texts: [] }
+}
+
+/// Passes messages both ways until nothing is left to say.
+priv fn Rig.pump(mut r: Rig) needs { std.sys.Fs } {
+    for _round in 0u64..10u64 {
+        take_result_actions(mut r.app, mut r.web)
+        sync_results(mut r.app, mut r.web)
+        while r.web.next_command() is .Some(json) {
+            let cmd: result_session.Command = std.json.decode<result_session.Command>(json) catch {
+                std.json.Bad { .. } => return
+            }
+            r.session.command(cmd, r.app.clock_ms)
+        }
+        while r.session.work(r.app.clock_ms) {}
+        for ev in r.session.take_events() {
+            if ev.kind == "fetch" || ev.kind == "abort" {
+                r.fetches.push(ev.clone())
+            } else if ev.kind == "text" {
+                r.texts.push(ev.text.clone())
+                apply_result_text(mut r.app, mut r.web, ev, ev.text.clone())
+            } else {
+                apply_result_event(mut r.app, mut r.web, ev.clone())
+            }
+        }
+    }
+}
+
+priv fn Rig.run(mut r: Rig, sql: str) needs { std.sys.Fs } {
+    r.app.set_sql(sql)
+    r.app.dispatch(studio_ui.Msg.RunQuery)
+    r.pump()
+}
+
+priv fn Rig.tab(r: Rig) -> studio_ui.QueryTab {
+    r.app.active_tab_view()
+}
+
+priv fn numbers(from: u64, to: u64) -> Vec<u8> {
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in from..to {
+        rows.push([domain.CellValue.Int64(i.to_i64())])
+    }
+    result_store.encode_rows([result_view.column_tag(0u64, domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false })], rows) catch {
+        _ => []
+    }
+}
+
+priv fn Rig.answer(mut r: Rig, id: u64, rows: u64) needs { std.sys.Fs } {
+    let _more: bool = r.session.chunk(id, numbers(0u64, rows).view_of(), r.app.clock_ms)
+    r.session.finished(id, 200u32, "", r.app.clock_ms)
+    r.pump()
+}
+
+test "running a query shows its first page, and paging loads the rest" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        assert r.fetches.len() == 1u64
+        assert r.fetches[0].request is .Some(q) && q.sql == "SELECT n FROM t"
+        assert r.tab().is_running()
+        r.answer(1u64, 120u64)
+        assert !r.tab().is_running()
+        let res: domain.QueryResult = r.tab().result ?? domain.QueryResult { columns: [], rows: [], row_count: 0u64 }
+        assert res.row_count == 120u64 && res.rows.len() == 50u64 && res.columns[0].name == "n"
+
+        r.app.dispatch(studio_ui.Msg.NextPage)
+        r.app.dispatch(studio_ui.Msg.NextPage)
+        // The old page stays until the new one is here.
+        assert r.tab().result is .Some(before) && before.rows[0] == [domain.CellValue.Int64(0i64)]
+        r.pump()
+        assert r.tab().result is .Some(after) && after.rows.len() == 20u64 && after.rows[19] == [domain.CellValue.Int64(119i64)]
+    }
+}
+
+test "placeholders replace the previous page only when the next one is slow" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.answer(1u64, 120u64)
+        r.app.tick(5_000u64)
+        r.app.dispatch(studio_ui.Msg.NextPage)
+        sync_results(mut r.app, mut r.web)
+        assert !r.tab().page_is_late(5_050u64) && r.app.needs_tick()
+        assert r.tab().page_is_late(5_100u64)
+        r.pump()
+        assert !r.tab().page_is_late(9_000u64)
+    }
+}
+
+test "cancelling before any rows ends at once, and running again replaces and deletes the old result" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.app.dispatch(studio_ui.Msg.CancelRun)
+        take_result_actions(mut r.app, mut r.web)
+        assert !r.tab().is_running()
+        r.pump()
+        assert r.fetches[1].kind == "abort"
+
+        r.app.tick(1_000u64)
+        r.run("SELECT n FROM t")
+        r.answer(2u64, 10u64)
+        assert std.sys.Fs.exists("/r/result-2.arrow")?
+        r.app.tick(5_000u64)
+        r.run("SELECT n FROM t")
+        // Still on screen while the new query runs.
+        assert std.sys.Fs.exists("/r/result-2.arrow")? && r.tab().result.is_some()
+        r.answer(3u64, 10u64)
+        r.app.tick(9_000u64)
+        r.pump()
+        assert !std.sys.Fs.exists("/r/result-2.arrow")?
+        assert std.sys.Fs.exists("/r/result-3.arrow")?
+    }
+}
+
+test "a failed query shows the database's message and keeps the previous result" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.answer(1u64, 10u64)
+        r.app.tick(5_000u64)
+        r.run("SELECT nope")
+        r.session.finished(2u64, 404u32, "Code: 47. DB::Exception: Unknown identifier nope", 5_010u64)
+        r.pump()
+        assert r.tab().is_error && r.tab().status_text.contains("Unknown identifier nope")
+        assert r.tab().result is .Some(res) && res.row_count == 10u64
+    }
+}
+
+test "searching pages through the matches, and copy and JSON follow the search" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.answer(1u64, 200u64)
+        r.app.set_result_search("99")
+        r.pump()
+        assert r.tab().result is .Some(res) && res.rows == [[domain.CellValue.Int64(99i64)], [domain.CellValue.Int64(199i64)]]
+        r.app.dispatch(studio_ui.Msg.CopyResult)
+        r.pump()
+        assert r.texts == ["n\n99\n199"]
+        assert r.app.flash_text == "Copied 2 rows"
+        r.app.dispatch(studio_ui.Msg.SetResultTab(.Json))
+        r.pump()
+        assert r.tab().result_json == "[\n  {\n    \"n\": 99\n  },\n  {\n    \"n\": 199\n  }\n]"
+    }
+}
+
+test "losing the worker leaves the last page with a way to reload, on the same page" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.answer(1u64, 200u64)
+        r.app.dispatch(studio_ui.Msg.NextPage)
+        r.pump()
+        results_lost(mut r.app, mut r.web)
+        assert r.tab().paged is .Some(p) && p.state == .Released
+        assert r.tab().result is .Some(res) && res.rows[0] == [domain.CellValue.Int64(50i64)]
+        r.app.tick(5_000u64)
+        r.app.dispatch(studio_ui.Msg.ReloadResult)
+        r.pump()
+        r.answer(2u64, 200u64)
+        assert r.tab().row_page == 1u64
+        assert r.tab().result is .Some(again) && again.rows[0] == [domain.CellValue.Int64(50i64)]
+    }
+}
+
+test "creating a table refreshes the table list once it has worked" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.app.pending_actions = []
+        r.run("create table t (n Int8) engine = Memory")
+        assert r.app.pending_actions.is_empty()
+        r.session.finished(1u64, 200u32, "", 5u64)
+        r.pump()
+        assert r.app.pending_actions.len() == 1u64 && r.app.pending_actions[0].kind == "load_schema"
+    }
+}
+
+test "without private file storage a run explains why instead of failing silently" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.web.unavailable = true
+        r.run("SELECT 1")
+        assert r.tab().is_error && r.tab().status_text.contains("private file storage")
+        assert r.fetches.is_empty()
+    }
+}

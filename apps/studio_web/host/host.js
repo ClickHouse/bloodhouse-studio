@@ -2,6 +2,8 @@
 // Zero UI frameworks; the GPU canvas remains the main Studio surface.
 // All layout, hit-testing, SQL syntax highlighting, and state run inside studio.wasm (100% Blood).
 
+import { openResults } from "./results.js";
+
 const EV_TICK = 1;
 const EV_RESIZE = 2;
 const EV_MOVE = 3;
@@ -985,9 +987,100 @@ async function boot() {
     return false;
   }
 
+  let copyReady = null;
+  // The browser only allows copying during a click, so it is given a promise for text still being built.
+  async function copyWhenReady() {
+    copyReady?.reject(new Error("replaced"));
+    const text = new Promise((resolve, reject) => { copyReady = { resolve, reject }; });
+    text.catch(() => {});
+    try {
+      if (window.ClipboardItem && navigator.clipboard?.write) {
+        const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      } else {
+        await navigator.clipboard.writeText(await text);
+      }
+    } catch (err) {
+      if (err.message === "replaced") return;
+      const late = await text.catch(() => null);
+      if (late !== null && !copyClipboardSync(late)) writeBytes(ex.studio_set_error, "Clipboard copy blocked by browser");
+    }
+  }
+
+  let commandCap = 65536;
+  let commandPtr = alloc(commandCap);
+  function sendCommands() {
+    while (true) {
+      const len = ex.studio_results_command(handle, commandPtr, commandCap) >>> 0;
+      if (len === 0) return;
+      if (len > commandCap) {
+        ex.blood_free(commandPtr, commandCap);
+        commandCap = len;
+        commandPtr = alloc(commandCap);
+        continue;
+      }
+      results.send(new Uint8Array(ex.memory.buffer, commandPtr, len).slice());
+    }
+  }
+
+  function writeRaw(raw, fn) {
+    const size = Math.max(1, raw.length);
+    const p = alloc(size);
+    new Uint8Array(ex.memory.buffer, p, raw.length).set(raw);
+    try { return fn(p, raw.length); }
+    finally { ex.blood_free(p, size); }
+  }
+
+  let frame = 0;
+  // Draws once per frame, however many messages arrived, and keeps going while something moves.
+  function requestRender() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      render(EV_TICK, 0, 0, 0);
+      drainActions();
+    });
+  }
+
+  function setAccessToken(next) {
+    if (next === accessToken) return;
+    const had = accessToken !== "";
+    accessToken = next;
+    results.setToken(next);
+    if (had) ex.studio_results_clear(handle);
+    requestRender();
+  }
+
   function engineVariant(slug) {
     return slug === "postgres" ? "Postgres" : (slug === "clickhouse" ? "ClickHouse" : null);
   }
+
+  const results = openResults({
+    onEvent(event) {
+      writeRaw(event, (p, n) => ex.studio_results_event(handle, p, n));
+      requestRender();
+    },
+    onText(event, text) {
+      const isCopy = writeRaw(event, (p, n) => writeRaw(text, (tp, tn) => ex.studio_results_text(handle, p, n, tp, tn)));
+      if (isCopy) {
+        if (text.length) copyReady?.resolve(dec.decode(text));
+        else copyReady?.reject(new Error("empty"));
+        copyReady = null;
+      }
+      requestRender();
+    },
+    onLost() {
+      ex.studio_results_lost(handle);
+      requestRender();
+    },
+    onUnavailable() {
+      ex.studio_results_unavailable(handle);
+    },
+  });
+  const calmMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const applyMotion = () => ex.studio_set_reduced_motion(handle, calmMotion.matches ? 1 : 0);
+  calmMotion.addEventListener("change", applyMotion);
+  applyMotion();
 
   let draining = false;
   async function drainActions() {
@@ -1115,7 +1208,7 @@ async function boot() {
               } else {
                 const msg = await readErrorMessage(r, "Connection test failed");
                 if (r.status === 401 || r.status === 403) {
-                  accessToken = "";
+                  setAccessToken("");
                   tokenInput.value = "";
                 }
                 dialogCommand(11, 0, msg);
@@ -1141,94 +1234,6 @@ async function boot() {
               if (target[eng] && target[eng]["0"]) target[eng]["0"].password = "";
               act.password = "";
               fields[3].value = "";
-            }
-          } else if (act.kind === "run") {
-            const pairs = Array.isArray(act.param_pairs) && act.param_pairs.length > 0
-              ? act.param_pairs
-              : (act.param_name ? [{ name: act.param_name, value: act.param_value }] : []);
-            const view = act.view || { sort: [], filters: [], expressions: [] };
-            const hasView = (Array.isArray(view.sort) && view.sort.length > 0) ||
-              (Array.isArray(view.filters) && view.filters.length > 0) ||
-              (Array.isArray(view.expressions) && view.expressions.length > 0);
-            const t0 = performance.now();
-            let r;
-            if (hasView) {
-              const values = pairs.filter((p) => p && p.name).map(({ name, value }) => ({ name, value: value ?? "" }));
-              const params = values.map(({ name, value }) => ({
-                name,
-                ty: /^-?\d+$/.test(value) ? "Int64" : "Text",
-                required: true,
-              }));
-              r = await fetch("/api/v1/queries/execute", {
-                method: "POST",
-                headers: authHeaders({ "Content-Type": "application/json" }),
-                redirect: "error",
-                body: JSON.stringify({
-                  sql: "",
-                  params,
-                  values,
-                  expected_epoch: act.expected_epoch,
-                  connection_id: act.connection_id,
-                  view,
-                  view_columns: act.view_columns || [],
-                  saved_query_name: act.name,
-                }),
-              });
-            } else {
-              const query = pairs
-                .filter((p) => p && p.name)
-                .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(p.value ?? "")}`)
-                .join("&");
-              const qs = query ? `?${query}` : "";
-              r = await fetch(`/q/${encodeURIComponent(act.engine)}/${encodeURIComponent(act.name)}${qs}`, {
-                headers: authHeaders(),
-                redirect: "error",
-              });
-            }
-            const body = await r.text();
-            const ms = Math.max(0, Math.round(performance.now() - t0));
-            if (r.ok) {
-              if (ex.studio_set_exec_ms) ex.studio_set_exec_ms(handle, BigInt(ms));
-              writeBytes(ex.studio_ingest_result, body);
-            } else {
-              writeBytes(ex.studio_set_error, `HTTP ${r.status}: ${body}`);
-            }
-          } else if (act.kind === "run_sql") {
-            const values = act.param_pairs || [];
-            const params = values.map(({ name, value }) => ({
-              name,
-              ty: /^-?\d+$/.test(value) ? "Int64" : "Text",
-              required: true,
-            }));
-            const t0 = performance.now();
-            const r = await fetch("/api/v1/queries/execute", {
-              method: "POST",
-              headers: authHeaders({ "Content-Type": "application/json" }),
-              redirect: "error",
-              body: JSON.stringify({
-                sql: act.sql,
-                params,
-                values,
-                expected_epoch: act.expected_epoch,
-                connection_id: act.connection_id,
-                view: act.view || { sort: [], filters: [], expressions: [] },
-                view_columns: act.view_columns || [],
-              }),
-            });
-            const ms = Math.max(0, Math.round(performance.now() - t0));
-            if (r.ok) {
-              const body = await r.text();
-              if (ex.studio_set_exec_ms) ex.studio_set_exec_ms(handle, BigInt(ms));
-              writeBytes(ex.studio_ingest_result, body);
-              if (/^\s*(CREATE|DROP|ALTER|TRUNCATE|RENAME)\b/i.test(act.sql || "")) {
-                await refreshSchema();
-              }
-            } else if (r.status === 401) {
-              writeBytes(ex.studio_set_error, "Enter a valid Bloodhouse Studio access token in Connect / Services.");
-            } else if (r.status === 409) {
-              writeBytes(ex.studio_set_error, "Active connection changed. Refresh or re-select your Service.");
-            } else {
-              writeBytes(ex.studio_set_error, await readErrorMessage(r, "SQL execution failed"));
             }
           } else if (act.kind === "save") {
             const pairs = Array.isArray(act.param_pairs) ? act.param_pairs : [];
@@ -1257,6 +1262,8 @@ async function boot() {
             const body = await r.text();
             if (r.ok) writeBytes(ex.studio_ingest_saved, body);
             else writeBytes(ex.studio_set_error, `Save HTTP ${r.status}: ${body}`);
+          } else if (act.kind === "copy_when_ready") {
+            await copyWhenReady();
           } else if (act.kind === "copy" || act.kind === "copy_result_json") {
             const text = act.kind === "copy_result_json"
               ? document.getElementById("result-json")?.value : act.copy_text;
@@ -1272,7 +1279,7 @@ async function boot() {
             act.password = "";
             fields[3].value = "";
             if (err.status === 401 || err.status === 403) {
-              accessToken = "";
+              setAccessToken("");
               tokenInput.value = "";
               dialogCommand(7, 0, "Authentication required. Enter an OIDC access token with admin privileges.");
             } else {
@@ -1334,6 +1341,8 @@ async function boot() {
     syncEditors();
     syncCompletion();
     syncDialog();
+    sendCommands();
+    if (ex.studio_needs_tick(handle)) requestRender();
     window.__bloodhouse_studio = {
       renderer: renderer.name,
       viewport: `${vw}x${vh}`,
@@ -1882,7 +1891,7 @@ async function boot() {
   });
 
   testBtn.addEventListener("click", () => {
-    if (tokenInput.value.trim()) accessToken = tokenInput.value.trim();
+    if (tokenInput.value.trim()) setAccessToken(tokenInput.value.trim());
     dialogCommand(10);
     render(EV_TICK, 0, 0, 0);
     drainActions();
@@ -1890,7 +1899,7 @@ async function boot() {
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (tokenInput.value.trim()) accessToken = tokenInput.value.trim();
+    if (tokenInput.value.trim()) setAccessToken(tokenInput.value.trim());
     dialogCommand(6);
     render(EV_TICK, 0, 0, 0);
     drainActions();
@@ -1901,7 +1910,7 @@ async function boot() {
     if (!(targetEl instanceof HTMLElement)) return;
     const connBtn = targetEl.closest("button[data-connect-service]");
     if (connBtn) {
-      if (tokenInput.value.trim()) accessToken = tokenInput.value.trim();
+      if (tokenInput.value.trim()) setAccessToken(tokenInput.value.trim());
       dialogCommand(8, 0, connBtn.dataset.connectService || "");
       render(EV_TICK, 0, 0, 0);
       drainActions();
@@ -1909,7 +1918,7 @@ async function boot() {
     }
     const delBtn = targetEl.closest("button[data-delete-service]");
     if (delBtn) {
-      if (tokenInput.value.trim()) accessToken = tokenInput.value.trim();
+      if (tokenInput.value.trim()) setAccessToken(tokenInput.value.trim());
       dialogCommand(9, 0, delBtn.dataset.deleteService || "");
       render(EV_TICK, 0, 0, 0);
       drainActions();

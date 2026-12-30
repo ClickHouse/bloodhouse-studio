@@ -1,5 +1,13 @@
 namespace studio_web
 
+/// Puts rows straight into the active tab, as if they had been loaded.
+priv fn show_result(handle: u64, result: domain.QueryResult) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    sess.app.apply_result(result.clone())
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
 priv fn step_tick(handle: u64, now_ns: u64) {
     let hdr: Vec<u32> = Vec.filled(ui.web.HEADER_WORDS, 0u32)
     let ok: u32 = step_session(handle, now_ns, ui.engine.EV_TICK, 0u32, 0i32, 0i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
@@ -58,7 +66,7 @@ test "JSON pane exposes a complete read-only document independently of the layou
         rows: move rows
         row_count: 200u64
     }
-    assert ingest_result_bytes(h, std.bytes.of_str(std.json.encode(result))) == 1u32
+    show_result(h, result)
     dispatch_in_session(h, studio_ui.Msg.SetResultTab(.Json))
     step_tick(h, 1_000_000u64)
     let fields: Vec<EditField> = decode_fields(h)
@@ -787,7 +795,7 @@ test "expression filter input exposes draft only while editor is open and edits 
         rows: [[domain.CellValue.Int64(1i64)], [domain.CellValue.Int64(2i64)]]
         row_count: 2u64
     }
-    assert ingest_result_bytes(h, std.bytes.of_str(std.json.encode(result))) == 1u32
+    show_result(h, result)
     assert set_sql_bytes(h, std.bytes.of_str("SELECT 1")) == 1u32
     let saved_json: str = "{\"id\":\"q_expr\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"expr_query\",\"description\":\"\",\"sql\":\"SELECT 1\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"tester\",\"updated_at_ms\":1000,\"signature\":{\"alg\":\"ML-DSA-65\",\"key_id\":\"k1\",\"sig_hex\":\"deadbeef\"}}"
     assert ingest_saved_bytes(h, std.bytes.of_str(saved_json)) == 1u32
@@ -876,22 +884,22 @@ test "expression filter input exposes draft only while editor is open and edits 
     assert expr_mobile.key == expr.key
     assert expr_mobile.w < expr.w
 
-    // Applying the draft to a saved query queues a saved-query run action whose
-    // view JSON carries the expression filter (host routes /q vs execute by view).
+    // Applying the draft to a saved query starts it by name, with the
+    // expression filter in its view.
     dispatch_in_session(h, studio_ui.Msg.ApplyExpressionFilter)
     let action_buf: Vec<u8> = Vec.filled(262144u64, 0u8)
     let act_json: str = ""
-    let act_n: u32 = poll_action_bytes(h, mut action_buf.items.slice_mut(0, 262144u64))
+    let act_n: u32 = studio_results_command(h, mut action_buf.items.slice_mut(0, 262144u64))
     while act_n > 0u32 {
         let chunk: str = std.text.from_utf8_lossy(action_buf.view_of()[0..act_n.to_u64()])
         if chunk.contains("\"expression\":") {
             act_json = move chunk
         }
-        act_n = poll_action_bytes(h, mut action_buf.items.slice_mut(0, 262144u64))
+        act_n = studio_results_command(h, mut action_buf.items.slice_mut(0, 262144u64))
     }
     assert !act_json.is_empty()
-    assert act_json.contains("\"kind\":\"run\"")
-    assert act_json.contains("\"name\":\"expr_query\"")
+    assert act_json.contains("\"kind\":\"start\"")
+    assert act_json.contains("\"saved_query_name\":\"expr_query\"")
     assert act_json.contains("\"view\":{\"sort\":[],\"filters\":[],\"expressions\":[{\"column\":0,\"expression\":\"{{col}} > 5\"}]}")
 
     // Editor is closed after apply: field hidden and further edits rejected.

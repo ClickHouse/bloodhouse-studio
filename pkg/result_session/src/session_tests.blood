@@ -1,0 +1,211 @@
+namespace result_session
+
+/// A result with columns `id` and `name`, as the server sends it.
+priv fn sample(rows: u64) -> Vec<u8> {
+    let cells: Vec<Vec<domain.CellValue>> = []
+    for i in 0u64..rows {
+        cells.push([.Int64(i.to_i64()), .Text("name $i")])
+    }
+    encoded([
+        domain.ColumnMeta { name: "id", data_type: "Int64", nullable: false },
+        domain.ColumnMeta { name: "name", data_type: "String", nullable: false },
+    ], move cells)
+}
+
+priv fn encoded(columns: Vec<domain.ColumnMeta>, move rows: Vec<Vec<domain.CellValue>>) -> Vec<u8> {
+    let names: Vec<str> = [result_view.column_tag(i, columns[i]) for i in 0u64..columns.len()]
+    result_store.encode_rows(names, rows) catch {
+        _ => []
+    }
+}
+
+priv fn start(mut s: Session, id: u64) needs { std.sys.Fs } {
+    s.command(Command { kind: "start", id, request: .Some(QueryRequest { sql: "SELECT 1" }) }, 0u64)
+}
+
+priv fn load(mut s: Session, id: u64, rows: u64) needs { std.sys.Fs } {
+    start(mut s, id)
+    assert s.chunk(id, sample(rows).view_of(), 1u64)
+    s.finished(id, 200u32, "", 2u64)
+}
+
+priv fn of_kind(events: Vec<Event>, kind: str) -> Vec<Event> {
+    [e.clone() for e in events if e.kind == kind]
+}
+
+test "a result arriving in small pieces is described once, counted and paged" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        start(mut s, 1u64)
+        let first: Vec<Event> = s.take_events()
+        assert first.len() == 1u64 && first[0].kind == "fetch"
+        assert first[0].request is .Some(r) && r.id == "page-1"
+
+        let raw: Vec<u8> = sample(120u64)
+        let at: u64 = 0u64
+        while at < raw.len() {
+            let to: u64 = std.num.min(at + 37u64, raw.len())
+            assert s.chunk(1u64, raw.view_of()[at..to], at)
+            at = to
+        }
+        s.finished(1u64, 200u32, "", 999u64)
+        s.command(Command { kind: "page", id: 1u64, rows: [0u64, 119u64] }, 1_000u64)
+        let events: Vec<Event> = s.take_events()
+        let described: Vec<Event> = of_kind(events, "described")
+        assert described.len() == 1u64
+        assert described[0].columns[1] == domain.ColumnMeta { name: "name", data_type: "String", nullable: false }
+        let progress: Vec<Event> = of_kind(events, "progress")
+        assert progress[progress.len() - 1u64].rows == 120u64
+        assert of_kind(events, "ended")[0].state == "complete"
+        let page: Event = of_kind(events, "page")[0].clone()
+        assert page.window == [0u64, 119u64]
+        assert page.cells[1] == [domain.CellValue.Int64(119i64), .Text("name 119")]
+    }
+}
+
+test "closing a tab stops its query and deletes its file, and leaves the others" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        load(mut s, 1u64, 10u64)
+        start(mut s, 2u64)
+        assert s.chunk(2u64, sample(10u64).view_of(), 1u64)
+        let _before: Vec<Event> = s.take_events()
+        s.command(Command { kind: "live", ids: [1u64], visible: .Some(1u64) }, 5u64)
+        assert of_kind(s.take_events(), "abort")[0].id == 2u64
+        assert std.sys.Fs.exists("/r/result-1.arrow")?
+        assert !std.sys.Fs.exists("/r/result-2.arrow")?
+        assert !s.chunk(2u64, sample(1u64).view_of(), 6u64)
+    }
+}
+
+test "the database's own message is shown, and a read-only user is retried without settings" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        start(mut s, 1u64)
+        s.finished(1u64, 404u32, "Code: 60. DB::Exception: Unknown table 'nope'. (UNKNOWN_TABLE)", 1u64)
+        assert of_kind(s.take_events(), "ended")[0].detail.starts_with("Code: 60.")
+
+        start(mut s, 2u64)
+        let _started: Vec<Event> = s.take_events()
+        s.finished(2u64, 500u32, "Code: 164. DB::Exception: Cannot modify setting in readonly mode", 1u64)
+        let again: Vec<Event> = s.take_events()
+        assert again.len() == 1u64 && again[0].kind == "fetch"
+        assert again[0].request is .Some(r) && r.plain_settings
+        s.finished(2u64, 500u32, "Code: 164. DB::Exception: Cannot modify setting in readonly mode", 1u64)
+        assert of_kind(s.take_events(), "ended")[0].state == "failed"
+
+        start(mut s, 3u64)
+        s.finished(3u64, 409u32, "{\"code\":\"conflict\",\"message\":\"Active connection changed.\"}", 1u64)
+        assert of_kind(s.take_events(), "ended")[0].detail == "Active connection changed."
+    }
+}
+
+test "a dropped connection keeps the rows that arrived" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        start(mut s, 1u64)
+        let raw: Vec<u8> = sample(50u64)
+        assert s.chunk(1u64, raw.view_of()[0..raw.len() - 8u64], 1u64)
+        s.finished(1u64, 0u32, "", 2u64)
+        let events: Vec<Event> = s.take_events()
+        assert of_kind(events, "ended")[0].state == "failed"
+        s.command(Command { kind: "page", id: 1u64, rows: [49u64] }, 3u64)
+        assert of_kind(s.take_events(), "page")[0].cells.len() == 1u64
+    }
+}
+
+test "running out of room releases old results first, then stops the query" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        load(mut s, 1u64, 200u64)
+        let one: u64 = s.library.total_bytes()
+        s.library.max_total_bytes = one + one / 2u64
+        s.library.max_result_bytes = one * 4u64
+        s.command(Command { kind: "live", ids: [1u64], visible: .Some(1u64) }, 3u64)
+        s.command(Command { kind: "live", ids: [1u64], visible: .None }, 3u64)
+        load(mut s, 2u64, 200u64)
+        let events: Vec<Event> = s.take_events()
+        assert of_kind(events, "released")[0].ids == [1u64]
+        assert of_kind(events, "ended")[1].state == "complete"
+
+        s.library.max_result_bytes = 100u64
+        start(mut s, 3u64)
+        assert !s.chunk(3u64, sample(200u64).view_of(), 9u64)
+        assert of_kind(s.take_events(), "ended")[0].state == "capped"
+    }
+}
+
+test "search reports only new matches, and copy and JSON are built from the stored rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        start(mut s, 1u64)
+        assert s.chunk(1u64, sample(100u64).view_of(), 1u64)
+        s.finished(1u64, 200u32, "", 1u64)
+        let _loaded: Vec<Event> = s.take_events()
+        s.command(Command { kind: "search", id: 1u64, seq: 7u64, needle: "name 9" }, 200u64)
+        while s.work(1_000u64) {}
+        let hits: Vec<u64> = []
+        let done: bool = false
+        for e in s.take_events() {
+            assert e.seq == 7u64 && e.offset == hits.len()
+            for h in e.hits {
+                hits.push(h)
+            }
+            done = e.done
+        }
+        assert done && hits.len() == 11u64 && hits[10] == 99u64
+
+        s.command(Command { kind: "text", id: 1u64, format: "copy", rows: [0u64, 1u64], limit: 100u64 }, 2_000u64)
+        s.command(Command { kind: "text", id: 1u64, format: "json", rows: [1u64], limit: 100u64 }, 2_000u64)
+        let texts: Vec<Event> = s.take_events()
+        assert texts[0].text == "id\tname\n0\tname 0\n1\tname 1"
+        assert texts[0].rows == 2u64 && texts[0].total == 100u64
+        assert texts[1].text == "[\n  {\n    \"id\": 1,\n    \"name\": \"name 1\"\n  }\n]"
+    }
+}
+
+test "signing out deletes everything" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        load(mut s, 1u64, 10u64)
+        start(mut s, 2u64)
+        let _before: Vec<Event> = s.take_events()
+        s.command(Command { kind: "clear" }, 5u64)
+        let events: Vec<Event> = s.take_events()
+        assert of_kind(events, "abort")[0].id == 2u64
+        assert of_kind(events, "released")[0].ids == [1u64, 2u64]
+        assert !std.sys.Fs.exists("/r/result-1.arrow")?
+    }
+}
+
+test "a long value is previewed in the page and read in windows on whole characters" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        let long: str = ""
+        for _i in 0u64..30_000u64 {
+            long.push("€uro")
+        }
+        let raw: Vec<u8> = encoded([domain.ColumnMeta { name: "t", data_type: "String", nullable: false }], [[domain.CellValue.Text(long.clone())]])
+        start(mut s, 1u64)
+        assert s.chunk(1u64, raw.view_of(), 1u64)
+        s.finished(1u64, 200u32, "", 1u64)
+        s.command(Command { kind: "page", id: 1u64, rows: [0u64] }, 2u64)
+        assert of_kind(s.take_events(), "page")[0].cells[0][0] is .Blob(b) && b.byte_len == long.len()
+        let seen: str = ""
+        while seen.len() < long.len() {
+            s.command(Command { kind: "cell", id: 1u64, offset: seen.len() }, 3u64)
+            let part: Event = of_kind(s.take_events(), "cell")[0].clone()
+            assert part.offset == seen.len() && part.total == long.len()
+            seen.push(part.text)
+        }
+        assert seen == long
+    }
+}

@@ -139,6 +139,13 @@ pub fn ResultLibrary.begin(mut lib: ResultLibrary) -> u64 {
     id
 }
 
+/// Registers a running result whose ID was chosen by the caller.
+pub fn ResultLibrary.begin_as(mut lib: ResultLibrary, id: u64) {
+    lib.view_clock += 1u64
+    lib.next_id = std.num.max(lib.next_id, id + 1u64)
+    lib.records.push(ResultRecord { id, running: true, data: .Pending, viewed: lib.view_clock })
+}
+
 pub fn ResultLibrary.set_data(mut lib: ResultLibrary, id: u64, move data: ResultData) -> bool {
     let .Some(i) = lib.index_of(id) else {
         return false
@@ -257,13 +264,13 @@ pub fn ResultLibrary.over_total(lib: ResultLibrary) -> bool {
 }
 
 /// Reads rows of a paged result. `.None` means the result is not paged or no longer exists.
-pub fn ResultLibrary.rows_at(mut lib: ResultLibrary, id: u64, row_ids: [u64]) -> Option<Vec<Vec<domain.CellValue>>> needs { std.sys.Fs } fails { ReadError } {
+pub fn ResultLibrary.rows_at(mut lib: ResultLibrary, id: u64, row_ids: [u64], inline_limit: u64 = DEFAULT_INLINE_THRESHOLD) -> Option<Vec<Vec<domain.CellValue>>> needs { std.sys.Fs } fails { ReadError } {
     let .Some(i) = lib.index_of(id) else {
         return .None
     }
     match std.mem.replace(mut lib.records[i].data, .Pending) {
         .Paged(f) => {
-            let rows: Result<Vec<Vec<domain.CellValue>>, ReadError> = try f.rows_at(row_ids)
+            let rows: Result<Vec<Vec<domain.CellValue>>, ReadError> = try f.rows_at(row_ids, inline_limit)
             lib.records[i].data = .Paged(move f)
             .Some(rows?)
         }
@@ -290,4 +297,13 @@ pub fn ResultLibrary.cell_bytes_at(mut lib: ResultLibrary, id: u64, row: u64, co
             .None
         }
     }
+}
+
+pub fn ResultLibrary.columns_of(lib: ResultLibrary, id: u64) -> Vec<domain.ColumnMeta> {
+    if lib.index_of(id) is .Some(i) {
+        if lib.records[i].data is .Paged(f) {
+            return f.columns.clone()
+        }
+    }
+    []
 }

@@ -1,0 +1,14 @@
+/// The part of Studio Web that runs in a web worker: receives, stores and reads query results.
+Package {
+    name: "studio_web_worker"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["results_*", "host_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "result_session", source: .Path { path: "../../pkg/result_session" } }
+    ]
+}

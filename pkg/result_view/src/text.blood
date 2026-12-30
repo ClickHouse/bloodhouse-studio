@@ -1,0 +1,189 @@
+namespace result_view
+
+priv fn sorted_contains(sorted: Vec<str>, needle: str) -> bool {
+    try {
+        let _: u64 = sorted.binary_search(needle)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+// Deduplicate column names without hash maps so untrusted column names cannot
+// trigger HashDoS. Original unique names keep their exact label; duplicates
+// receive `_2`, `_3`, ... while skipping any label already present in the
+// original header set. Because `_<digits>` is injective over (base, n), two
+// distinct bases can never collide on generated suffixes.
+priv fn unique_encoded_keys(columns: Vec<domain.ColumnMeta>, max_cols: u64) -> Vec<str> {
+    let raw_names: Vec<str> = Vec.with_capacity<str>(max_cols)
+    for ci in 0u64..max_cols {
+        if ci < columns.len() {
+            raw_names.push(columns[ci].name.clone())
+        } else {
+            raw_names.push("column_${ci + 1u64}")
+        }
+    }
+
+    let encoded: Vec<str> = Vec.with_capacity<str>(max_cols)
+    if max_cols <= 1u64 {
+        for ci in 0u64..max_cols {
+            encoded.push(std.json.encode(raw_names[ci]))
+        }
+        return encoded
+    }
+
+    let sorted_originals: Vec<str> = raw_names.clone()
+    sorted_originals.sort()
+
+    let order: Vec<u64> = Vec.with_capacity<u64>(max_cols)
+    for ci in 0u64..max_cols {
+        order.push(ci)
+    }
+    order.sort_by { a, b =>
+        let cmp: Ordering = std.Ord.cmp(raw_names[a], raw_names[b])
+        if cmp == .Equal { std.Ord.cmp(a, b) } else { cmp }
+    }
+
+    let unique_names: Vec<str> = Vec.filled<str>(max_cols, "")
+    let next_suffix: u64 = 2u64
+    for k in 0u64..max_cols {
+        let ci: u64 = order[k]
+        if k == 0u64 || raw_names[ci] != raw_names[order[k - 1u64]] {
+            unique_names[ci] = raw_names[ci].clone()
+            next_suffix = 2u64
+        } else {
+            let base: str = raw_names[ci].clone()
+            while true {
+                let cand: str = "${base}_${next_suffix}"
+                next_suffix += 1u64
+                if !sorted_contains(sorted_originals, cand) {
+                    unique_names[ci] = move cand
+                    break
+                }
+            }
+        }
+    }
+
+    for ci in 0u64..max_cols {
+        encoded.push(std.json.encode(unique_names[ci]))
+    }
+    encoded
+}
+
+priv fn push_cell_json(mut out: std.bytes.Bytes, cell: domain.CellValue) {
+    match cell {
+        .Null => out.push_str("null")
+        .Text(s) => out.push_str(std.json.encode(s))
+        .Int64(n) => out.push_str(std.json.encode(n))
+        .Float64(f) => out.push_str(std.json.encode(f))
+        .Bool(b) => out.push_str(std.json.encode(b))
+        .Blob(b) => out.push_str(std.json.encode("${b.preview} [… ${b.byte_len} bytes]"))
+    }
+}
+
+priv fn push_row_json(
+    mut out: std.bytes.Bytes,
+    row: Vec<domain.CellValue>,
+    encoded_keys: Vec<str>,
+    col_count: u64,
+) {
+    let field_count: u64 = if row.len() > col_count { row.len() } else { col_count }
+    if field_count == 0u64 {
+        out.push_str("  {}")
+        return
+    }
+    out.push_str("  {\n")
+    for ci in 0u64..field_count {
+        if ci > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    ")
+        out.push_str(encoded_keys[ci])
+        out.push_str(": ")
+        if ci < row.len() {
+            push_cell_json(mut out, row[ci])
+        } else {
+            out.push_str("null")
+        }
+    }
+    out.push_str("\n  }")
+}
+
+priv fn initial_capacity(row_count: u64, col_count: u64) -> u64 {
+    if row_count == 0u64 {
+        return 2u64
+    }
+    let cols_est: u64 = if col_count > 256u64 { 256u64 } else { col_count }
+    let rows_est: u64 = if row_count > 4096u64 { 4096u64 } else { row_count }
+    rows_est * (cols_est * 24u64 + 8u64) + 4u64
+}
+
+/// The first `max_rows` rows as an indented JSON array, or all of them when it is 0.
+pub fn rows_json(columns: Vec<domain.ColumnMeta>, rows: Vec<Vec<domain.CellValue>>, max_rows: u64 = 0u64) -> str {
+    let count: u64 = if max_rows > 0u64 && rows.len() > max_rows { max_rows } else { rows.len() }
+    if count == 0u64 {
+        return "[]"
+    }
+    let max_cols: u64 = columns.len()
+    for ri in 0u64..count {
+        max_cols = std.num.max(max_cols, rows[ri].len())
+    }
+    let encoded_keys: Vec<str> = unique_encoded_keys(columns, max_cols)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(initial_capacity(count, max_cols))
+    out.push_str("[\n")
+    for ri in 0u64..count {
+        if ri > 0u64 {
+            out.push_str(",\n")
+        }
+        push_row_json(mut out, rows[ri], encoded_keys, columns.len())
+    }
+    out.push_str("\n]")
+    out.into_str_lossy()
+}
+
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes >= 1_073_741_824u64 {
+        let whole: u64 = bytes / 1_073_741_824u64
+        let tenths: u64 = ((bytes % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
+        "${whole}.${tenths} GB"
+    } else if bytes >= 1_048_576u64 {
+        let whole: u64 = bytes / 1_048_576u64
+        let tenths: u64 = ((bytes % 1_048_576u64) * 10u64) / 1_048_576u64
+        "${whole}.${tenths} MB"
+    } else if bytes >= 1024u64 {
+        let whole: u64 = bytes / 1024u64
+        let tenths: u64 = ((bytes % 1024u64) * 10u64) / 1024u64
+        "${whole}.${tenths} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// A cell as shown in the grid and as copied.
+pub fn cell_text(cell: domain.CellValue) -> str {
+    match cell {
+        .Null => "NULL"
+        .Text(s) => s.clone()
+        .Int64(n) => "$n"
+        .Float64(f) => "$f"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Blob(b) => "[${format_byte_size(b.byte_len)}] ${b.preview}"
+    }
+}
+
+/// A header line and one line per row, separated by tabs.
+pub fn rows_tsv(columns: Vec<domain.ColumnMeta>, rows: Vec<Vec<domain.CellValue>>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for ci in 0u64..columns.len() {
+        if ci > 0u64 { out.push_str("\t") }
+        out.push_str(columns[ci].name)
+    }
+    for ri in 0u64..rows.len() {
+        if !out.is_empty() { out.push_str("\n") }
+        for ci in 0u64..rows[ri].len() {
+            if ci > 0u64 { out.push_str("\t") }
+            out.push_str(cell_text(rows[ri][ci]))
+        }
+    }
+    out.into_str_lossy()
+}

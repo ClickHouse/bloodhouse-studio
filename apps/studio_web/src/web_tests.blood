@@ -107,10 +107,9 @@ test "dialog ABI exposes services, never leaks passwords, and supports test/conn
     assert state2.contains("\"test_ok\":true")
     assert state2.contains("Reachable in 5 ms")
 
-    // Connect service (8) & delete service (9) & exec_ms
+    // Connect service (8) & delete service (9)
     assert dialog_command_session(h, 9u32, 0u32, std.bytes.of_str("svc:ch1")) == 1u32
     assert dialog_command_session(h, 8u32, 0u32, std.bytes.of_str("profile:postgres")) == 1u32
-    assert set_exec_ms_session(h, 42u64) == 1u32
 
     let actions: Vec<u8> = Vec.filled(8192u64, 0u8)
     let saw_test: bool = false

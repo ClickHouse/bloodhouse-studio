@@ -4,6 +4,8 @@ namespace studio_ui
 pub const LOADING_DELAY_MS: u64 = 150u64
 /// Once a loading state appears it stays at least this long, so it never flashes.
 pub const LOADING_MIN_MS: u64 = 250u64
+/// How long the previous page stays while the next one loads, before placeholders replace it.
+pub const PAGE_DELAY_MS: u64 = 100u64
 pub const ROWS_FADE_MS: u64 = 120u64
 pub const DIMMED_OPACITY: f32 = 0.5
 pub const COUNT_INTERVAL_MS: u64 = 100u64
@@ -68,6 +70,8 @@ pub struct PagedInfo {
     /// Result row number of each loaded row.
     pub window: Vec<u64> = []
     pub search: Option<SearchState> = .None
+    /// When the page now wanted was asked for. Only set by hosts that load pages in the background.
+    pub waiting_since_ms: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -515,7 +519,44 @@ pub fn StudioApp.set_page(mut app: StudioApp, wi: u64, ti: u64, move window: Vec
     }
     if move std.mem.replace(mut app.workspaces[wi].tabs[ti].paged, .None) is .Some(p) {
         p.window = move window
+        p.waiting_since_ms = .None
         app.workspaces[wi].tabs[ti].paged = .Some(move p)
+    }
+}
+
+/// Notes that a page starting at result row `first` was asked for. More rows arriving on the page already
+/// shown are not a reason to show placeholders.
+pub fn StudioApp.note_page_requested(mut app: StudioApp, wi: u64, ti: u64, first: u64) {
+    let now: u64 = app.clock_ms
+    edit_paged(mut app, wi, ti) { mut p =>
+        if p.waiting_since_ms.is_none() && !p.window.is_empty() && p.window[0] != first {
+            p.waiting_since_ms = .Some(now)
+        }
+    }
+}
+
+/// Whether the wanted page is taking long enough to show placeholders instead of the previous one.
+pub fn QueryTab.page_is_late(tab: QueryTab, now: u64) -> bool {
+    match tab.paged {
+        .Some(p) => match p.waiting_since_ms {
+            .Some(t) => now >= t + PAGE_DELAY_MS
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Adds matches found since the last report.
+pub fn StudioApp.extend_search(mut app: StudioApp, wi: u64, ti: u64, hits: Vec<u64>, scanned: u64, done: bool) {
+    edit_paged(mut app, wi, ti) { mut p =>
+        if move std.mem.replace(mut p.search, .None) is .Some(q) {
+            for h in hits {
+                q.hits.push(h)
+            }
+            q.scanned = scanned
+            q.done = done
+            p.search = .Some(move q)
+        }
     }
 }
 
@@ -558,6 +599,9 @@ pub fn StudioApp.needs_tick(app: StudioApp) -> bool {
                 return true
             }
             if tab.paged is .Some(p) {
+                if p.waiting_since_ms.is_some() {
+                    return true
+                }
                 if p.search is .Some(s) {
                     if !s.done {
                         return true

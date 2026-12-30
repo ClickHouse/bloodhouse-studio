@@ -58,6 +58,42 @@ pub fn BatchWriter.close(move w: BatchWriter) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
+/// Appends batches without holding the file open between them, for hosts that receive data in callbacks.
+pub struct BatchCursor {
+    pub path: str
+    pub bytes: u64 = 0u64
+    pub rows: u64 = 0u64
+    pub cap_bytes: u64
+}
+
+pub fn BatchCursor.append(mut c: BatchCursor, msg: [u8], rows: u64) -> BatchEntry needs { std.sys.Fs } fails { StoreError } {
+    if c.bytes + msg.len() > c.cap_bytes {
+        fail StoreError.CapExceeded { limit: c.cap_bytes, attempted: c.bytes + msg.len() }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(c.path, .ReadWriteCreate)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0u64
+    while done < msg.len() {
+        let n: u64 = try {
+            std.sys.Fs.write_at(fd, c.bytes + done, msg[done..])?
+        } catch {
+            err => fail StoreError.Io(err)
+        }
+        if n == 0u64 {
+            fail StoreError.Io(std.sys.IoError { kind: .UnexpectedEof, path: c.path.clone() })
+        }
+        done += n
+    }
+    let entry: BatchEntry = BatchEntry { first_row: c.rows, rows, offset: c.bytes, len: msg.len() }
+    c.bytes += msg.len()
+    c.rows += rows
+    entry
+}
+
 priv struct CachedBatch {
     index: u64
     batch: arrow.RecordBatch

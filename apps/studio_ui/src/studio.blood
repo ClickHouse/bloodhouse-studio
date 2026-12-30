@@ -941,32 +941,11 @@ priv fn endpoint_path(ws: ConnectionWorkspace, tab: QueryTab) -> str {
 }
 
 pub fn format_byte_size(bytes: u64) -> str {
-    if bytes >= 1_073_741_824u64 {
-        let whole: u64 = bytes / 1_073_741_824u64
-        let tenths: u64 = ((bytes % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
-        "${whole}.${tenths} GB"
-    } else if bytes >= 1_048_576u64 {
-        let whole: u64 = bytes / 1_048_576u64
-        let tenths: u64 = ((bytes % 1_048_576u64) * 10u64) / 1_048_576u64
-        "${whole}.${tenths} MB"
-    } else if bytes >= 1024u64 {
-        let whole: u64 = bytes / 1024u64
-        let tenths: u64 = ((bytes % 1024u64) * 10u64) / 1024u64
-        "${whole}.${tenths} KB"
-    } else {
-        "$bytes B"
-    }
+    result_view.format_byte_size(bytes)
 }
 
 priv fn cell_to_display(cell: domain.CellValue) -> str {
-    match cell {
-        .Null => "NULL"
-        .Text(s) => s.clone()
-        .Int64(n) => "$n"
-        .Float64(f) => "$f"
-        .Bool(b) => if b { "true" } else { "false" }
-        .Blob(b) => "[${format_byte_size(b.byte_len)}] ${b.preview}"
-    }
+    result_view.cell_text(cell)
 }
 
 priv fn sanitize_single_line(raw: str) -> str {
@@ -1110,19 +1089,7 @@ priv fn grid_metrics(app: StudioApp, total_cols: u64) -> (u64, f32, f32) {
 }
 
 pub fn result_tsv(res: domain.QueryResult) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    for ci in 0u64..res.columns.len() {
-        if ci > 0u64 { out.push_str("\t") }
-        out.push_str(res.columns[ci].name)
-    }
-    for ri in 0u64..res.rows.len() {
-        if !out.is_empty() { out.push_str("\n") }
-        for ci in 0u64..res.rows[ri].len() {
-            if ci > 0u64 { out.push_str("\t") }
-            out.push_str(cell_to_display(res.rows[ri][ci]))
-        }
-    }
-    out.into_str_lossy()
+    result_view.rows_tsv(res.columns, res.rows)
 }
 
 /// Rows on disk are read by the host; everything else is copied straight from the tab.
@@ -4569,7 +4536,9 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                 }
                 // Data rows (filtered & paginated, full-width cells, fine grid lines, row numbers)
                 v.scroll("grid_rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st.results_bg }) { mut v =>
-                    if paged && row_start >= filtered_rows && tab.expects_more_rows() {
+                    if tab.page_is_late(s.clock_ms) {
+                        draw_skeleton_rows(s, "Loading rows", col_end - col_start, col_w, row_num_w, st.dim, mut v)
+                    } else if paged && row_start >= filtered_rows && tab.expects_more_rows() {
                         let waiting: str = if has_filter { "Searching…" } else { "Waiting for more rows" }
                         draw_skeleton_rows(s, waiting, col_end - col_start, col_w, row_num_w, st.dim, mut v)
                     } else if paged && filtered_rows > 0u64 {

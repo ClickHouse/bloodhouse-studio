@@ -1,0 +1,474 @@
+namespace result_session
+
+pub const SEARCH_MAX_HITS: u64 = 10_000u64
+pub const CELL_WINDOW_BYTES: u64 = 65_536u64
+
+priv const PROGRESS_INTERVAL_MS: u64 = 100u64
+/// Longer text is shown as a preview, which keeps the message for one page small.
+priv const PAGE_INLINE_BYTES: u64 = 1024u64
+
+priv struct Stream {
+    id: u64
+    request: QueryRequest
+    framer: result_store.ArrowFramer
+    cursor: result_store.BatchCursor
+    received: u64 = 0u64
+    described: bool = false
+    reported_ms: u64 = 0u64
+    reported_rows: u64 = 0u64
+}
+
+priv struct Scan {
+    id: u64
+    seq: u64
+    needle: str
+    file: result_store.PagedFile
+    batch: u64 = 0u64
+    hits: Vec<u64> = []
+    reported_hits: u64 = 0u64
+    reported_ms: u64 = 0u64
+}
+
+/// All results of one browser tab.
+pub struct Session {
+    pub library: result_store.ResultLibrary
+    priv streams: Vec<Stream> = []
+    priv scan: Option<Scan> = .None
+    priv visible: Option<u64> = .None
+    priv out: Vec<Event> = []
+    /// Unguessable, so query IDs cannot collide with another page's.
+    priv page_id: str
+    priv now_ms: u64 = 0u64
+}
+
+/// `available_bytes` is what the browser offers this site. At most half of it is used.
+pub fn Session.new(dir: str, page_id: str, available_bytes: u64) -> Session {
+    let library: result_store.ResultLibrary = result_store.ResultLibrary.new(dir)
+    library.max_total_bytes = std.num.min(result_store.DEFAULT_MAX_TOTAL_BYTES, available_bytes / 2u64)
+    library.max_result_bytes = std.num.min(result_store.DEFAULT_MAX_RESULT_BYTES, library.max_total_bytes)
+    Session { library, page_id: page_id.clone() }
+}
+
+/// Next message to deliver, oldest first.
+pub fn Session.take_events(mut s: Session) -> Vec<Event> {
+    std.mem.replace(mut s.out, [])
+}
+
+priv fn Session.stream_at(s: Session, id: u64) -> Option<u64> {
+    for i in 0u64..s.streams.len() {
+        if s.streams[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Session.drop_stream(mut s: Session, id: u64) {
+    let left: Vec<Stream> = []
+    for st in move std.mem.replace(mut s.streams, []) {
+        if st.id != id {
+            left.push(move st)
+        }
+    }
+    s.streams = move left
+}
+
+pub fn Session.command(mut s: Session, cmd: Command, now_ms: u64) needs { std.sys.Fs } {
+    s.now_ms = now_ms
+    if cmd.kind == "start" {
+        if cmd.request is .Some(req) {
+            s.start(cmd.id, req)
+        }
+    } else if cmd.kind == "stop" {
+        s.stop(cmd.id, "cancelled", "")
+    } else if cmd.kind == "live" {
+        s.keep_only(cmd.ids, cmd.visible)
+    } else if cmd.kind == "page" {
+        s.send_page(cmd.id, cmd.rows)
+    } else if cmd.kind == "search" {
+        s.start_search(cmd.id, cmd.seq, cmd.needle)
+    } else if cmd.kind == "text" {
+        s.send_text(cmd)
+    } else if cmd.kind == "cell" {
+        s.send_cell(cmd.id, cmd.row, cmd.col, cmd.offset)
+    } else if cmd.kind == "clear" {
+        s.clear()
+    }
+}
+
+/// Deletes everything, such as when the user signs out.
+priv fn Session.clear(mut s: Session) needs { std.sys.Fs } {
+    let ids: Vec<u64> = [r.id for r in s.library.records]
+    for id in ids {
+        s.stop(id, "cancelled", "")
+    }
+    s.keep_only([], .None)
+    if !ids.is_empty() {
+        s.out.push(Event { kind: "released", ids: move ids })
+    }
+}
+
+priv fn Session.start(mut s: Session, id: u64, req: QueryRequest) {
+    let request: QueryRequest = req.clone()
+    request.id = "${s.page_id}-$id"
+    s.library.begin_as(id)
+    s.streams.push(Stream {
+        id
+        request: request.clone()
+        framer: result_store.ArrowFramer.new()
+        cursor: result_store.BatchCursor { path: s.library.path_for(id), cap_bytes: s.library.max_result_bytes }
+    })
+    s.out.push(Event { kind: "fetch", id, request: .Some(move request) })
+}
+
+/// Stops a query and reports how it ended. Rows already stored stay.
+priv fn Session.stop(mut s: Session, id: u64, state: str, detail: str) {
+    let .Some(i) = s.stream_at(id) else {
+        return
+    }
+    s.out.push(Event { kind: "abort", id, request: .Some(s.streams[i].request.clone()) })
+    s.end(id, state, detail)
+}
+
+priv fn Session.end(mut s: Session, id: u64, state: str, detail: str) {
+    let .Some(i) = s.stream_at(id) else {
+        return
+    }
+    let (rows, bytes): (u64, u64) = (s.streams[i].cursor.rows, s.streams[i].cursor.bytes)
+    if rows != s.streams[i].reported_rows {
+        s.out.push(Event { kind: "progress", id, rows, bytes })
+    }
+    s.library.finish(id)
+    s.drop_stream(id)
+    s.out.push(Event { kind: "ended", id, state: state.clone(), detail: detail.clone() })
+    s.out.push(Event { kind: "usage", bytes: s.library.total_bytes() })
+}
+
+priv fn Session.keep_only(mut s: Session, ids: Vec<u64>, visible: Option<u64>) needs { std.sys.Fs } {
+    for id in s.library.retain_only(ids.view_of()) {
+        if s.stream_at(id) is .Some(i) {
+            s.out.push(Event { kind: "abort", id, request: .Some(s.streams[i].request.clone()) })
+        }
+        s.drop_stream(id)
+    }
+    s.visible = visible
+    if visible is .Some(id) {
+        s.library.touch(id)
+    }
+    let scanning_gone: bool = match s.scan {
+        .Some(q) => s.library.index_of(q.id).is_none()
+        .None => false
+    }
+    if scanning_gone {
+        s.scan = .None
+    }
+    s.make_space(visible)
+    s.out.push(Event { kind: "usage", bytes: s.library.total_bytes() })
+}
+
+/// Releases the least recently viewed results when over the total. If that is not enough, the largest
+/// running query stops and keeps what it has.
+priv fn Session.make_space(mut s: Session, visible: Option<u64>) needs { std.sys.Fs } {
+    if !s.library.over_total() {
+        return
+    }
+    let released: Vec<u64> = s.library.free_space(visible)
+    if !released.is_empty() {
+        s.out.push(Event { kind: "released", ids: move released })
+    }
+    if !s.library.over_total() {
+        return
+    }
+    let largest: Option<u64> = .None
+    let size: u64 = 0u64
+    for st in s.streams {
+        if st.cursor.bytes >= size {
+            largest = .Some(st.id)
+            size = st.cursor.bytes
+        }
+    }
+    if largest is .Some(id) {
+        s.stop(id, "no_space", "Results are using all of their space. Close some tabs and run again.")
+    }
+}
+
+priv fn arrow_error_text(err: result_store.ArrowError) -> str {
+    match err {
+        .Server(text) => text.clone()
+        .Corrupt(text) => text.clone()
+        .BatchTooLarge(_) => "One block of this result is too large to load."
+    }
+}
+
+priv fn column_type_name(dt: arrow.DataType) -> str {
+    match dt {
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => "String"
+        .Boolean => "Bool"
+        .UInt8 => "UInt8"
+        .UInt16 => "UInt16"
+        .UInt32 => "UInt32"
+        .UInt64 => "UInt64"
+        .Int8 => "Int8"
+        .Int16 => "Int16"
+        .Int32 => "Int32"
+        .Int64 => "Int64"
+        .Float32 => "Float32"
+        .Float64 => "Float64"
+        _ => "Unknown"
+    }
+}
+
+/// Original names and types, from the aliases the server added. Other statements keep Arrow's own.
+priv fn columns_of(schema: arrow.Schema) -> Vec<domain.ColumnMeta> {
+    let out: Vec<domain.ColumnMeta> = []
+    for f in schema.fields {
+        out.push(match result_view.parse_column_tag(f.name) {
+            .Some(col) => col.clone()
+            .None => domain.ColumnMeta { name: f.name.clone(), data_type: column_type_name(f.data_type), nullable: f.nullable }
+        })
+    }
+    out
+}
+
+/// Takes the next piece of a response. Returns false when the rest is not wanted.
+pub fn Session.chunk(mut s: Session, id: u64, bytes: [u8], now_ms: u64) -> bool needs { std.sys.Fs } {
+    s.now_ms = now_ms
+    let .Some(i) = s.stream_at(id) else {
+        return false
+    }
+    s.streams[i].received += bytes.len()
+    s.streams[i].framer.push(bytes)
+    let problem: Option<(str, str)> = s.save_messages(i)
+    if problem is .Some(p) {
+        s.stop(id, p.0, p.1)
+        return false
+    }
+    let (rows, stored): (u64, u64) = (s.streams[i].cursor.rows, s.streams[i].cursor.bytes)
+    let first: bool = s.streams[i].reported_rows == 0u64
+    if rows != s.streams[i].reported_rows && (first || now_ms >= s.streams[i].reported_ms + PROGRESS_INTERVAL_MS) {
+        s.streams[i].reported_rows = rows
+        s.streams[i].reported_ms = now_ms
+        s.out.push(Event { kind: "progress", id, rows, bytes: stored })
+        s.out.push(Event { kind: "usage", bytes: s.library.total_bytes() })
+        s.make_space(s.visible)
+    }
+    s.stream_at(id).is_some()
+}
+
+/// Stores every complete message received so far. Returns the end state and detail on a problem.
+priv fn Session.save_messages(mut s: Session, i: u64) -> Option<(str, str)> needs { std.sys.Fs } {
+    let id: u64 = s.streams[i].id
+    while true {
+        let next: Option<result_store.ArrowMessage> = s.streams[i].framer.peek() catch {
+            err => return .Some(("failed", arrow_error_text(err)))
+        }
+        let .Some(msg) = next else {
+            break
+        }
+        match msg.kind {
+            .Schema => {
+                let schema: arrow.Schema = result_store.decode_schema(s.streams[i].framer.message(msg)) catch {
+                    err => return .Some(("failed", arrow_error_text(err)))
+                }
+                let columns: Vec<domain.ColumnMeta> = columns_of(schema)
+                let path: str = s.library.path_for(id)
+                let _set: bool = s.library.set_data(id, .Paged(result_store.PagedFile.new(path, columns.clone(), move schema)))
+                s.streams[i].described = true
+                s.out.push(Event { kind: "described", id, columns: move columns })
+            }
+            .Batch { rows } => {
+                let raw: Vec<u8> = s.streams[i].framer.message(msg).to_vec()
+                let entry: result_store.BatchEntry = s.streams[i].cursor.append(raw.view_of(), rows) catch {
+                    result_store.StoreError.CapExceeded { .. } => return .Some(("capped", ""))
+                    result_store.StoreError.BlobNotFound(_) => return .Some(("failed", "The result could not be stored."))
+                    result_store.StoreError.Io(io) => return .Some(if io.kind == (std.sys.IoKind.Other { code: DISK_FULL }) {
+                        ("no_space", "The browser has no more storage for this site.")
+                    } else {
+                        ("failed", "The result could not be stored in the browser.")
+                    })
+                }
+                let _added: bool = s.library.add_batch(id, entry)
+            }
+            .End => ()
+        }
+        s.streams[i].framer.advance(msg)
+    }
+    .None
+}
+
+/// Error code a storage layer uses when it is out of space, as POSIX does.
+pub const DISK_FULL: i32 = 28i32
+
+/// `finished` status for a result file that could not be created.
+pub const NO_STORAGE: u32 = 1u32
+
+@derive(std.Json)
+priv struct ServerError {
+    message: str
+}
+
+/// Ends a stream. `status` is the HTTP status, or 0 when the connection failed, and `text` is the body of
+/// an error reply.
+pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms: u64) {
+    s.now_ms = now_ms
+    let .Some(i) = s.stream_at(id) else {
+        return
+    }
+    if status == 200u32 {
+        if s.streams[i].received == 0u64 {
+            // Statements such as SET or CREATE return nothing at all.
+            s.out.push(Event { kind: "described", id })
+            s.end(id, "complete", "")
+        } else if s.streams[i].framer.ended() {
+            s.end(id, "complete", "")
+        } else {
+            let why: str = s.streams[i].framer.trailing_text() ?? "The database ended the result early."
+            s.end(id, "failed", why)
+        }
+        return
+    }
+    if status == NO_STORAGE {
+        s.end(id, "failed", "The browser could not store this result.")
+        return
+    }
+    if status == 0u32 {
+        let why: str = s.streams[i].framer.trailing_text() ?? "The connection to the server was lost."
+        s.end(id, "failed", why)
+        return
+    }
+    if !s.streams[i].request.plain_settings && (text.contains("Code: 164.") || text.contains("Code: 115.")) {
+        // Read-only users may not change settings. The server's defaults still work.
+        s.streams[i].request.plain_settings = true
+        s.out.push(Event { kind: "fetch", id, request: .Some(s.streams[i].request.clone()) })
+        return
+    }
+    let detail: str = if status == 401u32 {
+        "Enter a valid Bloodhouse Studio access token in Connect / Services."
+    } else {
+        let parsed: Option<str> = try {
+            .Some(std.json.decode<ServerError>(text)?.message)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        match parsed {
+            .Some(m) => m.clone()
+            .None => if text.trim().is_empty() { "The server could not run this query (HTTP $status)." } else { text.trim().clone() }
+        }
+    }
+    s.end(id, "failed", detail)
+}
+
+priv fn read_error_text(err: result_store.ReadError) -> str {
+    match err {
+        .Store(_) => "The stored result could not be read."
+        .Arrow(e) => "The stored result could not be read: ${arrow_error_text(e)}"
+        .RowOutOfRange(row) => "Row ${row + 1u64} is not available."
+    }
+}
+
+priv fn Session.send_page(mut s: Session, id: u64, rows: Vec<u64>) needs { std.sys.Fs } {
+    let read: Option<Vec<Vec<domain.CellValue>>> = s.library.rows_at(id, rows.view_of(), PAGE_INLINE_BYTES) catch {
+        err => {
+            s.out.push(Event { kind: "page_failed", id, window: rows.clone(), detail: read_error_text(err) })
+            return
+        }
+    }
+    if move read is .Some(cells) {
+        s.out.push(Event { kind: "page", id, window: rows.clone(), cells: move cells })
+    }
+}
+
+priv fn Session.start_search(mut s: Session, id: u64, seq: u64, needle: str) {
+    s.scan = .None
+    if needle.trim().is_empty() {
+        return
+    }
+    let .Some(i) = s.library.index_of(id) else {
+        return
+    }
+    if s.library.records[i].data is .Paged(f) {
+        s.scan = .Some(Scan { id, seq, needle: needle.trim().clone(), file: f.snapshot() })
+    }
+}
+
+/// Does one small piece of background work. Returns whether there is more, so the caller can answer page
+/// requests in between.
+pub fn Session.work(mut s: Session, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let .Some(q) = std.mem.replace(mut s.scan, .None) else {
+        return false
+    }
+    let total: u64 = q.file.batch_count()
+    if q.batch < total && q.hits.len() < SEARCH_MAX_HITS {
+        let ok: bool = try {
+            q.file.find_in_batch(q.batch, q.needle, SEARCH_MAX_HITS, mut q.hits)?
+            true
+        } catch {
+            result_store.ReadError.Store(_) | result_store.ReadError.Arrow(_) | result_store.ReadError.RowOutOfRange(_) => false
+        }
+        q.batch = if ok { q.batch + 1u64 } else { total }
+    }
+    let done: bool = q.batch >= total || q.hits.len() >= SEARCH_MAX_HITS
+    if done || now_ms >= q.reported_ms + PROGRESS_INTERVAL_MS {
+        let scanned: u64 = if q.batch >= total { q.file.total_rows } else { q.file.batch_entry(q.batch).first_row }
+        q.reported_ms = now_ms
+        s.out.push(Event { kind: "search", id: q.id, seq: q.seq, hits: q.hits.view_of()[q.reported_hits..].to_vec(), offset: q.reported_hits, scanned, done })
+        q.reported_hits = q.hits.len()
+    }
+    if !done {
+        s.scan = .Some(move q)
+    }
+    !done
+}
+
+/// Rows as they are copied or shown as JSON. `total` is how many the user asked about.
+priv fn Session.send_text(mut s: Session, cmd: Command) needs { std.sys.Fs } {
+    let read: Option<Vec<Vec<domain.CellValue>>> = s.library.rows_at(cmd.id, cmd.rows.view_of()) catch {
+        err => {
+            s.out.push(Event { kind: "text", id: cmd.id, seq: cmd.seq, format: cmd.format.clone(), detail: read_error_text(err) })
+            return
+        }
+    }
+    if move read is .Some(cells) {
+        let columns: Vec<domain.ColumnMeta> = s.library.columns_of(cmd.id)
+        let text: str = if cmd.format == "json" { result_view.rows_json(columns, cells) } else { result_view.rows_tsv(columns, cells) }
+        s.out.push(Event { kind: "text", id: cmd.id, seq: cmd.seq, format: cmd.format.clone(), rows: cells.len(), total: cmd.limit, text })
+    } else {
+        s.out.push(Event { kind: "text", id: cmd.id, seq: cmd.seq, format: cmd.format.clone(), detail: "This result is no longer available." })
+    }
+}
+
+priv fn Session.send_cell(mut s: Session, id: u64, row: u64, col: u64, offset: u64) needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = s.library.cell_bytes_at(id, row, col) catch {
+        err => {
+            s.out.push(Event { kind: "cell", id, detail: read_error_text(err) })
+            return
+        }
+    }
+    let .Some(bytes) = raw else {
+        s.out.push(Event { kind: "cell", id, detail: "The full value was removed to free space. Reload the result to view it." })
+        return
+    }
+    let from: u64 = utf8_start(bytes.view_of(), std.num.min(offset, bytes.len()))
+    let to: u64 = utf8_start(bytes.view_of(), std.num.min(from + CELL_WINDOW_BYTES, bytes.len()))
+    s.out.push(Event { kind: "cell", id, text: std.text.from_utf8_lossy(bytes.view_of()[from..to]), offset: from, total: bytes.len() })
+}
+
+/// Full bytes of a cell, for saving to a file.
+pub fn Session.cell_bytes(mut s: Session, id: u64, row: u64, col: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = s.library.cell_bytes_at(id, row, col) catch {
+        result_store.ReadError.Store(_) | result_store.ReadError.Arrow(_) | result_store.ReadError.RowOutOfRange(_) => .None
+    }
+    match raw {
+        .Some(b) => b.clone()
+        .None => []
+    }
+}
+
+/// Moves back to the start of a character.
+priv fn utf8_start(bytes: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i > 0u64 && i < bytes.len() && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}

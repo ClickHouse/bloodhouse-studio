@@ -38,6 +38,7 @@ SERVER_LOG="$LOG_DIR/server.log"
 BUILD_LOG="$LOG_DIR/build.log"
 STUDIO_DIR="$ROOT/apps/studio_web/host"
 STUDIO_WASM="$STUDIO_DIR/studio.wasm"
+RESULTS_WASM="$STUDIO_DIR/results.wasm"
 SKIP_BUILD="${BLOODHOUSE_STUDIO_SKIP_BUILD:-0}"
 SIGNING_KEY_PATH="${BLOODHOUSE_STUDIO_SIGNING_KEY_PATH:-$BLOODHOUSE_STUDIO_HOME/keys/query-signing-mldsa65.bbks}"
 # Local-dev sealed-key mode: stores the ML-KEM master key in a separate 0700 directory so the
@@ -362,9 +363,10 @@ server_needs_build() {
 
 studio_needs_build() {
     [ ! -f "$STUDIO_WASM" ] && return 0
+    [ ! -f "$RESULTS_WASM" ] && return 0
     [ "$ROOT/workspace.blood" -nt "$STUDIO_WASM" ] && return 0
     [ "$ROOT/package.lock" -nt "$STUDIO_WASM" ] && return 0
-    if find "$ROOT/pkg/domain" "$ROOT/apps/studio_ui" "$ROOT/apps/studio_web/src" \
+    if find "$ROOT/pkg" "$ROOT/apps/studio_ui" "$ROOT/apps/studio_web/src" "$ROOT/apps/studio_web_worker/src" \
         -name '*.blood' -newer "$STUDIO_WASM" -print -quit | grep -q .; then
         return 0
     fi
@@ -412,6 +414,13 @@ build_server() {
             tail -n 30 "$BUILD_LOG" >&2 || true
             die "blood build apps/studio_web failed (full log: $BUILD_LOG)"
         fi
+        log "Building Studio results worker WASM -> $RESULTS_WASM"
+        if ! (cd "$ROOT" && BLOOD_WASM_LD="$wasm_ld" \
+            "$blood" build apps/studio_web_worker --target wasm32-unknown-unknown --emit cdylib \
+            -o "$RESULTS_WASM") >> "$BUILD_LOG" 2>&1; then
+            tail -n 30 "$BUILD_LOG" >&2 || true
+            die "blood build apps/studio_web_worker failed (full log: $BUILD_LOG)"
+        fi
         ok "studio wasm built"
     fi
 }
@@ -443,6 +452,7 @@ ui_ok() {
     esac
     curl -sf --max-time 2 "http://127.0.0.1:$SERVER_PORT/host.js" >/dev/null 2>&1 || return 1
     curl -sf --max-time 2 "http://127.0.0.1:$SERVER_PORT/studio.wasm" >/dev/null 2>&1 || return 1
+    curl -sf --max-time 2 "http://127.0.0.1:$SERVER_PORT/results.wasm" >/dev/null 2>&1 || return 1
     return 0
 }
 

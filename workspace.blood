@@ -16,7 +16,9 @@ Workspace {
         "apps/studio_ui",
         "apps/studio_desktop",
         "apps/studio_web",
+        "apps/studio_web_worker",
         "pkg/verify_suite",
+        "pkg/result_session",
     ]
     toolchain: "0.0.23"
     grants: [

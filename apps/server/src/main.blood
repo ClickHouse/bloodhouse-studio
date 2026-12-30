@@ -422,6 +422,10 @@ priv fn init_sip_key(pk_bytes: [u8]) -> std.crypto.SipKey needs { std.sys.Random
     }
 }
 
+/// Shorter than any database keeps an idle connection (3 s in older ClickHouse versions). Otherwise a request
+/// can pick up a connection at the moment the database closes it, and fail.
+priv const UPSTREAM_IDLE_MS: u64 = 2_000u64
+
 /// Builds the outbound `http.Client.Reactor` transport policy from server configuration.
 /// Defaults fail closed (`allow_http: false`, `allow_private_ips: false`). Enabling either
 /// allowance is intended only for trusted local/private infrastructure (e.g. local ClickHouse)
@@ -430,6 +434,7 @@ priv fn http_client_reactor_config(cfg: ServerConfig) -> http.ClientReactorConfi
     http.ClientReactorConfig {
         allow_http: cfg.allow_http_upstream
         allow_private_ips: cfg.allow_private_upstream_ips
+        idle_pool_timeout_ms: UPSTREAM_IDLE_MS
     }
 }
 

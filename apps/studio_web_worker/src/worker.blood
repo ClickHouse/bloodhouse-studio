@@ -1,0 +1,150 @@
+namespace studio_web_worker
+
+/// Browser features that WebAssembly cannot reach by itself. See `results-worker.js`.
+shareable extern service Browser {
+    /// A number for the open file, or 0 when there is none.
+    fn open(name: [u8]) -> i32 = "host_open";
+    /// Bytes read, or -1.
+    fn read(file: i32, at: f64, mut into: [u8]) -> i32 = "host_read";
+    /// Bytes written, -1 on failure or -2 when the browser has no more space for this site.
+    fn write(file: i32, at: f64, bytes: [u8]) -> i32 = "host_write";
+    fn remove(name: [u8]) = "host_remove";
+    fn start_fetch(id: u32, body: [u8]) = "host_start_fetch";
+    fn stop_fetch(id: u32, body: [u8]) = "host_stop_fetch";
+    fn post(message: [u8]) = "host_post";
+    fn post_text(message: [u8], text: [u8]) = "host_post_text";
+}
+
+/// Result files in the browser's private storage. `results-worker.js` opens each file before its data
+/// arrives and keeps it open, because opening is the one step that cannot be done while Blood waits.
+priv layer OpfsFiles: std.sys.Fs needs { std.sys.Fs, Browser } {
+    fn open(path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let file: i32 = Browser.open(std.bytes.of_str(path).view_of())
+        if file <= 0i32 {
+            fail std.sys.io(.NotFound, path)
+        }
+        std.os.from_raw(file)
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let buf: Vec<u8> = Vec.filled(len, 0u8)
+        let n: i32 = Browser.read(fd.borrow().raw_fd(), at.to_f64(), mut buf.items.slice_mut(0, len))
+        if n < 0i32 {
+            fail std.sys.io(.Invalid, "")
+        }
+        into.push_bytes(buf.view_of()[0..n.to_u64()])
+        n.to_u64()
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n: i32 = Browser.write(fd.borrow().raw_fd(), at.to_f64(), bytes)
+        if n < 0i32 {
+            fail std.sys.io(if n == -2i32 { .Other { code: result_session.DISK_FULL } } else { .Invalid }, "")
+        }
+        n.to_u64()
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        Browser.remove(std.bytes.of_str(path).view_of())
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _still_open: i32 = std.os.into_raw(move fd)
+    }
+    ..
+}
+
+priv fn deliver(mut s: result_session.Session) needs { Browser } {
+    for ev in s.take_events() {
+        if ev.kind == "fetch" || ev.kind == "abort" {
+            let body: str = match ev.request {
+                .Some(r) => std.json.encode(r)
+                .None => "{}"
+            }
+            if ev.kind == "fetch" {
+                Browser.start_fetch(ev.id.to_u32(), std.bytes.of_str(body).view_of())
+            } else {
+                Browser.stop_fetch(ev.id.to_u32(), std.bytes.of_str(body).view_of())
+            }
+        } else if ev.kind == "text" {
+            // Large, so it travels as plain bytes instead of inside JSON.
+            let head: result_session.Event = result_session.Event { kind: "text", id: ev.id, seq: ev.seq, format: ev.format.clone(), rows: ev.rows, total: ev.total, detail: ev.detail.clone() }
+            Browser.post_text(std.bytes.of_str(std.json.encode(head)).view_of(), std.bytes.of_str(ev.text).view_of())
+        } else {
+            Browser.post(std.bytes.of_str(std.json.encode(ev)).view_of())
+        }
+    }
+}
+
+/// `space` is how many more bytes the browser lets this site store.
+@export("results_open")
+pub fn results_open(page_id: [u8], space: f64) -> u64 {
+    let s: result_session.Session = result_session.Session.new("", std.text.from_utf8_lossy(page_id), space.to_u64())
+    std.hot.box_new<result_session.Session>(move s)
+}
+
+/// Exports below only wire the browser in. The work is in `run_*`.
+@export("results_command")
+pub fn results_command(handle: u64, raw: [u8], now_ms: f64) {
+    provide { Browser, std.sys.MemFs } {
+        provide { OpfsFiles } { run_command(handle, raw, now_ms.to_u64()) }
+    }
+}
+
+/// Returns 0 when the rest of the response is not wanted.
+@export("results_chunk")
+pub fn results_chunk(handle: u64, id: u32, bytes: [u8], now_ms: f64) -> u32 {
+    let wanted: bool = false
+    provide { Browser, std.sys.MemFs } {
+        provide { OpfsFiles } { wanted = run_chunk(handle, id.to_u64(), bytes, now_ms.to_u64()) }
+    }
+    if wanted { 1u32 } else { 0u32 }
+}
+
+@export("results_finished")
+pub fn results_finished(handle: u64, id: u32, status: u32, text: [u8], now_ms: f64) {
+    provide { Browser } { run_finished(handle, id.to_u64(), status, std.text.from_utf8_lossy(text), now_ms.to_u64()) }
+}
+
+/// Does one piece of background work. Returns 1 while there is more.
+@export("results_work")
+pub fn results_work(handle: u64, now_ms: f64) -> u32 {
+    let more: bool = false
+    provide { Browser, std.sys.MemFs } {
+        provide { OpfsFiles } { more = run_work(handle, now_ms.to_u64()) }
+    }
+    if more { 1u32 } else { 0u32 }
+}
+
+priv fn run_command(handle: u64, raw: [u8], now_ms: u64) needs { Browser, std.sys.Fs } {
+    let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return }
+    let cmd: Option<result_session.Command> = try {
+        .Some(std.json.decode<result_session.Command>(std.text.from_utf8_lossy(raw))?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if cmd is .Some(c) {
+        s.command(c, now_ms)
+    }
+    deliver(mut s)
+    std.hot.box_put<result_session.Session>(handle, move s)
+}
+
+priv fn run_chunk(handle: u64, id: u64, bytes: [u8], now_ms: u64) -> bool needs { Browser, std.sys.Fs } {
+    let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return false }
+    let wanted: bool = s.chunk(id, bytes, now_ms)
+    deliver(mut s)
+    std.hot.box_put<result_session.Session>(handle, move s)
+    wanted
+}
+
+priv fn run_finished(handle: u64, id: u64, status: u32, text: str, now_ms: u64) needs { Browser } {
+    let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return }
+    s.finished(id, status, text, now_ms)
+    deliver(mut s)
+    std.hot.box_put<result_session.Session>(handle, move s)
+}
+
+priv fn run_work(handle: u64, now_ms: u64) -> bool needs { Browser, std.sys.Fs } {
+    let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return false }
+    let more: bool = s.work(now_ms)
+    deliver(mut s)
+    std.hot.box_put<result_session.Session>(handle, move s)
+    more
+}

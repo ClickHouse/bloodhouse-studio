@@ -1,0 +1,428 @@
+namespace studio_web
+
+pub const COPY_MAX_ROWS: u64 = 10_000u64
+pub const JSON_MAX_ROWS: u64 = 1_000u64
+
+/// Page side of the results worker. Turns what the user does into commands and applies the replies.
+pub struct WebResults {
+    /// Why results cannot be shown, when this browser has no private file storage.
+    pub unavailable: bool = false
+    priv next_id: u64 = 1u64
+    priv outbox: Vec<result_session.Command> = []
+    priv live_sent: Vec<u64> = []
+    priv visible_sent: Option<u64> = .None
+    /// The page last asked for, so each is requested once.
+    priv asked: Option<(u64, Vec<u64>)> = .None
+    priv search_seq: u64 = 0u64
+    priv json_seq: u64 = 0u64
+    /// Running statements that change tables.
+    priv schema_changes: Vec<u64> = []
+}
+
+priv const UNAVAILABLE_TEXT: str = "Query results need a browser with private file storage. Private windows in some browsers do not have it."
+
+priv fn WebResults.send(mut w: WebResults, move cmd: result_session.Command) {
+    w.outbox.push(move cmd)
+}
+
+/// Next command for the worker as JSON.
+pub fn WebResults.next_command(mut w: WebResults) -> Option<str> {
+    let first: result_session.Command = w.outbox.remove(0u64) catch {
+        NotFound { .. } => return .None
+    }
+    .Some(std.json.encode(first))
+}
+
+pub fn WebResults.unsend(mut w: WebResults, json: str) {
+    let cmd: result_session.Command = std.json.decode<result_session.Command>(json) catch {
+        std.json.Bad { .. } => return
+    }
+    let rest: Vec<result_session.Command> = move std.mem.replace(mut w.outbox, [])
+    w.outbox.push(move cmd)
+    for c in move rest {
+        w.outbox.push(move c)
+    }
+}
+
+priv fn active_tab_at(app: studio_ui.StudioApp) -> (u64, u64) {
+    let wi: u64 = app.active_ws
+    (wi, app.workspaces[wi].active_tab_idx)
+}
+
+priv fn is_integer_text(v: str) -> bool {
+    let from: u64 = if v.starts_with("-") { 1u64 } else { 0u64 }
+    if v.len() == from {
+        return false
+    }
+    for i in from..v.len() {
+        if v.byte(i) < '0' || v.byte(i) > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn changes_schema(sql: str) -> bool {
+    let t: Vec<u8> = std.bytes.of_str(sql.trim())
+    for word in ["CREATE ", "DROP ", "ALTER ", "TRUNCATE ", "RENAME "] {
+        if t.len() >= word.len() && std.bytes.eq_ignore_ascii_case(t.view_of(), 0u64, word.len(), word) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn start_run(mut app: studio_ui.StudioApp, mut w: WebResults, act: studio_ui.PendingAction) {
+    if w.unavailable {
+        app.set_error(UNAVAILABLE_TEXT)
+        return
+    }
+    let saved: bool = act.kind == "run"
+    let pairs: Vec<studio_ui.ParamDraft> = act.param_pairs.clone()
+    if pairs.is_empty() && !act.param_name.is_empty() {
+        pairs.push(studio_ui.ParamDraft { name: act.param_name.clone(), value: act.param_value.clone() })
+    }
+    let req: result_session.QueryRequest = result_session.QueryRequest {
+        sql: if saved { "" } else { act.sql.clone() }
+        expected_epoch: if act.expected_epoch > 0u64 { .Some(act.expected_epoch) } else { .None }
+        connection_id: if act.connection_id.is_empty() { .None } else { .Some(act.connection_id.clone()) }
+        view: act.view.clone()
+        view_columns: act.view_columns.clone()
+        saved_query_name: if saved { .Some(act.name.clone()) } else { .None }
+    }
+    for p in pairs {
+        if p.name.is_empty() {
+            continue
+        }
+        req.params.push(domain.ParamSpec {
+            name: p.name.clone()
+            ty: if is_integer_text(p.value) { .Int64 } else { .Text }
+            required: true
+            default_value: .None
+        })
+        req.values.push(result_session.ParamValue { name: p.name.clone(), value: p.value.clone() })
+    }
+    let id: u64 = w.next_id
+    w.next_id += 1u64
+    if !saved && changes_schema(act.sql) {
+        w.schema_changes.push(id)
+    }
+    w.send(result_session.Command { kind: "start", id, request: .Some(move req) })
+    app.begin_run(id, app.clock_ms, act.target_page)
+}
+
+priv fn cancel_run(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let (id, rows): (u64, u64) = match app.workspaces[wi].tabs[ti].run {
+        .Some(r) => (r.id, r.rows)
+        .None => return
+    }
+    w.send(result_session.Command { kind: "stop", id })
+    if rows == 0u64 {
+        // Nothing to keep, so there is no reason to wait.
+        app.end_run(id, .Cancelled, "", app.clock_ms)
+    } else {
+        app.mark_cancelling(id)
+    }
+}
+
+priv fn start_search(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    w.search_seq += 1u64
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let needle: str = app.workspaces[wi].tabs[ti].result_search.trim().clone()
+    let .Some(id) = app.workspaces[wi].tabs[ti].store_id else {
+        return
+    }
+    w.send(result_session.Command { kind: "search", id, seq: w.search_seq, needle: needle.clone() })
+    app.set_search(wi, ti, if needle.is_empty() { .None } else { .Some(studio_ui.SearchState {}) })
+}
+
+/// Asks for text built from the first rows of the active result, or of its search matches.
+priv fn request_text(app: studio_ui.StudioApp, mut w: WebResults, format: str, max: u64) {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let .Some(id) = app.workspaces[wi].tabs[ti].store_id else {
+        return
+    }
+    let total: u64 = app.workspaces[wi].tabs[ti].pageable_rows()
+    let rows: Vec<u64> = []
+    for i in 0u64..std.num.min(total, max) {
+        rows.push(app.workspaces[wi].tabs[ti].pageable_row(i))
+    }
+    w.json_seq += 1u64
+    w.send(result_session.Command { kind: "text", id, seq: w.json_seq, format: format.clone(), rows: move rows, limit: total })
+}
+
+/// Handles the actions that concern results. Everything else stays for the page's own code.
+pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    let left: Vec<studio_ui.PendingAction> = []
+    for act in move std.mem.replace(mut app.pending_actions, []) {
+        if act.kind == "run" || act.kind == "run_sql" {
+            start_run(mut app, mut w, act)
+        } else if act.kind == "cancel_run" {
+            cancel_run(mut app, mut w)
+        } else if act.kind == "search_result" {
+            start_search(mut app, mut w)
+        } else if act.kind == "load_result_json" {
+            request_text(app, mut w, "json", JSON_MAX_ROWS)
+        } else {
+            if act.kind == "copy_result_table" {
+                // The page also needs to know, because only it can reach the clipboard.
+                request_text(app, mut w, "copy", COPY_MAX_ROWS)
+                act.kind = "copy_when_ready"
+            }
+            left.push(move act)
+        }
+    }
+    for act in move std.mem.replace(mut app.pending_actions, []) {
+        left.push(move act)
+    }
+    app.pending_actions = move left
+}
+
+/// Tells the worker which results are still needed and asks for the visible page. Runs after every update.
+pub fn sync_results(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    let live: Vec<u64> = app.live_results()
+    let visible: Option<u64> = app.visible_result()
+    if live != w.live_sent || visible != w.visible_sent {
+        w.live_sent = live.clone()
+        w.visible_sent = visible
+        w.send(result_session.Command { kind: "live", ids: move live, visible })
+    }
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let .Some(id) = visible else {
+        return
+    }
+    let wanted: Vec<u64> = app.workspaces[wi].tabs[ti].page_rows()
+    let loaded: bool = match app.workspaces[wi].tabs[ti].paged {
+        .Some(p) => p.window == wanted
+        .None => true
+    }
+    if loaded {
+        return
+    }
+    if wanted.is_empty() {
+        app.set_page(wi, ti, move wanted, [])
+        return
+    }
+    if w.asked is .Some(a) {
+        if a.0 == id && a.1 == wanted {
+            return
+        }
+    }
+    app.note_page_requested(wi, ti, wanted[0])
+    w.send(result_session.Command { kind: "page", id, rows: wanted.clone() })
+    w.asked = .Some((id, move wanted))
+}
+
+/// The tab showing result `id`, if it still waits for this page.
+priv fn tab_waiting_for(app: studio_ui.StudioApp, id: u64, window: Vec<u64>) -> Option<(u64, u64)> {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].store_id == .Some(id) && app.workspaces[wi].tabs[ti].page_rows() == window {
+                return .Some((wi, ti))
+            }
+        }
+    }
+    .None
+}
+
+priv fn end_state(name: str) -> studio_ui.ResultState {
+    if name == "complete" {
+        .Complete
+    } else if name == "cancelled" {
+        .Cancelled
+    } else if name == "capped" {
+        .Capped
+    } else if name == "no_space" {
+        .NoSpace
+    } else {
+        .Failed
+    }
+}
+
+pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move ev: result_session.Event) {
+    let now: u64 = app.clock_ms
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    if ev.kind == "described" {
+        app.note_run_columns(ev.id, ev.columns)
+    } else if ev.kind == "progress" {
+        app.note_run_progress(ev.id, ev.rows, ev.bytes, now)
+    } else if ev.kind == "ended" {
+        let state: studio_ui.ResultState = end_state(ev.state)
+        app.end_run(ev.id, state, ev.detail, now)
+        let others: Vec<u64> = [i for i in w.schema_changes if i != ev.id]
+        if others.len() != w.schema_changes.len() && state == .Complete {
+            app.pending_actions.push(studio_ui.PendingAction { kind: "load_schema" })
+        }
+        w.schema_changes = move others
+        if app.workspaces[wi].tabs[ti].store_id == .Some(ev.id) {
+            if app.workspaces[wi].tabs[ti].result_tab == .Json {
+                request_text(app, mut w, "json", JSON_MAX_ROWS)
+            }
+            if !app.workspaces[wi].tabs[ti].result_search.trim().is_empty() {
+                start_search(mut app, mut w)
+            }
+        }
+    } else if ev.kind == "page" {
+        if tab_waiting_for(app, ev.id, ev.window) is .Some(at) {
+            app.set_page(at.0, at.1, ev.window.clone(), ev.cells.clone())
+        }
+    } else if ev.kind == "page_failed" {
+        if tab_waiting_for(app, ev.id, ev.window) is .Some(at) {
+            app.fail_page(at.0, at.1, ev.window.clone(), ev.detail)
+        }
+    } else if ev.kind == "search" {
+        if ev.seq == w.search_seq && app.workspaces[wi].tabs[ti].store_id == .Some(ev.id) {
+            app.extend_search(wi, ti, ev.hits, ev.scanned, ev.done)
+        }
+    } else if ev.kind == "released" {
+        for id in ev.ids {
+            app.mark_released(id)
+        }
+    } else if ev.kind == "usage" {
+        app.results_bytes = ev.bytes
+    }
+}
+
+/// Applies copied or JSON text. The page puts copied text on the clipboard itself.
+pub fn apply_result_text(mut app: studio_ui.StudioApp, mut w: WebResults, ev: result_session.Event, move text: str) {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    if ev.format == "json" {
+        if ev.seq == w.json_seq && app.workspaces[wi].tabs[ti].store_id == .Some(ev.id) {
+            app.set_result_json(if ev.detail.is_empty() { move text } else { "" })
+        }
+        return
+    }
+    if !ev.detail.is_empty() {
+        app.flash(ev.detail)
+    } else if ev.rows < ev.total {
+        app.flash("Copied the first ${studio_ui.group_digits(ev.rows)} of ${studio_ui.group_digits(ev.total)} rows")
+    } else {
+        app.flash("Copied ${studio_ui.group_digits(ev.rows)} rows")
+    }
+}
+
+/// The worker and its files are gone, such as after returning with the Back button.
+pub fn results_lost(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    for id in app.live_results() {
+        app.end_run(id, .Cancelled, "", app.clock_ms)
+        app.mark_released(id)
+    }
+    app.results_bytes = 0u64
+    w.outbox = []
+    w.live_sent = []
+    w.visible_sent = .None
+    w.asked = .None
+    w.schema_changes = []
+}
+
+@export("studio_results_event")
+pub fn studio_results_event(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let ev: Option<result_session.Event> = try {
+        .Some(std.json.decode<result_session.Event>(std.text.from_utf8_lossy(raw))?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let ok: u32 = if move ev is .Some(e) {
+        apply_result_event(mut sess.app, mut sess.results, move e)
+        settle(mut sess)
+        1u32
+    } else {
+        0u32
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+@export("studio_results_text")
+pub fn studio_results_text(handle: u64, raw: [u8], text: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let ev: Option<result_session.Event> = try {
+        .Some(std.json.decode<result_session.Event>(std.text.from_utf8_lossy(raw))?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let is_copy: u32 = if ev is .Some(e) {
+        let body: str = if e.format == "json" { std.text.from_utf8_lossy(text) } else { "" }
+        apply_result_text(mut sess.app, mut sess.results, e, move body)
+        if e.format == "copy" { 1u32 } else { 0u32 }
+    } else {
+        0u32
+    }
+    settle(mut sess)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    is_copy
+}
+
+@export("studio_results_lost")
+pub fn studio_results_lost(handle: u64) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    results_lost(mut sess.app, mut sess.results)
+    settle(mut sess)
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+@export("studio_results_unavailable")
+pub fn studio_results_unavailable(handle: u64) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    sess.results.unavailable = true
+    sess.results.outbox = []
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+/// Deletes every result, such as when the access token changes.
+@export("studio_results_clear")
+pub fn studio_results_clear(handle: u64) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    results_lost(mut sess.app, mut sess.results)
+    sess.results.send(result_session.Command { kind: "clear" })
+    settle(mut sess)
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+/// Copies the next worker command to `out` and returns its length, or 0 when there is none. When `out` is
+/// too small the command is kept, so the caller can try again with more room.
+@export("studio_results_command")
+pub fn studio_results_command(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    take_result_actions(mut sess.app, mut sess.results)
+    sync_results(mut sess.app, mut sess.results)
+    let n: u64 = 0u64
+    if sess.results.next_command() is .Some(json) {
+        let raw: Vec<u8> = std.bytes.of_str(json)
+        n = raw.len()
+        if n <= out.len() {
+            for i in 0u64..n {
+                out[i] = raw[i]
+            }
+        } else {
+            sess.results.unsend(json)
+        }
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n.to_u32()
+}
+
+/// Whether the page should keep drawing: a query is running, or something is still fading.
+@export("studio_needs_tick")
+pub fn studio_needs_tick(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let yes: bool = sess.app.needs_tick()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    if yes { 1u32 } else { 0u32 }
+}
+
+@export("studio_set_reduced_motion")
+pub fn studio_set_reduced_motion(handle: u64, enabled: u32) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    sess.app.reduced_motion = enabled != 0u32
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+/// Brings results in line with the app after any change, and redraws.
+priv fn settle(mut sess: StudioSession) {
+    take_result_actions(mut sess.app, mut sess.results)
+    sync_results(mut sess.app, mut sess.results)
+    sess.surface.win.invalidate()
+}

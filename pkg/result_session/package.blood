@@ -1,0 +1,13 @@
+/// Keeps query results for a browser tab: receives them as Arrow, stores them, and serves pages,
+/// searches and text. Runs inside a web worker, so nothing here touches the page.
+Package {
+    name: "result_session"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../domain" } }
+        Dep { name: "result_view", source: .Path { path: "../result_view" } }
+        Dep { name: "result_store", source: .Path { path: "../result_store" } }
+        Dep { name: "arrow", source: .Blood }
+    ]
+}

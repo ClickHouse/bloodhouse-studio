@@ -1,0 +1,72 @@
+namespace result_session
+
+@derive(Eq, Show, std.Json)
+pub struct ParamValue {
+    pub name: str
+    pub value: str
+}
+
+/// Body of `POST /api/v1/queries/stream`.
+@derive(Eq, Show, std.Json)
+pub struct QueryRequest {
+    pub id: str = ""
+    pub sql: str = ""
+    pub params: Vec<domain.ParamSpec> = []
+    pub values: Vec<ParamValue> = []
+    pub expected_epoch: Option<u64> = .None
+    pub connection_id: Option<str> = .None
+    pub view: result_view.GridView = result_view.GridView {}
+    pub view_columns: Vec<domain.ColumnMeta> = []
+    pub saved_query_name: Option<str> = .None
+    pub plain_settings: bool = false
+}
+
+/// Page to worker. `kind` says which fields matter.
+@derive(Eq, Show, std.Json)
+pub struct Command {
+    /// `start`, `stop`, `live`, `page`, `search`, `text`, `cell` or `clear`.
+    pub kind: str
+    pub id: u64 = 0u64
+    pub request: Option<QueryRequest> = .None
+    /// `live`: every result a query tab still needs. Anything else is deleted.
+    pub ids: Vec<u64> = []
+    pub visible: Option<u64> = .None
+    /// `page` and `text`: result rows to read.
+    pub rows: Vec<u64> = []
+    pub seq: u64 = 0u64
+    pub needle: str = ""
+    /// `text`: `copy` or `json`. `limit` is how many rows there are in all.
+    pub format: str = ""
+    pub limit: u64 = 0u64
+    pub row: u64 = 0u64
+    pub col: u64 = 0u64
+    pub offset: u64 = 0u64
+}
+
+/// Worker to page, except `fetch` and `abort`, which the worker's own host carries out.
+@derive(Eq, Show, std.Json)
+pub struct Event {
+    /// `described`, `progress`, `ended`, `page`, `page_failed`, `search`, `text`, `cell`, `released`,
+    /// `usage`, `fetch` or `abort`.
+    pub kind: str
+    pub id: u64 = 0u64
+    pub columns: Vec<domain.ColumnMeta> = []
+    pub rows: u64 = 0u64
+    pub bytes: u64 = 0u64
+    /// `ended`: `complete`, `cancelled`, `capped`, `no_space` or `failed`.
+    pub state: str = ""
+    pub detail: str = ""
+    pub window: Vec<u64> = []
+    pub cells: Vec<Vec<domain.CellValue>> = []
+    pub seq: u64 = 0u64
+    /// `search`: matches found since the last message, starting at match number `offset`.
+    pub hits: Vec<u64> = []
+    pub scanned: u64 = 0u64
+    pub done: bool = false
+    pub format: str = ""
+    pub text: str = ""
+    pub total: u64 = 0u64
+    pub offset: u64 = 0u64
+    pub ids: Vec<u64> = []
+    pub request: Option<QueryRequest> = .None
+}
