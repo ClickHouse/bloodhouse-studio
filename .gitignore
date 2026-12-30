@@ -1,0 +1,6 @@
+.DS_Store
+
+# Build outputs (see README build steps)
+/bloodhouse-studio-server
+/apps/studio_desktop/bloodhouse-studio
+/apps/studio_web/host/studio.wasm
