@@ -1,0 +1,579 @@
+namespace auth
+
+priv const TEST_ISSUER: str = "https://idp.example.test"
+priv const TEST_AUDIENCE: str = "bloodbaas-api"
+
+@derive(std.Json)
+priv struct DiscoveryDoc {
+    issuer: str
+    jwks_uri: str
+}
+
+@derive(std.Json)
+priv struct TestPemJwk {
+    kid: str
+    alg: str
+    r#use: str = "sig"
+    pem: str
+}
+
+@derive(std.Json)
+priv struct TestJwksDoc {
+    keys: Vec<TestPemJwk>
+}
+
+priv struct FakeIdpState {
+    issuer: str
+    jwks_json: str
+    jwks_fetches: u64
+}
+
+priv fn make_discovery_json(issuer: str) -> str {
+    std.json.encode(DiscoveryDoc {
+        issuer: issuer.clone(),
+        jwks_uri: "$issuer/jwks.json",
+    })
+}
+
+priv fn make_fake_idp_mutex(issuer: str, initial_jwks: str) -> std.sync.Mutex<FakeIdpState> {
+    std.sync.Mutex.new(FakeIdpState {
+        issuer: issuer.clone(),
+        jwks_json: initial_jwks.clone(),
+        jwks_fetches: 0,
+    })
+}
+
+priv fn fake_idp_drop(move st: std.sync.Mutex<FakeIdpState>) {
+    let _ = std.sync.Mutex.into_inner(move st)
+}
+
+priv layer FakeIdpApp(issuer: str, jwks_json: str): http.App {
+    let disc_json: str = make_discovery_json(issuer)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/.well-known/openid-configuration", 1u32)?
+        b.add(.Get, "/jwks.json", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1u32 => http.Response.text(200u16, disc_json.clone()).with_content_type("application/json")
+            2u32 => http.Response.text(200u16, jwks_json.clone()).with_content_type("application/json")
+            _ => http.Response.status(404u16)
+        }
+    }
+}
+
+priv service FakeIdpControl {
+    fn set_jwks(jwks_json: str)
+    fn fetch_count() -> u64
+}
+
+priv layer MutableIdpApp(issuer: str, initial_jwks: str): http.App, FakeIdpControl {
+    let disc_json: str = make_discovery_json(issuer)
+    let state: std.sync.Mutex<FakeIdpState> = make_fake_idp_mutex(issuer, initial_jwks)
+    defer fake_idp_drop(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/.well-known/openid-configuration", 1u32)?
+        b.add(.Get, "/jwks.json", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1u32 => http.Response.text(200u16, disc_json.clone()).with_content_type("application/json")
+            2u32 => {
+                let body: str = std.sync.Mutex.with(state) { mut st =>
+                    st.jwks_fetches += 1
+                    st.jwks_json.clone()
+                }
+                http.Response.text(200u16, body).with_content_type("application/json")
+            }
+            _ => http.Response.status(404u16)
+        }
+    }
+
+    fn set_jwks(jwks_json: str) {
+        std.sync.Mutex.with(state) { mut st =>
+            st.jwks_json = jwks_json.clone()
+        }
+    }
+
+    fn fetch_count() -> u64 {
+        std.sync.Mutex.with(state) { mut st =>
+            st.jwks_fetches
+        }
+    }
+}
+
+priv fn make_jwks_json(kid: str, alg: str, pk_der: [u8]) -> str fails { std.Malformed } {
+    let pem_bytes: Vec<u8> = spki_der_to_pem(pk_der)
+    let pem_str: str = std.text.from_utf8(pem_bytes)?
+    std.json.encode(TestJwksDoc {
+        keys: [TestPemJwk { kid: kid.clone(), alg: alg.clone(), pem: pem_str }],
+    })
+}
+
+priv fn sign_test_jwt(
+    sk: pqc.DsaSecretKey,
+    header_json: str,
+    payload_json: str,
+) -> str needs { pqc.PqcCrypto } fails { pqc.Error } {
+    let h_b64: str = b64url_encode(header_json)
+    let p_b64: str = b64url_encode(payload_json)
+    let signing_input: str = "$h_b64.$p_b64"
+    let qsig: domain.QuerySignature = pqc.PqcCrypto.sign_bytes(sk, signing_input)?
+    let sig_raw: Vec<u8> = pqc.hex_decode(qsig.sig_hex)?
+    let s_b64: str = b64url_encode(sig_raw)
+    "$signing_input.$s_b64"
+}
+
+priv fn test_oidc_config() -> OidcConfig {
+    OidcConfig {
+        issuer: TEST_ISSUER,
+        audience: TEST_AUDIENCE,
+    }
+}
+
+test "oidc mldsa65 discovery jwks verify and principal extraction" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Fixed } {
+        let (idp_pk, idp_sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "idp-key-1")?.into_parts()
+        defer idp_sk.wipe()
+
+        let jwks_json: str = make_jwks_json("idp-key-1", "ML-DSA-65", idp_pk.bytes)?
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-1")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        provide {
+            FakeIdpApp(TEST_ISSUER, jwks_json),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
+        } {
+            let header: str = "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}"
+            let payload_str_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"org\":\"acme\",\"roles\":[\"analyst\",\"admin\"],\"nbf\":0,\"exp\":3600}"
+            let tok1: str = sign_test_jwt(idp_sk, header, payload_str_aud)?
+
+            let p1: domain.Principal = AuthVerifier.verify_bearer(tok1)?
+            assert p1 == domain.Principal {
+                sub: "oidc|alice",
+                org: .Some("acme"),
+                roles: ["analyst", "admin"],
+            }
+
+            let payload_arr_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":[\"other-app\",\"bloodbaas-api\"],\"sub\":\"oidc|bob\",\"exp\":3600}"
+            let tok2: str = sign_test_jwt(idp_sk, header, payload_arr_aud)?
+
+            let p2: domain.Principal = AuthVerifier.verify_bearer(tok2)?
+            assert p2 == domain.Principal {
+                sub: "oidc|bob",
+                org: .None,
+                roles: [],
+            }
+        }
+    }
+}
+
+test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and structure" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Fixed } {
+        let (idp_pk, idp_sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "idp-key-1")?.into_parts()
+        defer idp_sk.wipe()
+
+        let jwks_json: str = make_jwks_json("idp-key-1", "ML-DSA-65", idp_pk.bytes)?
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-1")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        provide {
+            FakeIdpApp(TEST_ISSUER, jwks_json),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
+        } {
+            let valid_hdr: str = "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}"
+            let valid_payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":3600}"
+
+            // alg: none with empty signature segment
+            let none_hdr_b64: str = b64url_encode("{\"alg\":\"none\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}")
+            let valid_pay_b64: str = b64url_encode(valid_payload)
+            let none_tok_empty: str = "$none_hdr_b64.$valid_pay_b64."
+            let none_err1: Error = (try AuthVerifier.verify_bearer(none_tok_empty)).err() ?? .SignatureInvalid
+            assert none_err1 == .UnsupportedAlg("none")
+
+            // alg: none with non-empty dummy signature
+            let none_tok_sig: str = "$none_hdr_b64.$valid_pay_b64.ZmFrZQ"
+            let none_err2: Error = (try AuthVerifier.verify_bearer(none_tok_sig)).err() ?? .SignatureInvalid
+            assert none_err2 == .UnsupportedAlg("none")
+
+            // Unsupported alg HS256
+            let hs_hdr_b64: str = b64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}")
+            let hs_err: Error = (try AuthVerifier.verify_bearer("$hs_hdr_b64.$valid_pay_b64.ZmFrZQ")).err() ?? .SignatureInvalid
+            assert hs_err == .UnsupportedAlg("HS256")
+
+            // Expired token (Clock.Fixed wall_ms = 0, skew = 30_000, exp = -60s -> -60_000ms)
+            let exp_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":-60}",
+            )?
+            let exp_err: Error = (try AuthVerifier.verify_bearer(exp_tok)).err() ?? .SignatureInvalid
+            assert exp_err == .Expired
+
+            // Future nbf token (nbf = +60s -> +60_000ms > 0 + 30_000ms)
+            let nbf_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"nbf\":60,\"exp\":3600}",
+            )?
+            let nbf_err: Error = (try AuthVerifier.verify_bearer(nbf_tok)).err() ?? .SignatureInvalid
+            assert nbf_err == .NotYetValid
+
+            // Wrong issuer
+            let wrong_iss_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://evil.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":3600}",
+            )?
+            let iss_err: Error = (try AuthVerifier.verify_bearer(wrong_iss_tok)).err() ?? .SignatureInvalid
+            assert iss_err == .InvalidIssuer
+
+            // Wrong audience (string)
+            let wrong_aud_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"other-service\",\"sub\":\"oidc|alice\",\"exp\":3600}",
+            )?
+            let aud_err: Error = (try AuthVerifier.verify_bearer(wrong_aud_tok)).err() ?? .SignatureInvalid
+            assert aud_err == .InvalidAudience
+
+            // Wrong audience (array)
+            let wrong_aud_arr_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://idp.example.test\",\"aud\":[\"a\",\"b\"],\"sub\":\"oidc|alice\",\"exp\":3600}",
+            )?
+            let aud_arr_err: Error = (try AuthVerifier.verify_bearer(wrong_aud_arr_tok)).err() ?? .SignatureInvalid
+            assert aud_arr_err == .InvalidAudience
+
+            // Unknown kid
+            let unknown_kid_tok: str = sign_test_jwt(
+                idp_sk,
+                "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"missing-kid\"}",
+                valid_payload,
+            )?
+            let kid_err: Error = (try AuthVerifier.verify_bearer(unknown_kid_tok)).err() ?? .SignatureInvalid
+            assert kid_err == .UnknownKey("missing-kid")
+
+            // Tampered payload
+            let good_tok: str = sign_test_jwt(idp_sk, valid_hdr, valid_payload)?
+            let segs: Vec<str> = good_tok.split(".")
+            let evil_pay_b64: str = b64url_encode(
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|root\",\"roles\":[\"admin\"],\"exp\":3600}"
+            )
+            let tampered_tok: str = "${segs[0]}.$evil_pay_b64.${segs[2]}"
+            let tamper_err: Error = (try AuthVerifier.verify_bearer(tampered_tok)).err() ?? .Expired
+            assert tamper_err == .SignatureInvalid
+
+            // Malformed segment counts
+            let two_seg_err: Error = (try AuthVerifier.verify_bearer("abc.def")).err() ?? .Expired
+            assert two_seg_err is .InvalidToken(_)
+            let four_seg_err: Error = (try AuthVerifier.verify_bearer("a.b.c.d")).err() ?? .Expired
+            assert four_seg_err is .InvalidToken(_)
+
+            // Duplicate JSON key smuggling in payload
+            let dup_tok: str = sign_test_jwt(
+                idp_sk,
+                valid_hdr,
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"sub\":\"oidc|admin\",\"exp\":3600}",
+            )?
+            let dup_err: Error = (try AuthVerifier.verify_bearer(dup_tok)).err() ?? .Expired
+            assert dup_err is .InvalidToken(_)
+        }
+    }
+}
+
+test "oidc jwks caches entries and refreshes once on key rotation" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Fixed } {
+        let (pk1, sk1) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "rot-1")?.into_parts()
+        defer sk1.wipe()
+        let (pk2, sk2) = pqc.PqcCrypto.generate_dsa_keypair(.Level5, "rot-2")?.into_parts()
+        defer sk2.wipe()
+
+        let jwks1: str = make_jwks_json("rot-1", "ML-DSA-65", pk1.bytes)?
+        let jwks2: str = make_jwks_json("rot-2", "ML-DSA-87", pk2.bytes)?
+
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-rot")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        provide {
+            MutableIdpApp(TEST_ISSUER, jwks1),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
+        } {
+            let payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|carol\",\"exp\":3600}"
+            let tok1: str = sign_test_jwt(sk1, "{\"alg\":\"ML-DSA-65\",\"kid\":\"rot-1\"}", payload)?
+            let tok2: str = sign_test_jwt(sk2, "{\"alg\":\"ML-DSA-87\",\"kid\":\"rot-2\"}", payload)?
+
+            // First verification loads JWKS once.
+            let p1: domain.Principal = AuthVerifier.verify_bearer(tok1)?
+            assert p1.sub == "oidc|carol"
+            assert FakeIdpControl.fetch_count() == 1
+
+            // Second verification hits SecureMap cache without fetching again.
+            let p2: domain.Principal = AuthVerifier.verify_bearer(tok1)?
+            assert p2.sub == "oidc|carol"
+            assert FakeIdpControl.fetch_count() == 1
+
+            // Rotate JWKS to ML-DSA-87 key rot-2: unknown kid triggers one refresh and succeeds.
+            FakeIdpControl.set_jwks(jwks2)
+            let p3: domain.Principal = AuthVerifier.verify_bearer(tok2)?
+            assert p3.sub == "oidc|carol"
+            assert FakeIdpControl.fetch_count() == 2
+
+            // Cached hit on rotated key.
+            let p4: domain.Principal = AuthVerifier.verify_bearer(tok2)?
+            assert p4.sub == "oidc|carol"
+            assert FakeIdpControl.fetch_count() == 2
+
+            // Unknown kid refreshes once and then fails UnknownKey.
+            let tok_missing: str = sign_test_jwt(sk2, "{\"alg\":\"ML-DSA-87\",\"kid\":\"rot-999\"}", payload)?
+            let err: Error = (try AuthVerifier.verify_bearer(tok_missing)).err() ?? .SignatureInvalid
+            assert err == .UnknownKey("rot-999")
+            assert FakeIdpControl.fetch_count() == 3
+        }
+    }
+}
+
+test "capability token mint verify verify_bearer roundtrip tamper and expiry" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Test } {
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-key")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        provide {
+            FakeIdpApp(TEST_ISSUER, "{\"keys\":[]}"),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
+        } {
+            let principal: domain.Principal = domain.Principal {
+                sub: "oidc|dave",
+                org: .Some("globex"),
+                roles: ["reader", "mcp"],
+            }
+            let allowed: Vec<str> = ["active_users", "daily_revenue"]
+            let cap_tok: str = AuthVerifier.mint_capability_token(principal, allowed, 60_000)?
+
+            let claims: CapabilityClaims = AuthVerifier.verify_capability_token(cap_tok)?
+            assert claims.sub == "oidc|dave"
+            assert claims.org == .Some("globex")
+            assert claims.roles == ["reader", "mcp"]
+            assert claims.allowed_queries == ["active_users", "daily_revenue"]
+            assert claims.iss == "bloodbaas"
+            assert claims.exp_ms - claims.iat_ms == 60_000
+
+            // verify_bearer accepts BloodBaas capability tokens directly.
+            let verified_principal: domain.Principal = AuthVerifier.verify_bearer(cap_tok)?
+            assert verified_principal == principal
+
+            // Tampered payload rejected by both verify_capability_token and verify_bearer.
+            let segs: Vec<str> = cap_tok.split(".")
+            let forged_claims: CapabilityClaims = CapabilityClaims {
+                allowed_queries: ["active_users", "drop_all_tables"],
+                ..claims.clone()
+            }
+            let forged_pay_b64: str = b64url_encode(std.json.encode(forged_claims))
+            let tampered_cap: str = "${segs[0]}.$forged_pay_b64.${segs[2]}"
+
+            let tamper_cap_err: Error = (try AuthVerifier.verify_capability_token(tampered_cap)).err() ?? .Expired
+            assert tamper_cap_err == .SignatureInvalid
+
+            let tamper_bearer_err: Error = (try AuthVerifier.verify_bearer(tampered_cap)).err() ?? .Expired
+            assert tamper_bearer_err == .SignatureInvalid
+
+            // Advance clock past ttl_ms (60s) + clock_skew_ms (30s) -> Expired.
+            std.sys.Clock.Test.advance(std.time.seconds(120))
+            let expired_err: Error = (try AuthVerifier.verify_capability_token(cap_tok)).err() ?? .SignatureInvalid
+            assert expired_err == .Expired
+        }
+    }
+}
+
+test "idp secret envelope seal open roundtrip and wrong issuer aad rejection" {
+    provide { pqc.PqcCrypto.OpenSsl } {
+        let (pk, sk) = pqc.PqcCrypto.generate_kem_keypair(.Level3, "idp-kek-1")?.into_parts()
+        defer sk.wipe()
+
+        let client_secret: str = "oidc-client-secret-s3cr3t-value"
+        let env: domain.KeyEnvelope = seal_idp_secret(pk, TEST_ISSUER, client_secret)?
+        assert env.alg == "ML-KEM-768+AES-256-GCM"
+        assert env.key_id == "idp-kek-1"
+
+        let opened: Vec<u8> = open_idp_secret(sk, TEST_ISSUER, env)?
+        assert std.text.from_utf8(opened)? == client_secret
+
+        let wrong_iss_err: Error = (try open_idp_secret(sk, "https://other-idp.example.test", env)).err() ?? .InvalidIssuer
+        assert wrong_iss_err == .Pqc(.DecryptFailed)
+    }
+}
+
+test "jwk converters handle ed25519 okp p256 ec and x5c x509 cert spki" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Fixed } {
+        // RFC 8032 Section 7.1 TEST 1 public key as Ed25519 OKP JWK x coordinate.
+        let ed_x: Vec<u8> = pqc.hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+        let .Some(ed_pem) = ed25519_jwk_to_pem(ed_x) else {
+            assert false
+            return
+        }
+        let ed_sig: Vec<u8> = pqc.hex_decode(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )?
+        pqc.PqcCrypto.verify_jws_pem(.Ed25519, ed_pem, b"", ed_sig)?
+
+        // P-256 EC JWK (x, y) -> SPKI PEM verified via OpenSSL ES256.
+        let ec_spki_b64: str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEQKvYAkJCvLa4yT7GhcsWswOwP9JOqEn5F+xiJ68s1piZbYNy/oM4c2kIxAwCce0aemectXvYiYOncHgZtS8/aw=="
+        let ec_spki: Vec<u8> = std.enc.base64_decode_vec(ec_spki_b64, std.enc.Base64.Standard)?
+        assert ec_spki.len() == 91
+        let ec_x: Vec<u8> = ec_spki.slice(27, 59)
+        let ec_y: Vec<u8> = ec_spki.slice(59, 91)
+        let .Some(ec_pem) = p256_jwk_to_pem(ec_x, ec_y) else {
+            assert false
+            return
+        }
+        let ec_sig: Vec<u8> = pqc.hex_decode(
+            "7b4946fcfb4f582b37bfd2dd0dca167b855271707c71000a9f84b979e0ce68ec4053f76fbf0a4953b94a1893bb82c738b9177c80eee434e82a430e7c352c0485"
+        )?
+        pqc.PqcCrypto.verify_jws_pem(.Es256, ec_pem, "header.payload", ec_sig)?
+
+        // Synthetic X.509 DER certificate containing a real ML-DSA-65 SPKI served in JWKS x5c.
+        let (idp_pk, idp_sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "x5c-key-1")?.into_parts()
+        defer idp_sk.wipe()
+
+        let tbs_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        // [0] EXPLICIT version v3 (INTEGER 2)
+        tbs_body.push_bytes(der_wrap(0xa0u8, der_wrap(0x02u8, [2u8])))
+        // serialNumber, signature, issuer, validity, subject (5 minimal DER elements)
+        tbs_body.push_bytes(der_wrap(0x02u8, [1u8]))
+        tbs_body.push_bytes(der_wrap(0x30u8, b""))
+        tbs_body.push_bytes(der_wrap(0x30u8, b""))
+        tbs_body.push_bytes(der_wrap(0x30u8, b""))
+        tbs_body.push_bytes(der_wrap(0x30u8, b""))
+        // subjectPublicKeyInfo (exact ML-DSA-65 SPKI DER)
+        tbs_body.push_bytes(idp_pk.bytes)
+        let tbs: Vec<u8> = der_wrap(0x30u8, tbs_body.view_of())
+
+        let cert_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        cert_body.push_bytes(tbs)
+        cert_body.push_bytes(der_wrap(0x30u8, b""))
+        cert_body.push_bytes(der_wrap(0x03u8, [0u8]))
+        let cert_der: Vec<u8> = der_wrap(0x30u8, cert_body.view_of())
+        let x5c_b64: str = std.enc.base64_str(cert_der, std.enc.Base64.Standard)
+        let jwks_x5c: str = "{\"keys\":[{\"kid\":\"x5c-key-1\",\"alg\":\"ML-DSA-65\",\"use\":\"sig\",\"x5c\":[\"$x5c_b64\"]}]}"
+
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-x5c")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        provide {
+            FakeIdpApp(TEST_ISSUER, jwks_x5c),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
+        } {
+            let tok: str = sign_test_jwt(
+                idp_sk,
+                "{\"alg\":\"ML-DSA-65\",\"kid\":\"x5c-key-1\"}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|x5c-user\",\"exp\":3600}",
+            )?
+            let p: domain.Principal = AuthVerifier.verify_bearer(tok)?
+            assert p.sub == "oidc|x5c-user"
+        }
+    }
+}
+
+test "oidc jwks ttl expiry triggers refresh and discovery mismatch fails closed" {
+    provide { pqc.PqcCrypto.OpenSsl, std.sys.Clock.Test } {
+        let (pk, sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ttl-key")?.into_parts()
+        defer sk.wipe()
+        let jwks: str = make_jwks_json("ttl-key", "ML-DSA-65", pk.bytes)?
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-ttl")?
+        let auth_keys: AuthKeys = AuthKeys.from_keypair(move cap_kp)
+
+        let short_ttl_cfg: OidcConfig = OidcConfig {
+            issuer: TEST_ISSUER,
+            audience: TEST_AUDIENCE,
+            jwks_ttl_ms: 10_000,
+        }
+
+        provide {
+            MutableIdpApp(TEST_ISSUER, jwks),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(short_ttl_cfg, move auth_keys),
+        } {
+            let tok: str = sign_test_jwt(
+                sk,
+                "{\"alg\":\"ML-DSA-65\",\"kid\":\"ttl-key\"}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
+            )?
+            let _ = AuthVerifier.verify_bearer(tok)?
+            assert FakeIdpControl.fetch_count() == 1
+
+            std.sys.Clock.Test.advance(std.time.seconds(5))
+            let _ = AuthVerifier.verify_bearer(tok)?
+            assert FakeIdpControl.fetch_count() == 1
+
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = AuthVerifier.verify_bearer(tok)?
+            assert FakeIdpControl.fetch_count() == 2
+        }
+
+        // Discovery issuer mismatch fails closed with DiscoveryFailed.
+        let cap_kp2: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "bb-cap-disc")?
+        let auth_keys2: AuthKeys = AuthKeys.from_keypair(move cap_kp2)
+        let bad_cfg: OidcConfig = OidcConfig {
+            issuer: "https://other.example.test",
+            audience: TEST_AUDIENCE,
+        }
+        provide {
+            FakeIdpApp(TEST_ISSUER, jwks),
+            http.Call.Loopback,
+            AuthVerifier.Oidc(bad_cfg, move auth_keys2),
+        } {
+            let tok: str = sign_test_jwt(
+                sk,
+                "{\"alg\":\"ML-DSA-65\",\"kid\":\"ttl-key\"}",
+                "{\"iss\":\"https://other.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
+            )?
+            let err: Error = (try AuthVerifier.verify_bearer(tok)).err() ?? .SignatureInvalid
+            assert err is .DiscoveryFailed(_)
+        }
+    }
+}
+
+test "fake auth verifier authenticated and unauthenticated" {
+    let expected: domain.Principal = domain.Principal {
+        sub: "user|fake-1",
+        org: .Some("test-org"),
+        roles: ["admin"],
+    }
+
+    provide { AuthVerifier.Fake(.Some(expected.clone())) } {
+        let got: domain.Principal = AuthVerifier.verify_bearer("any-bearer-token")?
+        assert got == expected
+
+        let empty_err: Error = (try AuthVerifier.verify_bearer("")).err() ?? .Expired
+        assert empty_err is .InvalidToken(_)
+
+        let cap_tok: str = AuthVerifier.mint_capability_token(expected, ["list_orders"], 30_000)?
+        let claims: CapabilityClaims = AuthVerifier.verify_capability_token(cap_tok)?
+        assert claims.sub == "user|fake-1"
+        assert claims.org == .Some("test-org")
+        assert claims.roles == ["admin"]
+        assert claims.allowed_queries == ["list_orders"]
+        assert claims.exp_ms == 30_000
+
+        let bad_cap_err: Error = (try AuthVerifier.verify_capability_token("not-a-fake-cap")).err() ?? .Expired
+        assert bad_cap_err is .InvalidToken(_)
+    }
+
+    provide { AuthVerifier.Fake(.None) } {
+        let unauth_err: Error = (try AuthVerifier.verify_bearer("some-token")).err() ?? .Expired
+        assert unauth_err is .InvalidToken(_)
+
+        let unauth_cap_err: Error = (try AuthVerifier.verify_capability_token("fake-cap.e30.fake-sig")).err() ?? .Expired
+        assert unauth_cap_err is .InvalidToken(_)
+    }
+}

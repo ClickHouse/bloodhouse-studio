@@ -1,0 +1,6 @@
+namespace verify_suite
+
+/// Marker module hosting BloodBaas formal verification specs and mutation proofs.
+pub fn suite_name() -> str {
+    "bloodbaas-formal-verify-v1"
+}

@@ -1,0 +1,25 @@
+Workspace {
+    members: [
+        "pkg/domain",
+        "pkg/engine",
+        "pkg/pqc",
+        "pkg/engine_pg",
+        "pkg/engine_ch",
+        "pkg/engine_router",
+        "pkg/auth",
+        "pkg/api",
+        "pkg/mcp_srv",
+        "apps/server",
+        "apps/studio_ui",
+        "apps/studio_web",
+        "pkg/verify_suite",
+    ]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

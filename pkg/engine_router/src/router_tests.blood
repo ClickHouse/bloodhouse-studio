@@ -1,0 +1,865 @@
+namespace engine_router
+
+priv fn make_demo_pg_store() -> engine.MemoryStore {
+    let s: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+    s.add_table(domain.TableMeta {
+        schema: "public"
+        name: "pg_orders"
+        columns: [domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }]
+    })
+    s
+}
+
+priv fn make_demo_ch_store() -> engine.MemoryStore {
+    let s: engine.MemoryStore = engine.MemoryStore.new(.ClickHouse)
+    s.add_table(domain.TableMeta {
+        schema: "analytics"
+        name: "ch_events"
+        columns: [domain.ColumnMeta { name: "event_id", data_type: "UInt64", nullable: false }]
+    })
+    s
+}
+
+test "atomic switch increments epoch, rejects stale CAS, and isolates in-flight ConnectionPin" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-k1")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+            let ch_store: engine.MemoryStore = make_demo_ch_store()
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                pg_store.share(),
+                .Postgres,
+                ConfiguredProfiles {},
+                false,
+                .Some(move pg_store),
+                .Some(move ch_store),
+            )
+            let obs: RuntimeConnectionManager = mgr.share()
+            defer RuntimeConnectionManager.release(move obs)
+
+            provide { DynamicRouter(move mgr) } {
+                let st1: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert st1.epoch == 1u64
+                assert st1.engine == .Postgres
+                assert st1.mode == .Memory
+                assert !st1.runtime_dsn_allowed
+
+                // Runtime DSN rejected when disabled
+                let dsn_res: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .ClickHouse(engine.ClickHouseTarget { base_url: "http://127.0.0.1:8123" })
+                    },
+                )
+                assert dsn_res == .Err(.RuntimeDsnDisabled)
+                assert engine.ConnectionRouter.status().epoch == 1u64
+
+                // Pin epoch 1 BEFORE switching to ClickHouse
+                {
+                    let pin1: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin()?
+                    defer engine.ConnectionRouter.release_pin(move pin1)
+                    assert pin1.scope.epoch == 1u64
+                    assert pin1.scope.engine == .Postgres
+                    assert obs.in_flight_count() == 1u64
+
+                    // Stale expected_epoch fails with EpochConflict
+                    let cas_res: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                        engine.SwitchRequest {
+                            target: .DemoMemory { engine: .ClickHouse }
+                            expected_epoch: .Some(99u64)
+                        },
+                    )
+                    assert cas_res == .Err(.EpochConflict { expected: 99u64, actual: 1u64 })
+
+                    // Valid switch bumps epoch to 2 and swaps active backend
+                    let st2: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                        engine.SwitchRequest {
+                            target: .DemoMemory { engine: .ClickHouse }
+                            expected_epoch: .Some(1u64)
+                        },
+                    )?
+                    assert st2.epoch == 2u64
+                    assert st2.engine == .ClickHouse
+
+                    // Acquire pin 2 on new active backend
+                    {
+                        let pin2: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin()?
+                        defer engine.ConnectionRouter.release_pin(move pin2)
+                        assert pin2.scope.epoch == 2u64
+                        assert pin2.scope.engine == .ClickHouse
+                        assert obs.in_flight_count() == 2u64
+
+                        // Pin 1 STILL executes against Postgres demo store; pin 2 executes against ClickHouse demo store
+                        let pg_tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin1)?
+                        assert pg_tables.len() == 1u64
+                        assert pg_tables[0].name == "pg_orders"
+
+                        let ch_tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin2)?
+                        assert ch_tables.len() == 1u64
+                        assert ch_tables[0].name == "ch_events"
+                    }
+                    assert obs.in_flight_count() == 1u64
+                }
+                assert obs.in_flight_count() == 0u64
+
+                // Switching back to Postgres bumps epoch monotonically to 3 (never reused)
+                let st3: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .DemoMemory { engine: .Postgres }
+                        expected_epoch: .Some(2u64)
+                    },
+                )?
+                assert st3.epoch == 3u64
+                assert st3.engine == .Postgres
+            }
+        }
+    }
+}
+
+test "failed ClickHouse probe preserves active engine and epoch" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-ch-fail")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let ch_profile: engine.ClickHouseTarget = engine.ClickHouseTarget {
+                base_url: "http://127.0.0.1:8123"
+                database: "analytics"
+                user: "default"
+                password: "secret-password"
+            }
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                ConfiguredProfiles {
+                    postgres: .None
+                    clickhouse: .Some(ch_profile)
+                },
+                true,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                http.ClientStubCtrl.on_post("/", 500, "connection refused")
+                let fail_res: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .Profile { engine: .ClickHouse }
+                    },
+                )
+                assert fail_res is .Err(.ProbeFailed(_))
+                let still_pg: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert still_pg.epoch == 1u64
+                assert still_pg.engine == .Postgres
+            }
+        }
+    }
+}
+
+test "runtime ClickHouse switch probes, bootstraps, redacts credentials, and dispatches schema" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-ch-k1")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let ch_profile: engine.ClickHouseTarget = engine.ClickHouseTarget {
+                base_url: "http://127.0.0.1:8123"
+                database: "analytics"
+                user: "default"
+                password: "secret-password"
+            }
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                ConfiguredProfiles {
+                    postgres: .None
+                    clickhouse: .Some(ch_profile)
+                },
+                true,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                // Probe + bootstrap returns a valid JSONCompact row; subsequent schema call uses a separate stub check.
+                http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\"]\n[\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_live_events\",\"id\",\"UInt64\"]\n")
+                let sw: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .Profile { engine: .ClickHouse }
+                        expected_epoch: .Some(1u64)
+                    },
+                )?
+                assert sw.epoch == 2u64
+                assert sw.mode == .ClickHouse
+                assert sw.engine == .ClickHouse
+                assert !sw.target_summary.contains("secret-password")
+                assert !sw.connection_id.contains("secret-password")
+
+                let pin: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin()?
+                defer engine.ConnectionRouter.release_pin(move pin)
+                let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+                assert tables.len() == 1u64
+                assert tables[0].schema == "analytics"
+                assert tables[0].name == "ch_live_events"
+            }
+        }
+    }
+}
+
+test "adapter dispatch proof covers real Postgres and ClickHouse engine layers with SharedDsaKeys" {
+    provide { pqc.PqcCrypto.Test, sql.Recorder(.Postgres), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "dispatch-shared")?
+            let shared_keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            defer pqc.SharedDsaKeys.release(move shared_keys)
+
+            sql.RecorderCtrl.push_rows(sql.Rows {
+                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable"]
+                items: [sql.Record { vals: [sql.text("public"), sql.text("pg_table"), sql.text("id"), sql.text("bigint"), sql.text("NO")] }]
+            })
+            let pg_tables: Vec<domain.TableMeta> = {
+                let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(shared_keys.share())
+                provide { engine_pg.Postgres(move kr, .Postgres) } {
+                    engine.QueryEngine.introspect_schema()?
+                }
+            }
+            assert pg_tables.len() == 1u64
+            assert pg_tables[0].name == "pg_table"
+            assert sql.RecorderCtrl.calls().len() == 1u64
+
+            http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\"]\n[\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_table\",\"id\",\"UInt64\"]\n")
+            let ch_tables: Vec<domain.TableMeta> = {
+                let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(shared_keys.share())
+                provide { engine_ch.ClickHouse(engine_ch.Config { base_url: "http://localhost:8123", database: "analytics" }, move kr) } {
+                    engine.QueryEngine.introspect_schema()?
+                }
+            }
+            assert ch_tables.len() == 1u64
+            assert ch_tables[0].name == "ch_table"
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "router rejects credential-bearing ClickHouse URLs and never echoes secrets in errors or status" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-ch-redact")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                ConfiguredProfiles {},
+                true,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                let bad_targets: Vec<(str, str)> = [
+                    ("http://admin:ch_userpass_secret@127.0.0.1:8123", "ch_userpass_secret"),
+                    ("http://127.0.0.1:8123/?token=ch_token_secret", "ch_token_secret"),
+                    ("http://127.0.0.1:8123/#ch_frag_secret", "ch_frag_secret"),
+                ]
+                for item in bad_targets {
+                    let target: engine.SwitchTarget = .ClickHouse(engine.ClickHouseTarget {
+                        base_url: item.0.clone()
+                        database: "analytics"
+                        user: "ro"
+                        password: "ch_hdr_password"
+                    })
+                    let test_res: Result<engine.ProbeReport, engine.ConnectionError> = try engine.ConnectionRouter.test_connection(target)
+                    assert test_res is .Err(.InvalidTarget(_))
+                    let test_err: str = "$test_res"
+                    assert !test_err.contains(item.1)
+                    assert !test_err.contains("ch_hdr_password")
+                    assert !test_err.contains(item.0)
+
+                    let sw_res: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                        engine.SwitchRequest { target },
+                    )
+                    assert sw_res is .Err(.InvalidTarget(_))
+                    let sw_err: str = "$sw_res"
+                    assert !sw_err.contains(item.1)
+                    assert !sw_err.contains("ch_hdr_password")
+                    assert !sw_err.contains(item.0)
+                }
+
+                // Active status stays untouched at epoch 1 and contains no leaked credentials.
+                let st: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert st.epoch == 1u64
+                assert st.engine == .Postgres
+                assert !st.target_summary.contains("ch_userpass_secret")
+                assert !st.connection_id.contains("ch_userpass_secret")
+
+                // Probe failure against a valid path-prefixed ClickHouse target echoes only sanitized summary.
+                http.ClientStubCtrl.on_post("/proxy/ch", 500, "secret_backend_raw_detail")
+                let probe_fail: Result<engine.ProbeReport, engine.ConnectionError> = try engine.ConnectionRouter.test_connection(
+                    .ClickHouse(engine.ClickHouseTarget {
+                        base_url: "http://127.0.0.1:8123/proxy/ch/"
+                        database: "analytics"
+                        user: "ro"
+                        password: "ch_hdr_password"
+                    }),
+                )
+                assert probe_fail is .Err(.ProbeFailed(_))
+                let pf_str: str = "$probe_fail"
+                assert !pf_str.contains("ch_hdr_password")
+                assert !pf_str.contains("secret_backend_raw_detail")
+            }
+        }
+    }
+}
+
+priv struct ConcurrentChState {
+    inserted_versions: Vec<(str, u64)>
+    in_save_window: u64
+    overlap_count: u64
+}
+
+/// Linear by its `Shared` field; left without `linear` so `ConcurrentClickHouseApp` stays `Shareable`.
+priv struct ConcurrentChStore {
+    inner: Shared<Mutex<ConcurrentChState>>
+}
+
+priv fn ConcurrentChStore.new() -> ConcurrentChStore {
+    ConcurrentChStore {
+        inner: Shared.new_mutex(ConcurrentChState {
+            inserted_versions: []
+            in_save_window: 0u64
+            overlap_count: 0u64
+        })
+    }
+}
+
+priv fn ConcurrentChStore.share(s: ConcurrentChStore) -> ConcurrentChStore {
+    ConcurrentChStore { inner: s.inner.share() }
+}
+
+priv fn ConcurrentChStore.release(move s: ConcurrentChStore) {
+    let ConcurrentChStore { inner } = s
+    Shared.release_mutex(move inner)
+}
+
+priv fn ConcurrentChStore.versions_for(s: ConcurrentChStore, name: str) -> Vec<u64> {
+    s.inner.with_mutex { mut st =>
+        let out: Vec<u64> = []
+        for pair in st.inserted_versions {
+            if pair.0 == name {
+                out.push(pair.1)
+            }
+        }
+        out
+    }
+}
+
+priv fn ConcurrentChStore.overlap_count(s: ConcurrentChStore) -> u64 {
+    s.inner.with_mutex { mut st => st.overlap_count }
+}
+
+priv layer ConcurrentClickHouseApp(move store: ConcurrentChStore): http.App {
+    defer ConcurrentChStore.release(move store)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let body: str = std.text.from_utf8_slice(req.body_bytes()) catch {
+            std.Malformed { .. } => return http.Response.text(400u16, "bad utf8")
+        }
+        if body == "SELECT 1" {
+            return http.Response.ok("[\"1\"]\n[\"UInt8\"]\n[1]\n")
+        }
+        if body.starts_with("CREATE DATABASE ") || body.starts_with("CREATE TABLE ") || body.starts_with("EXPLAIN SYNTAX ") {
+            return http.Response.ok("")
+        }
+        if body.contains("coalesce(max(version), 0)") {
+            let raw_q: str = std.text.from_utf8_slice(req.query()) catch {
+                std.Malformed { .. } => return http.Response.text(400u16, "bad query")
+            }
+            let pairs: Vec<(str, str)> = http.parse_query_pairs(raw_q) catch {
+                err => return http.Response.text(400u16, "bad query pairs: ${err.describe()}")
+            }
+            let qname: str = ""
+            for p in pairs {
+                if p.0 == "param_qname" {
+                    qname = p.1.clone()
+                }
+            }
+            let max_v: u64 = store.inner.with_mutex { mut st =>
+                if st.in_save_window > 0u64 {
+                    st.overlap_count += 1u64
+                }
+                st.in_save_window += 1u64
+                let best: u64 = 0u64
+                for pair in st.inserted_versions {
+                    if pair.0 == qname && pair.1 > best {
+                        best = pair.1
+                    }
+                }
+                best
+            }
+            // Deliberately widen the read-max -> insert race window to prove serialization.
+            let window_wait: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            let _ = window_wait.wait_timeout(20_000_000u64)
+            std.sync.WaitFlag.close(move window_wait)
+            return http.Response.ok("[\"max_ver\"]\n[\"UInt64\"]\n[\"$max_v\"]\n")
+        }
+        if body.starts_with("INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n") {
+            let prefix_len: u64 = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n".len()
+            let json_part: str = body[prefix_len..body.len()].trim()
+            let cur: std.json.Cursor = std.json.Cursor.new(json_part)
+            let parsed: Option<(str, u64)> = try {
+                let n: str = cur.field("name")?.as_str()?
+                let v: u64 = cur.field("version")?.as_u64()?
+                .Some((n, v))
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            let .Some((name, version)) = parsed else {
+                return http.Response.text(400u16, "bad insert json")
+            }
+            // Mirror ClickHouse ReplacingMergeTree: accepts duplicate (name, version) without failing!
+            store.inner.with_mutex { mut st =>
+                st.inserted_versions.push((name, version))
+                if st.in_save_window > 0u64 {
+                    st.in_save_window -= 1u64
+                }
+            }
+            return http.Response.ok("")
+        }
+        http.Response.text(400u16, "unexpected SQL")
+    }
+}
+
+test "concurrent ClickHouse saves through DynamicRouter serialize version allocation without duplicate versions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pqc.PqcCrypto.Test } {
+        let ch_store: ConcurrentChStore = ConcurrentChStore.new()
+        let ch_obs: ConcurrentChStore = ch_store.share()
+        defer ConcurrentChStore.release(move ch_obs)
+
+        provide { ConcurrentClickHouseApp(move ch_store) } {
+            provide { http.Call.Loopback } {
+                let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-ch-conc")?
+                let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+                let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+                let ch_profile: engine.ClickHouseTarget = engine.ClickHouseTarget {
+                    base_url: "http://127.0.0.1:8123"
+                    database: "analytics"
+                    user: "default"
+                    password: "secret"
+                }
+
+                let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                    move keys,
+                    move pg_store,
+                    .Postgres,
+                    ConfiguredProfiles {
+                        postgres: .None
+                        clickhouse: .Some(ch_profile)
+                    },
+                    true,
+                )
+
+                provide { DynamicRouter(move mgr) } {
+                    let sw: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                        engine.SwitchRequest {
+                            target: .Profile { engine: .ClickHouse }
+                            expected_epoch: .Some(1u64)
+                        },
+                    )?
+                    assert sw.engine == .ClickHouse
+
+                    let arrived: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+                    let start_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                    defer std.sync.WaitFlag.close(move start_flag)
+                    let (r1, r2): (Result<domain.SavedQuery, engine.Error>, Result<domain.SavedQuery, engine.Error>) = scope {
+                        let t1: std.tasks.Task<domain.SavedQuery, engine.Error> = fork {
+                            let pin: engine.ConnectionPin = try {
+                                engine.ConnectionRouter.acquire_pin()?
+                            } catch {
+                                _ => fail engine.Error.ConnectionFailed("pin acquire failed")
+                            }
+                            defer engine.ConnectionRouter.release_pin(move pin)
+                            if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 2u64 {
+                                start_flag.notify_all()
+                            } else {
+                                let _ = start_flag.wait_timeout(5_000_000_000u64)
+                            }
+                            engine.ConnectionRouter.save_query(pin, engine.SaveQueryInput {
+                                name: "concurrent_ch_q"
+                                description: "save A"
+                                sql: "SELECT 1"
+                                params: []
+                                policy: .Public
+                                created_by: "worker-a"
+                            })?
+                        }
+                        let t2: std.tasks.Task<domain.SavedQuery, engine.Error> = fork {
+                            let pin: engine.ConnectionPin = try {
+                                engine.ConnectionRouter.acquire_pin()?
+                            } catch {
+                                _ => fail engine.Error.ConnectionFailed("pin acquire failed")
+                            }
+                            defer engine.ConnectionRouter.release_pin(move pin)
+                            if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 2u64 {
+                                start_flag.notify_all()
+                            } else {
+                                let _ = start_flag.wait_timeout(5_000_000_000u64)
+                            }
+                            engine.ConnectionRouter.save_query(pin, engine.SaveQueryInput {
+                                name: "concurrent_ch_q"
+                                description: "save B"
+                                sql: "SELECT 2"
+                                params: []
+                                policy: .Public
+                                created_by: "worker-b"
+                            })?
+                        }
+                        (std.tasks.Task.join(move t1), std.tasks.Task.join(move t2))
+                    }
+
+                    let q1: domain.SavedQuery = r1?
+                    let q2: domain.SavedQuery = r2?
+                    let versions: Vec<u64> = [q1.version, q2.version]
+                    versions.sort()
+                    assert versions == [1u64, 2u64]
+
+                    let inserted: Vec<u64> = ch_obs.versions_for("concurrent_ch_q")
+                    inserted.sort()
+                    assert inserted == [1u64, 2u64]
+                    assert ch_obs.overlap_count() == 0u64
+                }
+            }
+        }
+    }
+}
+
+test "epoch and lease counters fail closed with CounterOverflow at u64::MAX without wrapping" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-overflow")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+            let ch_store: engine.MemoryStore = make_demo_ch_store()
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                pg_store.share(),
+                .Postgres,
+                ConfiguredProfiles {},
+                false,
+                .Some(move pg_store),
+                .Some(move ch_store),
+            )
+            let obs: RuntimeConnectionManager = mgr.share()
+            defer RuntimeConnectionManager.release(move obs)
+
+            set_manager_counters_for_test(obs, std.u64.MAX - 1u64, std.u64.MAX - 1u64)
+
+            provide { DynamicRouter(move mgr) } {
+                // First switch advances epoch to u64::MAX.
+                let at_max: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .DemoMemory { engine: .ClickHouse }
+                        expected_epoch: .Some(std.u64.MAX - 1u64)
+                    },
+                )?
+                assert at_max.epoch == std.u64.MAX
+                assert at_max.engine == .ClickHouse
+
+                // Next switch fails closed with CounterOverflow and leaves active slot intact.
+                let epoch_ovf: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .DemoMemory { engine: .Postgres }
+                        expected_epoch: .Some(std.u64.MAX)
+                    },
+                )
+                assert epoch_ovf is .Err(.CounterOverflow(_))
+                let after_ovf: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert after_ovf.epoch == std.u64.MAX
+                assert after_ovf.engine == .ClickHouse
+
+                // First acquire_pin advances lease_id to u64::MAX and releases cleanly.
+                {
+                    let max_pin: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin()?
+                    defer engine.ConnectionRouter.release_pin(move max_pin)
+                    assert max_pin.lease_id() == std.u64.MAX
+                    assert obs.in_flight_count() == 1u64
+                }
+                assert obs.in_flight_count() == 0u64
+
+                // Next acquire_pin fails closed with CounterOverflow and does not add an in-flight lease.
+                let lease_ovf: Result<engine.ConnectionPin, engine.ConnectionError> = try engine.ConnectionRouter.acquire_pin()
+                match move lease_ovf {
+                    .Ok(p) => {
+                        engine.ConnectionRouter.release_pin(move p)
+                        assert false
+                    }
+                    .Err(e) => assert e is .CounterOverflow(_)
+                }
+                assert obs.in_flight_count() == 0u64
+            }
+        }
+    }
+}
+
+test "saved services seed built-in profiles, validate/probe on save, redact passwords, switch by id, and delete cleanly" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-svc-k1")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let profiles: ConfiguredProfiles = ConfiguredProfiles {
+                postgres: .Some(engine.PostgresTarget {
+                    url: "postgres://bloodbaas:pg_secret_pw@127.0.0.1:5432/bloodbaas"
+                })
+                clickhouse: .Some(engine.ClickHouseTarget {
+                    base_url: "http://127.0.0.1:8123"
+                    database: "analytics"
+                    user: "default"
+                    password: "ch_builtin_secret_pw"
+                })
+            }
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                profiles,
+                true,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                // 1. Built-in profile services are seeded with zero password exposure.
+                let seeded: Vec<engine.ServiceSummary> = engine.ConnectionRouter.list_services()
+                assert seeded.len() == 2u64
+                assert seeded[0].id == "profile:postgres"
+                assert seeded[0].name == "Local PostgreSQL"
+                assert seeded[0].engine == .Postgres
+                assert seeded[0].host == "127.0.0.1"
+                assert seeded[0].port == 5432u16
+                assert seeded[0].user == "bloodbaas"
+                assert seeded[0].database == "bloodbaas"
+                assert seeded[0].builtin
+                assert !seeded[0].target_summary.contains("pg_secret_pw")
+
+                assert seeded[1].id == "profile:clickhouse"
+                assert seeded[1].name == "Local ClickHouse"
+                assert seeded[1].engine == .ClickHouse
+                assert seeded[1].host == "127.0.0.1"
+                assert seeded[1].port == 8123u16
+                assert seeded[1].user == "default"
+                assert seeded[1].database == "analytics"
+                assert seeded[1].builtin
+                assert !seeded[1].target_summary.contains("ch_builtin_secret_pw")
+
+                // 2. Invalid service names fail with InvalidTarget before probing.
+                let bad_empty: Result<engine.ServiceSummary, engine.ConnectionError> = try engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "   "
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                    },
+                )
+                assert bad_empty is .Err(.InvalidTarget(_))
+
+                let bad_punct: Result<engine.ServiceSummary, engine.ConnectionError> = try engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "!!!"
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                    },
+                )
+                assert bad_punct is .Err(.InvalidTarget(_))
+
+                // 3. Successful probe saves sanitized service and supports upsert by deterministic slug id.
+                http.ClientStubCtrl.on_post("/", 200, "[\"1\"]\n[\"UInt8\"]\n[1]\n")
+                let saved: engine.ServiceSummary = engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "Analytics Prod (US)"
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                        user: "ro"
+                        password: "super_secret_svc_pw"
+                        database: "metrics"
+                    },
+                )?
+                assert saved.id == "svc:analytics-prod-us"
+                assert saved.name == "Analytics Prod (US)"
+                assert saved.engine == .ClickHouse
+                assert saved.host == "127.0.0.1"
+                assert saved.port == 8123u16
+                assert saved.user == "ro"
+                assert saved.database == "metrics"
+                assert !saved.builtin
+                let saved_json: str = std.json.encode(saved.clone())
+                assert !saved_json.contains("super_secret_svc_pw")
+                assert engine.ConnectionRouter.list_services().len() == 3u64
+
+                // Upsert updates existing record instead of duplicating.
+                let updated: engine.ServiceSummary = engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "Analytics Prod (US)"
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                        user: ""
+                        password: "updated_secret_pw"
+                        database: ""
+                    },
+                )?
+                assert updated.id == "svc:analytics-prod-us"
+                assert updated.user == "default"
+                assert updated.database == "default"
+                assert engine.ConnectionRouter.list_services().len() == 3u64
+
+                // 5. test_connection and switch_connection support SwitchTarget.Service.
+                let probe_ok: engine.ProbeReport = engine.ConnectionRouter.test_connection(
+                    .Service { id: "svc:analytics-prod-us" },
+                )?
+                assert probe_ok.ok
+                assert probe_ok.engine == .ClickHouse
+
+                let sw: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .Service { id: "svc:analytics-prod-us" }
+                        expected_epoch: .Some(1u64)
+                    },
+                )?
+                assert sw.epoch == 2u64
+                assert sw.mode == .ClickHouse
+                assert sw.engine == .ClickHouse
+                assert sw.active_service_id == .Some("svc:analytics-prod-us")
+                assert sw.active_service_name == "Analytics Prod (US)"
+
+                let st_after: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert st_after.active_service_id == .Some("svc:analytics-prod-us")
+                assert st_after.active_service_name == "Analytics Prod (US)"
+
+                // 6. Deleting built-in or missing services fails; deleting active custom service clears active_service_id.
+                let del_builtin: Result<(), engine.ConnectionError> = try engine.ConnectionRouter.delete_service("profile:clickhouse")
+                assert del_builtin is .Err(.InvalidTarget(_))
+
+                let del_missing: Result<(), engine.ConnectionError> = try engine.ConnectionRouter.delete_service("svc:nope")
+                assert del_missing == .Err(.ServiceNotFound("svc:nope"))
+
+                engine.ConnectionRouter.delete_service("svc:analytics-prod-us")?
+                assert engine.ConnectionRouter.list_services().len() == 2u64
+                let st_cleared: engine.ConnectionStatus = engine.ConnectionRouter.status()
+                assert st_cleared.active_service_id is .None
+                assert st_cleared.active_service_name.is_empty()
+
+                let sw_missing: Result<engine.ConnectionStatus, engine.ConnectionError> = try engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest { target: .Service { id: "svc:analytics-prod-us" } },
+                )
+                assert sw_missing == .Err(.ServiceNotFound("svc:analytics-prod-us"))
+            }
+        }
+    }
+}
+
+test "built-in profile service switching works even when runtime DSN is disabled, while save/delete fail closed" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-svc-ro")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                ConfiguredProfiles {
+                    postgres: .None
+                    clickhouse: .Some(engine.ClickHouseTarget {
+                        base_url: "http://127.0.0.1:8123"
+                        database: "analytics"
+                        user: "default"
+                    })
+                },
+                false,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                let save_denied: Result<engine.ServiceSummary, engine.ConnectionError> = try engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "Custom"
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                    },
+                )
+                assert save_denied == .Err(.RuntimeDsnDisabled)
+
+                let del_denied: Result<(), engine.ConnectionError> = try engine.ConnectionRouter.delete_service("profile:clickhouse")
+                assert del_denied == .Err(.RuntimeDsnDisabled)
+
+                http.ClientStubCtrl.on_post("/", 200, "[\"1\"]\n[\"UInt8\"]\n[1]\n")
+                let probe: engine.ProbeReport = engine.ConnectionRouter.test_connection(
+                    .Service { id: "profile:clickhouse" },
+                )?
+                assert probe.ok
+                assert probe.engine == .ClickHouse
+
+                let sw: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
+                    engine.SwitchRequest {
+                        target: .Service { id: "profile:clickhouse" }
+                        expected_epoch: .Some(1u64)
+                    },
+                )?
+                assert sw.epoch == 2u64
+                assert sw.active_service_id == .Some("profile:clickhouse")
+                assert sw.active_service_name == "Local ClickHouse"
+            }
+        }
+    }
+}
+
+test "save_service rejects unreachable backend on probe failure without storing service or leaking password" {
+    provide { std.sys.Host, pqc.PqcCrypto.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { http.Call.FromClient } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "router-svc-fail")?
+            let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(move kp)
+            let pg_store: engine.MemoryStore = make_demo_pg_store()
+
+            let mgr: RuntimeConnectionManager = RuntimeConnectionManager.from_memory(
+                move keys,
+                move pg_store,
+                .Postgres,
+                ConfiguredProfiles {},
+                true,
+            )
+
+            provide { DynamicRouter(move mgr) } {
+                http.ClientStubCtrl.on_post("/", 500, "auth failed")
+                let probe_fail: Result<engine.ServiceSummary, engine.ConnectionError> = try engine.ConnectionRouter.save_service(
+                    engine.ServiceCreateInput {
+                        name: "Analytics Prod (US)"
+                        engine: .ClickHouse
+                        host: "127.0.0.1"
+                        port: 8123u16
+                        user: "ro"
+                        password: "super_secret_svc_pw"
+                        database: "metrics"
+                    },
+                )
+                assert probe_fail is .Err(.ProbeFailed(_))
+                let pf_str: str = "$probe_fail"
+                assert !pf_str.contains("super_secret_svc_pw")
+                assert engine.ConnectionRouter.list_services().is_empty()
+            }
+        }
+    }
+}

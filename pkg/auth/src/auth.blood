@@ -1,0 +1,1077 @@
+namespace auth
+
+priv const CAP_TOKEN_TYP: str = "bb-cap+jwt"
+priv const FAKE_CAP_PREFIX: str = "fake-cap."
+priv const FAKE_CAP_SUFFIX: str = ".fake-sig"
+priv const FAKE_CAP_ISSUER: str = "bloodbaas-fake"
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidToken(str)
+    Expired
+    NotYetValid
+    InvalidIssuer
+    InvalidAudience
+    UnknownKey(str)
+    UnsupportedAlg(str)
+    SignatureInvalid
+    DiscoveryFailed(str)
+    Pqc(pqc.Error)
+}
+
+@derive(Eq, Show)
+pub struct OidcConfig {
+    pub issuer: str
+    pub audience: str
+    pub cap_issuer: str = "bloodbaas"
+    pub jwks_ttl_ms: i64 = 300_000
+    pub clock_skew_ms: i64 = 30_000
+    pub allowed_algs: Vec<str> = ["RS256", "ES256", "EdDSA", "ML-DSA-65", "ML-DSA-87"]
+}
+
+@derive(Eq, Show)
+pub struct JwkEntry {
+    pub kid: str
+    pub alg: str
+    pub pem_pub: Vec<u8>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CapabilityClaims {
+    pub sub: str
+    pub org: Option<str> = .None
+    pub roles: Vec<str> = []
+    pub allowed_queries: Vec<str> = []
+    pub iat_ms: i64
+    pub exp_ms: i64
+    pub iss: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CapHeader {
+    alg: str
+    typ: str
+    kid: str
+}
+
+/// Thread-safe capability-token signing key handle (linear by its `SharedDsaKeys` field;
+/// left without `linear` so `AuthVerifier.Oidc` is `Shareable` across HTTP server workers,
+/// matching `sql.pg.Pool` and `engine.MemoryStore`). Must be consumed with `AuthKeys.wipe`.
+pub struct AuthKeys {
+    priv keys: pqc.SharedDsaKeys
+}
+
+pub fn AuthKeys.new(public_key: pqc.DsaPublicKey, move secret_key: pqc.DsaSecretKey) -> AuthKeys {
+    let kp: pqc.DsaKeypair = pqc.DsaKeypair.from_parts(public_key, move secret_key)
+    AuthKeys { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn AuthKeys.from_keypair(move kp: pqc.DsaKeypair) -> AuthKeys {
+    AuthKeys { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn AuthKeys.public_key(keys: AuthKeys) -> pqc.DsaPublicKey {
+    keys.keys.active_public_key()
+}
+
+pub fn AuthKeys.wipe(move keys: AuthKeys) {
+    let AuthKeys { keys: shared } = keys
+    pqc.SharedDsaKeys.release(move shared)
+}
+
+pub service AuthVerifier {
+    fn verify_bearer(token: str) -> domain.Principal fails { Error }
+    fn mint_capability_token(principal: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64) -> str fails { Error }
+    fn verify_capability_token(token: str) -> CapabilityClaims fails { Error }
+}
+
+pub fn seal_idp_secret(pk: pqc.KemPublicKey, issuer: str, secret: [u8]) -> domain.KeyEnvelope needs { pqc.PqcCrypto } fails { Error } {
+    let aad: str = "bloodbaas:idp_secret:$issuer"
+    try { pqc.PqcCrypto.seal_envelope(pk, aad, secret)? } catch {
+        e => fail .Pqc(e)
+    }
+}
+
+pub fn open_idp_secret(sk: pqc.KemSecretKey, issuer: str, envelope: domain.KeyEnvelope) -> Vec<u8> needs { pqc.PqcCrypto } fails { Error } {
+    let aad: str = "bloodbaas:idp_secret:$issuer"
+    try { pqc.PqcCrypto.open_envelope(sk, aad, envelope)? } catch {
+        e => fail .Pqc(e)
+    }
+}
+
+priv struct JwksCache {
+    loaded: bool
+    fetched_at_ms: i64
+    keys: std.SecureMap<str, JwkEntry>
+}
+
+priv fn derive_sip_key(context: str, p0: [u8], p1: [u8], nonce_u64: u64) -> std.crypto.SipKey {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key(context)
+    h.update(p0)
+    h.update(b"\x00")
+    h.update(p1)
+    let ts_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    ts_bytes.push_u64_le(nonce_u64)
+    h.update(ts_bytes.view_of())
+    let digest: [u8; 32] = h.finish()
+    let key_bytes: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+priv fn init_oidc_sip_key(cfg: OidcConfig, keys: AuthKeys) -> std.crypto.SipKey needs { std.sys.Clock } {
+    let pk: pqc.DsaPublicKey = keys.public_key()
+    derive_sip_key(
+        "bloodbaas-auth-securemap-v1",
+        cfg.issuer,
+        pk.bytes,
+        std.sys.Clock.now(),
+    )
+}
+
+priv fn jwks_cache_lock_new(sip_key: std.crypto.SipKey) -> std.sync.Mutex<JwksCache> {
+    std.sync.Mutex.new(JwksCache {
+        loaded: false,
+        fetched_at_ms: 0,
+        keys: std.SecureMap.with_key(sip_key),
+    })
+}
+
+priv fn jwks_cache_drop(move cache: std.sync.Mutex<JwksCache>) {
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn seconds_to_ms_checked(secs: i64) -> i64 fails { Error } {
+    let max_secs: i64 = std.i64.MAX / 1_000
+    let min_secs: i64 = std.i64.MIN / 1_000
+    if secs > max_secs || secs < min_secs {
+        fail .InvalidToken("timestamp out of range")
+    }
+    secs * 1_000
+}
+
+priv fn is_expired_ms(now_ms: i64, exp_ms: i64, skew_ms: i64) -> bool {
+    let eff_skew: i64 = if skew_ms > 0 { skew_ms } else { 0 }
+    if exp_ms > std.i64.MAX - eff_skew {
+        return false
+    }
+    now_ms >= exp_ms + eff_skew
+}
+
+priv fn is_not_yet_valid_ms(now_ms: i64, nbf_ms: i64, skew_ms: i64) -> bool {
+    let eff_skew: i64 = if skew_ms > 0 { skew_ms } else { 0 }
+    if now_ms > std.i64.MAX - eff_skew {
+        return false
+    }
+    nbf_ms > now_ms + eff_skew
+}
+
+priv fn is_none_alg(alg: str) -> bool {
+    if alg.len() != 4 {
+        return false
+    }
+    let b0: u8 = alg.byte(0)
+    let b1: u8 = alg.byte(1)
+    let b2: u8 = alg.byte(2)
+    let b3: u8 = alg.byte(3)
+    (b0 == 'n' || b0 == 'N')
+        && (b1 == 'o' || b1 == 'O')
+        && (b2 == 'n' || b2 == 'N')
+        && (b3 == 'e' || b3 == 'E')
+}
+
+priv fn alg_is_allowed(allowed: Vec<str>, alg: str) -> bool {
+    if is_none_alg(alg) {
+        return false
+    }
+    for i in 0..allowed.len() {
+        if allowed[i] == alg {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_jws_alg(alg: str) -> pqc.JwsAlg fails { Error } {
+    match alg {
+        "RS256" => .Rs256
+        "ES256" => .Es256
+        "EdDSA" => .Ed25519
+        "Ed25519" => .Ed25519
+        "ML-DSA-65" => .MlDsa65
+        "ML-DSA-87" => .MlDsa87
+        _ => fail .UnsupportedAlg(alg.clone())
+    }
+}
+
+priv fn b64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+priv fn b64url_decode_strict(s: str) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec_with(s, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)? } catch {
+        std.Malformed { .. } => fail .InvalidToken("invalid base64url segment")
+    }
+}
+
+priv fn parse_json_object_map(bytes: [u8], sip_key: std.crypto.SipKey) -> std.SecureMap<str, str> fails { Error } {
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("malformed json")
+    }
+    if !(kind is .Object) {
+        fail .InvalidToken("expected json object")
+    }
+    let fields: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    loop {
+        let next: Option<std.json.Field> = try { c.next_field()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("malformed json object")
+        }
+        let .Some(f) = next else { break }
+        let key: str = try { f.key_str()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("malformed json key")
+        }
+        if fields.contains_str(key) {
+            fail .InvalidToken("duplicate json key: $key")
+        }
+        let raw_val: [u8] = try { f.value.raw()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("malformed json value for $key")
+        }
+        let val_str: str = try { std.text.from_utf8_slice(raw_val)? } catch {
+            std.Malformed { .. } => fail .InvalidToken("non-utf8 json value")
+        }
+        fields.insert(move key, move val_str)
+    }
+    if !c.at_end() {
+        fail .InvalidToken("trailing bytes after json object")
+    }
+    fields
+}
+
+priv fn map_opt_str(fields: std.SecureMap<str, str>, key: str) -> Option<str> fails { Error } {
+    let .Some(raw) = fields.get_view_str(key) else {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("invalid json for $key")
+    }
+    if kind is .Null {
+        return .None
+    }
+    let s: str = try { c.as_str()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("expected string for $key")
+    }
+    .Some(s)
+}
+
+priv fn map_req_str(fields: std.SecureMap<str, str>, key: str) -> str fails { Error } {
+    let .Some(v) = map_opt_str(fields, key)? else {
+        fail .InvalidToken("missing $key")
+    }
+    v
+}
+
+priv fn map_opt_i64(fields: std.SecureMap<str, str>, key: str) -> Option<i64> fails { Error } {
+    let .Some(raw) = fields.get_view_str(key) else {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("invalid json for $key")
+    }
+    if kind is .Null {
+        return .None
+    }
+    let n: i64 = try { c.as_i64()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("expected integer for $key")
+    }
+    .Some(n)
+}
+
+priv fn map_opt_str_array(fields: std.SecureMap<str, str>, key: str) -> Vec<str> fails { Error } {
+    let .Some(raw) = fields.get_view_str(key) else {
+        return []
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("invalid json for $key")
+    }
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail .InvalidToken("expected array for $key")
+    }
+    let out: Vec<str> = []
+    loop {
+        let elem: Option<std.json.Cursor> = try { c.next_elem()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("malformed array for $key")
+        }
+        let .Some(ec) = elem else { break }
+        let s: str = try { ec.as_str()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("expected string element in $key")
+        }
+        out.push(move s)
+    }
+    out
+}
+
+priv struct RawJwtSegments {
+    header_b64: str
+    payload_b64: str
+    sig_b64: str
+    signing_input: str
+}
+
+priv fn split_jwt_segments(token: str) -> RawJwtSegments fails { Error } {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 {
+        fail .InvalidToken("jwt must have exactly 3 segments")
+    }
+    let header_b64: str = parts[0].clone()
+    let payload_b64: str = parts[1].clone()
+    let sig_b64: str = parts[2].clone()
+    if header_b64.is_empty() || payload_b64.is_empty() {
+        fail .InvalidToken("jwt header or payload is empty")
+    }
+    RawJwtSegments {
+        signing_input: "$header_b64.$payload_b64",
+        header_b64,
+        payload_b64,
+        sig_b64,
+    }
+}
+
+priv struct ParsedHeader {
+    alg: str
+    typ: Option<str>
+    kid: Option<str>
+}
+
+priv fn parse_jwt_header(header_b64: str, sip_key: std.crypto.SipKey) -> ParsedHeader fails { Error } {
+    let header_bytes: Vec<u8> = b64url_decode_strict(header_b64)?
+    let fields: std.SecureMap<str, str> = parse_json_object_map(header_bytes, sip_key)?
+    let alg: str = map_req_str(fields, "alg")?
+    let typ: Option<str> = map_opt_str(fields, "typ")?
+    let kid: Option<str> = map_opt_str(fields, "kid")?
+    ParsedHeader { alg, typ, kid }
+}
+
+priv fn spki_der_to_pem(der: [u8]) -> Vec<u8> {
+    let b64: str = std.enc.base64_str(der, std.enc.Base64.Standard)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN PUBLIC KEY-----\n")
+    let n: u64 = b64.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end: u64 = if pos + 64 < n { pos + 64 } else { n }
+        out.push_str_range(b64, pos, end - pos)
+        out.push_byte('\n')
+        pos = end
+    }
+    out.push_str("-----END PUBLIC KEY-----\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy)
+priv struct DerTlv {
+    tag: u8
+    val_start: u64
+    val_end: u64
+    total_end: u64
+}
+
+priv fn der_read_tlv(data: [u8], pos: u64) -> Option<DerTlv> {
+    if pos + 2 > data.len() {
+        return .None
+    }
+    let tag: u8 = data[pos]
+    let len_byte: u8 = data[pos + 1]
+    if len_byte < 0x80u8 {
+        let val_len: u64 = len_byte.to_u64()
+        let val_start: u64 = pos + 2
+        let val_end: u64 = val_start + val_len
+        if val_end > data.len() {
+            return .None
+        }
+        return .Some(DerTlv { tag, val_start, val_end, total_end: val_end })
+    }
+    let num_octets: u64 = (len_byte & 0x7fu8).to_u64()
+    if num_octets == 0 || num_octets > 4 || pos + 2 + num_octets > data.len() {
+        return .None
+    }
+    let val_len: u64 = 0
+    for i in 0..num_octets {
+        val_len = (val_len << 8) | data[pos + 2 + i].to_u64()
+    }
+    let val_start: u64 = pos + 2 + num_octets
+    if val_len > data.len() - val_start {
+        return .None
+    }
+    let val_end: u64 = val_start + val_len
+    .Some(DerTlv { tag, val_start, val_end, total_end: val_end })
+}
+
+priv fn extract_spki_from_x509_der(cert_der: [u8]) -> Option<Vec<u8>> {
+    let .Some(outer) = der_read_tlv(cert_der, 0) else { return .None }
+    if outer.tag != 0x30u8 || outer.total_end != cert_der.len() {
+        return .None
+    }
+    let .Some(tbs) = der_read_tlv(cert_der, outer.val_start) else { return .None }
+    if tbs.tag != 0x30u8 || tbs.total_end > outer.val_end {
+        return .None
+    }
+    let cur: u64 = tbs.val_start
+    let .Some(first) = der_read_tlv(cert_der, cur) else { return .None }
+    if first.tag == 0xa0u8 {
+        cur = first.total_end
+    }
+    // Skip serialNumber, signature, issuer, validity, subject.
+    for _ in 0..5 {
+        let .Some(item) = der_read_tlv(cert_der, cur) else { return .None }
+        cur = item.total_end
+    }
+    let .Some(spki) = der_read_tlv(cert_der, cur) else { return .None }
+    if spki.tag != 0x30u8 || spki.total_end > tbs.val_end {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(spki.total_end - cur)
+    for i in cur..spki.total_end {
+        out.push(cert_der[i])
+    }
+    .Some(out)
+}
+
+priv fn der_push_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xff {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(0x82u8)
+        out.push_byte((len >> 8).to_u8())
+        out.push_byte((len & 0xff).to_u8())
+    } else {
+        out.push_byte(0x83u8)
+        out.push_byte((len >> 16).to_u8())
+        out.push_byte(((len >> 8) & 0xff).to_u8())
+        out.push_byte((len & 0xff).to_u8())
+    }
+}
+
+priv fn der_wrap(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 6)
+    out.push_byte(tag)
+    der_push_len(mut out, body.len())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn der_unsigned_int(raw: [u8]) -> Option<Vec<u8>> {
+    let start: u64 = 0
+    while start < raw.len() && raw[start] == 0u8 {
+        start += 1
+    }
+    if start == raw.len() {
+        return .None
+    }
+    let trimmed_len: u64 = raw.len() - start
+    let pad: bool = (raw[start] & 0x80u8) != 0u8
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed_len + 1)
+    if pad {
+        body.push_byte(0u8)
+    }
+    for i in start..raw.len() {
+        body.push_byte(raw[i])
+    }
+    .Some(der_wrap(0x02u8, body.view_of()))
+}
+
+priv fn ed25519_jwk_to_pem(x_bytes: [u8]) -> Option<Vec<u8>> {
+    if x_bytes.len() != 32 {
+        return .None
+    }
+    let prefix: [u8; 12] = [
+        0x30u8, 0x2au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8,
+        0x2bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
+    out.push_bytes(prefix)
+    out.push_bytes(x_bytes)
+    .Some(spki_der_to_pem(out.view_of()))
+}
+
+priv fn p256_jwk_to_pem(x_bytes: [u8], y_bytes: [u8]) -> Option<Vec<u8>> {
+    if x_bytes.len() != 32 || y_bytes.len() != 32 {
+        return .None
+    }
+    let prefix: [u8; 27] = [
+        0x30u8, 0x59u8, 0x30u8, 0x13u8, 0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8,
+        0xceu8, 0x3du8, 0x02u8, 0x01u8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8,
+        0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8, 0x03u8, 0x42u8, 0x00u8, 0x04u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(91)
+    out.push_bytes(prefix)
+    out.push_bytes(x_bytes)
+    out.push_bytes(y_bytes)
+    .Some(spki_der_to_pem(out.view_of()))
+}
+
+priv fn rsa_jwk_to_pem(n_bytes: [u8], e_bytes: [u8]) -> Option<Vec<u8>> {
+    let .Some(n_der) = der_unsigned_int(n_bytes) else { return .None }
+    let .Some(e_der) = der_unsigned_int(e_bytes) else { return .None }
+    let rsa_seq_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_der.len() + e_der.len())
+    rsa_seq_body.push_bytes(n_der)
+    rsa_seq_body.push_bytes(e_der)
+    let rsa_pub_der: Vec<u8> = der_wrap(0x30u8, rsa_seq_body.view_of())
+
+    let bit_str_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rsa_pub_der.len() + 1)
+    bit_str_body.push_byte(0u8)
+    bit_str_body.push_bytes(rsa_pub_der)
+    let bit_str: Vec<u8> = der_wrap(0x03u8, bit_str_body.view_of())
+
+    let alg_id: [u8; 15] = [
+        0x30u8, 0x0du8, 0x06u8, 0x09u8, 0x2au8, 0x86u8, 0x48u8, 0x86u8,
+        0xf7u8, 0x0du8, 0x01u8, 0x01u8, 0x01u8, 0x05u8, 0x00u8,
+    ]
+    let spki_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15 + bit_str.len())
+    spki_body.push_bytes(alg_id)
+    spki_body.push_bytes(bit_str)
+    let spki_der: Vec<u8> = der_wrap(0x30u8, spki_body.view_of())
+    .Some(spki_der_to_pem(spki_der))
+}
+
+priv fn x5c_entry_to_pem(entry: str) -> Option<Vec<u8>> {
+    if entry.starts_with("-----BEGIN PUBLIC KEY-----") {
+        return .Some(std.bytes.of_str(entry))
+    }
+    let der: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(entry, std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if der.is_empty() {
+        return .None
+    }
+    match extract_spki_from_x509_der(der) {
+        .Some(spki) => .Some(spki_der_to_pem(spki))
+        .None => .Some(spki_der_to_pem(der))
+    }
+}
+
+priv fn decode_b64url_opt(s: str) -> Option<Vec<u8>> {
+    try {
+        .Some(std.enc.base64_decode_vec_with(s, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn jwk_fields_to_pem(fields: std.SecureMap<str, str>) -> Option<Vec<u8>> fails { Error } {
+    if map_opt_str(fields, "pem")? is .Some(pem_str) {
+        if !pem_str.is_empty() {
+            return .Some(std.bytes.of_str(pem_str))
+        }
+    }
+    let x5c: Vec<str> = map_opt_str_array(fields, "x5c")?
+    if !x5c.is_empty() {
+        if x5c_entry_to_pem(x5c[0]) is .Some(pem) {
+            return .Some(pem)
+        }
+    }
+    let .Some(kty) = map_opt_str(fields, "kty")? else {
+        return .None
+    }
+    if kty == "OKP" {
+        let .Some(crv) = map_opt_str(fields, "crv")? else { return .None }
+        let .Some(x_b64) = map_opt_str(fields, "x")? else { return .None }
+        if crv == "Ed25519" {
+            let .Some(x) = decode_b64url_opt(x_b64) else { return .None }
+            return ed25519_jwk_to_pem(x)
+        }
+        return .None
+    }
+    if kty == "EC" {
+        let .Some(crv) = map_opt_str(fields, "crv")? else { return .None }
+        let .Some(x_b64) = map_opt_str(fields, "x")? else { return .None }
+        let .Some(y_b64) = map_opt_str(fields, "y")? else { return .None }
+        if crv == "P-256" {
+            let .Some(x) = decode_b64url_opt(x_b64) else { return .None }
+            let .Some(y) = decode_b64url_opt(y_b64) else { return .None }
+            return p256_jwk_to_pem(x, y)
+        }
+        return .None
+    }
+    if kty == "RSA" {
+        let .Some(n_b64) = map_opt_str(fields, "n")? else { return .None }
+        let .Some(e_b64) = map_opt_str(fields, "e")? else { return .None }
+        let .Some(n) = decode_b64url_opt(n_b64) else { return .None }
+        let .Some(e) = decode_b64url_opt(e_b64) else { return .None }
+        return rsa_jwk_to_pem(n, e)
+    }
+    .None
+}
+
+priv fn discovery_url_for(issuer: str) -> str {
+    let n: u64 = issuer.len()
+    if n > 0 && issuer.byte(n - 1) == '/' {
+        let trimmed: view str = issuer[0..(n - 1)]
+        "$trimmed/.well-known/openid-configuration"
+    } else {
+        "$issuer/.well-known/openid-configuration"
+    }
+}
+
+priv fn http_get_bytes(url: str) -> Vec<u8> needs { http.Call } fails { Error } {
+    let req: http.ClientRequest = http.ClientRequest {
+        method: .Get,
+        url: url.clone(),
+    }
+    let resp: http.ClientResponse = try { http.Call.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail .DiscoveryFailed("http request failed for $url")
+        http.ClientError.Response { status, .. } => fail .DiscoveryFailed("http response error ($status) for $url")
+    }
+    if resp.status != 200u16 {
+        fail .DiscoveryFailed("unexpected http status ${resp.status} for $url")
+    }
+    resp.body
+}
+
+priv fn fetch_jwks_map(cfg: OidcConfig, sip_key: std.crypto.SipKey) -> std.SecureMap<str, JwkEntry> needs { http.Call } fails { Error } {
+    let disc_url: str = discovery_url_for(cfg.issuer)
+    let disc_body: Vec<u8> = http_get_bytes(disc_url)?
+    let disc_fields: std.SecureMap<str, str> = try { parse_json_object_map(disc_body, sip_key)? } catch {
+        Error.InvalidToken(msg) => fail .DiscoveryFailed("invalid discovery json: $msg")
+        _ => ?
+    }
+    let disc_issuer: Option<str> = try { map_opt_str(disc_fields, "issuer")? } catch {
+        Error.InvalidToken(msg) => fail .DiscoveryFailed("invalid discovery issuer: $msg")
+        _ => ?
+    }
+    if disc_issuer is .Some(found_iss) {
+        if found_iss != cfg.issuer {
+            fail .DiscoveryFailed("discovery issuer mismatch")
+        }
+    }
+    let jwks_uri: str = try { map_req_str(disc_fields, "jwks_uri")? } catch {
+        Error.InvalidToken(msg) => fail .DiscoveryFailed("missing jwks_uri: $msg")
+        _ => ?
+    }
+    if !(jwks_uri.starts_with("https://") || jwks_uri.starts_with("http://")) {
+        fail .DiscoveryFailed("invalid jwks_uri scheme")
+    }
+
+    let jwks_body: Vec<u8> = http_get_bytes(jwks_uri)?
+    let jwks_fields: std.SecureMap<str, str> = try { parse_json_object_map(jwks_body, sip_key)? } catch {
+        Error.InvalidToken(msg) => fail .DiscoveryFailed("invalid jwks json: $msg")
+        _ => ?
+    }
+    let .Some(keys_raw) = jwks_fields.get_view_str("keys") else {
+        fail .DiscoveryFailed("jwks missing keys array")
+    }
+    let arr: std.json.Cursor = std.json.Cursor.new(keys_raw)
+    let arr_kind: std.json.Kind = try { arr.kind()? } catch {
+        std.json.Bad { .. } => fail .DiscoveryFailed("jwks keys is not valid json")
+    }
+    if !(arr_kind is .Array) {
+        fail .DiscoveryFailed("jwks keys is not an array")
+    }
+
+    let entries: std.SecureMap<str, JwkEntry> = std.SecureMap.with_key(sip_key)
+    loop {
+        let next_key: Option<std.json.Cursor> = try { arr.next_elem()? } catch {
+            std.json.Bad { .. } => fail .DiscoveryFailed("malformed jwks keys array")
+        }
+        let .Some(kc) = next_key else { break }
+        let raw_obj: [u8] = try { kc.raw()? } catch {
+            std.json.Bad { .. } => fail .DiscoveryFailed("malformed jwk entry")
+        }
+        let kfields: std.SecureMap<str, str> = try { parse_json_object_map(raw_obj, sip_key)? } catch {
+            Error.InvalidToken(msg) => fail .DiscoveryFailed("invalid jwk object: $msg")
+            _ => ?
+        }
+        let use_opt: Option<str> = try { map_opt_str(kfields, "use")? } catch {
+            Error.InvalidToken(_) => continue
+            _ => ?
+        }
+        if use_opt is .Some(u) {
+            if u != "sig" {
+                continue
+            }
+        }
+        let kid_opt: Option<str> = try { map_opt_str(kfields, "kid")? } catch {
+            Error.InvalidToken(_) => continue
+            _ => ?
+        }
+        let .Some(kid) = kid_opt else { continue }
+        if kid.is_empty() {
+            continue
+        }
+        let alg_opt: Option<str> = try { map_opt_str(kfields, "alg")? } catch {
+            Error.InvalidToken(_) => .None
+            _ => ?
+        }
+        let alg: str = alg_opt ?? ""
+        let pem_opt: Option<Vec<u8>> = try { jwk_fields_to_pem(kfields)? } catch {
+            Error.InvalidToken(_) => .None
+            _ => ?
+        }
+        let .Some(pem_pub) = pem_opt else { continue }
+        let kid_key: str = kid.clone()
+        entries.insert(move kid_key, JwkEntry { kid, alg, pem_pub })
+    }
+    entries
+}
+
+priv fn cache_is_fresh(cache: JwksCache, now_ms: i64, ttl_ms: i64) -> bool {
+    if !cache.loaded || ttl_ms <= 0 {
+        return false
+    }
+    if now_ms < cache.fetched_at_ms {
+        return false
+    }
+    now_ms - cache.fetched_at_ms < ttl_ms
+}
+
+priv fn lookup_jwk(
+    cache_lock: view std.sync.Mutex<JwksCache>,
+    cfg: OidcConfig,
+    sip_key: std.crypto.SipKey,
+    kid: str,
+    now_ms: i64,
+) -> JwkEntry needs { http.Call } fails { Error } {
+    let cached: Option<JwkEntry> = std.sync.Mutex.with(cache_lock) { mut cache =>
+        if cache_is_fresh(cache, now_ms, cfg.jwks_ttl_ms) {
+            cache.keys.get_cloned_str(kid)
+        } else {
+            .None
+        }
+    }
+    if cached is .Some(entry) {
+        return entry
+    }
+
+    let fresh_keys: std.SecureMap<str, JwkEntry> = fetch_jwks_map(cfg, sip_key)?
+    let found: Option<JwkEntry> = std.sync.Mutex.with(cache_lock) { mut cache =>
+        cache.keys = move fresh_keys
+        cache.loaded = true
+        cache.fetched_at_ms = now_ms
+        cache.keys.get_cloned_str(kid)
+    }
+    let .Some(entry) = found else {
+        fail .UnknownKey(kid.clone())
+    }
+    entry
+}
+
+priv fn verify_aud_claim(fields: std.SecureMap<str, str>, expected_aud: str) fails { Error } {
+    let .Some(raw) = fields.get_view_str("aud") else {
+        fail .InvalidAudience
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let kind: std.json.Kind = try { c.kind()? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("malformed aud claim")
+    }
+    if kind is .Str {
+        let got: str = try { c.as_str()? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("malformed aud string")
+        }
+        if got != expected_aud {
+            fail .InvalidAudience
+        }
+        return
+    }
+    if kind is .Array {
+        let matched: bool = false
+        loop {
+            let elem: Option<std.json.Cursor> = try { c.next_elem()? } catch {
+                std.json.Bad { .. } => fail .InvalidToken("malformed aud array")
+            }
+            let .Some(ec) = elem else { break }
+            let got: str = try { ec.as_str()? } catch {
+                std.json.Bad { .. } => fail .InvalidToken("non-string aud element")
+            }
+            if got == expected_aud {
+                matched = true
+            }
+        }
+        if !matched {
+            fail .InvalidAudience
+        }
+        return
+    }
+    fail .InvalidAudience
+}
+
+priv fn validate_oidc_claims(
+    payload_bytes: [u8],
+    cfg: OidcConfig,
+    sip_key: std.crypto.SipKey,
+    now_ms: i64,
+) -> domain.Principal fails { Error } {
+    let fields: std.SecureMap<str, str> = parse_json_object_map(payload_bytes, sip_key)?
+
+    let .Some(iss) = map_opt_str(fields, "iss")? else {
+        fail .InvalidIssuer
+    }
+    if iss != cfg.issuer {
+        fail .InvalidIssuer
+    }
+
+    verify_aud_claim(fields, cfg.audience)?
+
+    let .Some(exp_secs) = map_opt_i64(fields, "exp")? else {
+        fail .InvalidToken("missing exp claim")
+    }
+    let exp_ms: i64 = seconds_to_ms_checked(exp_secs)?
+    if is_expired_ms(now_ms, exp_ms, cfg.clock_skew_ms) {
+        fail .Expired
+    }
+
+    if map_opt_i64(fields, "nbf")? is .Some(nbf_secs) {
+        let nbf_ms: i64 = seconds_to_ms_checked(nbf_secs)?
+        if is_not_yet_valid_ms(now_ms, nbf_ms, cfg.clock_skew_ms) {
+            fail .NotYetValid
+        }
+    }
+
+    let sub: str = map_req_str(fields, "sub")?
+    if sub.is_empty() {
+        fail .InvalidToken("empty sub claim")
+    }
+    let org_raw: Option<str> = map_opt_str(fields, "org")?
+    let org: Option<str> = match org_raw {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let roles: Vec<str> = map_opt_str_array(fields, "roles")?
+
+    domain.Principal { sub, org, roles }
+}
+
+priv fn verify_cap_with_keys(
+    token: str,
+    cfg: OidcConfig,
+    keys: AuthKeys,
+    sip_key: std.crypto.SipKey,
+    now_ms: i64,
+) -> CapabilityClaims needs { pqc.PqcCrypto } fails { Error } {
+    let segs: RawJwtSegments = split_jwt_segments(token)?
+    let header: ParsedHeader = parse_jwt_header(segs.header_b64, sip_key)?
+
+    let pk: pqc.DsaPublicKey = keys.public_key()
+    if !alg_is_allowed(cfg.allowed_algs, header.alg) {
+        fail .UnsupportedAlg(header.alg)
+    }
+    let expected_alg: str = pk.level.dsa_alg_name()
+    if header.alg != expected_alg {
+        fail .UnsupportedAlg(header.alg)
+    }
+    let .Some(typ) = header.typ else {
+        fail .InvalidToken("missing capability token typ")
+    }
+    if typ != CAP_TOKEN_TYP {
+        fail .InvalidToken("unexpected capability token typ")
+    }
+    if header.kid is .Some(kid) {
+        if !kid.is_empty() && kid != pk.key_id {
+            fail .UnknownKey(kid)
+        }
+    }
+    if segs.sig_b64.is_empty() {
+        fail .InvalidToken("empty capability token signature")
+    }
+
+    let sig_bytes: Vec<u8> = b64url_decode_strict(segs.sig_b64)?
+    let qsig: domain.QuerySignature = domain.QuerySignature {
+        alg: expected_alg,
+        key_id: pk.key_id.clone(),
+        sig_hex: pqc.hex_encode(sig_bytes),
+    }
+    try { pqc.PqcCrypto.verify_bytes(pk, segs.signing_input, qsig)? } catch {
+        pqc.Error.SignatureInvalid => fail .SignatureInvalid
+        e => fail .Pqc(e)
+    }
+
+    let payload_bytes: Vec<u8> = b64url_decode_strict(segs.payload_b64)?
+    // Validate JSON object shape and reject duplicate keys via SecureMap before typed decode.
+    let _ = parse_json_object_map(payload_bytes, sip_key)?
+    let claims: CapabilityClaims = try { std.json.decode_bytes<CapabilityClaims>(payload_bytes)? } catch {
+        std.json.Bad { .. } => fail .InvalidToken("invalid capability claims json")
+    }
+    if claims.iss != cfg.cap_issuer {
+        fail .InvalidIssuer
+    }
+    if claims.sub.is_empty() {
+        fail .InvalidToken("empty capability sub")
+    }
+    if is_expired_ms(now_ms, claims.exp_ms, cfg.clock_skew_ms) {
+        fail .Expired
+    }
+    if is_not_yet_valid_ms(now_ms, claims.iat_ms, cfg.clock_skew_ms) {
+        fail .NotYetValid
+    }
+    claims
+}
+
+pub layer AuthVerifier.Oidc(config: OidcConfig, move keys: AuthKeys): AuthVerifier needs { http.Call, std.sys.Clock, pqc.PqcCrypto } {
+    let sip_key: std.crypto.SipKey = init_oidc_sip_key(config, keys)
+    let cache_lock: std.sync.Mutex<JwksCache> = jwks_cache_lock_new(sip_key)
+    defer AuthKeys.wipe(move keys)
+    defer jwks_cache_drop(move cache_lock)
+
+    fn verify_bearer(token: str) -> domain.Principal fails { Error } {
+        let segs: RawJwtSegments = split_jwt_segments(token)?
+        let header: ParsedHeader = parse_jwt_header(segs.header_b64, sip_key)?
+
+        if header.typ is .Some(typ) {
+            if typ == CAP_TOKEN_TYP {
+                let now_ms: i64 = wall_now_ms()
+                let claims: CapabilityClaims = verify_cap_with_keys(token, config, keys, sip_key, now_ms)?
+                return domain.Principal {
+                    sub: claims.sub,
+                    org: claims.org,
+                    roles: claims.roles,
+                }
+            }
+        }
+
+        if !alg_is_allowed(config.allowed_algs, header.alg) {
+            fail .UnsupportedAlg(header.alg)
+        }
+        let jws_alg: pqc.JwsAlg = parse_jws_alg(header.alg)?
+        if segs.sig_b64.is_empty() {
+            fail .InvalidToken("empty jwt signature")
+        }
+        let .Some(kid) = header.kid else {
+            fail .InvalidToken("missing kid in jwt header")
+        }
+        if kid.is_empty() {
+            fail .InvalidToken("empty kid in jwt header")
+        }
+
+        let now_ms: i64 = wall_now_ms()
+        let jwk: JwkEntry = lookup_jwk(cache_lock, config, sip_key, kid, now_ms)?
+        if !jwk.alg.is_empty() && jwk.alg != header.alg {
+            let compatible_ed: bool = (jwk.alg == "EdDSA" && header.alg == "Ed25519")
+                || (jwk.alg == "Ed25519" && header.alg == "EdDSA")
+            if !compatible_ed {
+                fail .UnsupportedAlg(header.alg)
+            }
+        }
+
+        let sig_bytes: Vec<u8> = b64url_decode_strict(segs.sig_b64)?
+        try { pqc.PqcCrypto.verify_jws_pem(jws_alg, jwk.pem_pub, segs.signing_input, sig_bytes)? } catch {
+            pqc.Error.SignatureInvalid => fail .SignatureInvalid
+            e => fail .Pqc(e)
+        }
+
+        let payload_bytes: Vec<u8> = b64url_decode_strict(segs.payload_b64)?
+        validate_oidc_claims(payload_bytes, config, sip_key, now_ms)?
+    }
+
+    fn mint_capability_token(principal: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64) -> str fails { Error } {
+        if principal.sub.is_empty() {
+            fail .InvalidToken("empty principal sub")
+        }
+        if ttl_ms <= 0 {
+            fail .InvalidToken("ttl_ms must be positive")
+        }
+        let now_ms: i64 = wall_now_ms()
+        if now_ms > std.i64.MAX - ttl_ms {
+            fail .InvalidToken("ttl_ms overflow")
+        }
+        let claims: CapabilityClaims = CapabilityClaims {
+            sub: principal.sub.clone(),
+            org: principal.org.clone(),
+            roles: principal.roles.clone(),
+            allowed_queries: allowed_queries.clone(),
+            iat_ms: now_ms,
+            exp_ms: now_ms + ttl_ms,
+            iss: config.cap_issuer.clone(),
+        }
+        let pk: pqc.DsaPublicKey = keys.public_key()
+        let hdr: CapHeader = CapHeader {
+            alg: pk.level.dsa_alg_name(),
+            typ: CAP_TOKEN_TYP,
+            kid: pk.key_id.clone(),
+        }
+        let header_b64: str = b64url_encode(std.json.encode(hdr))
+        let payload_b64: str = b64url_encode(std.json.encode(claims))
+        let signing_input: str = "$header_b64.$payload_b64"
+        let qsig: domain.QuerySignature = try { keys.keys.sign_bytes(signing_input)? } catch {
+            e => fail .Pqc(e)
+        }
+        let sig_bytes: Vec<u8> = try { pqc.hex_decode(qsig.sig_hex)? } catch {
+            e => fail .Pqc(e)
+        }
+        let sig_b64: str = b64url_encode(sig_bytes)
+        "$signing_input.$sig_b64"
+    }
+
+    fn verify_capability_token(token: str) -> CapabilityClaims fails { Error } {
+        let now_ms: i64 = wall_now_ms()
+        verify_cap_with_keys(token, config, keys, sip_key, now_ms)?
+    }
+}
+
+pub layer AuthVerifier.Fake(principal: Option<domain.Principal>): AuthVerifier {
+    fn verify_bearer(token: str) -> domain.Principal fails { Error } {
+        if token.is_empty() {
+            fail .InvalidToken("empty bearer token")
+        }
+        let .Some(p) = principal else {
+            fail .InvalidToken("unauthenticated")
+        }
+        p.clone()
+    }
+
+    fn mint_capability_token(p: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64) -> str fails { Error } {
+        if p.sub.is_empty() {
+            fail .InvalidToken("empty principal sub")
+        }
+        if ttl_ms <= 0 {
+            fail .InvalidToken("ttl_ms must be positive")
+        }
+        let claims: CapabilityClaims = CapabilityClaims {
+            sub: p.sub.clone(),
+            org: p.org.clone(),
+            roles: p.roles.clone(),
+            allowed_queries: allowed_queries.clone(),
+            iat_ms: 0,
+            exp_ms: ttl_ms,
+            iss: FAKE_CAP_ISSUER,
+        }
+        let payload_b64: str = b64url_encode(std.json.encode(claims))
+        "$FAKE_CAP_PREFIX$payload_b64$FAKE_CAP_SUFFIX"
+    }
+
+    fn verify_capability_token(token: str) -> CapabilityClaims fails { Error } {
+        if principal is .None {
+            fail .InvalidToken("unauthenticated")
+        }
+        if !token.starts_with(FAKE_CAP_PREFIX) || !token.ends_with(FAKE_CAP_SUFFIX) {
+            fail .InvalidToken("invalid fake capability token")
+        }
+        let start: u64 = FAKE_CAP_PREFIX.len()
+        let end: u64 = token.len() - FAKE_CAP_SUFFIX.len()
+        if end <= start {
+            fail .InvalidToken("empty fake capability payload")
+        }
+        let payload_b64: str = token[start..end].clone()
+        let payload_bytes: Vec<u8> = b64url_decode_strict(payload_b64)?
+        try { std.json.decode_bytes<CapabilityClaims>(payload_bytes)? } catch {
+            std.json.Bad { .. } => fail .InvalidToken("invalid fake capability claims")
+        }
+    }
+}

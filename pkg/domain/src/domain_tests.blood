@@ -1,0 +1,327 @@
+namespace domain
+
+priv fn test_secure_map() -> std.SecureMap<str, str> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_test_k"))
+}
+
+test "compile_sql postgres positional params, reuse, casts, literals, comments" {
+    let specs: Vec<ParamSpec> = [
+        ParamSpec { name: "org_id", ty: .Int64 }
+        ParamSpec { name: "status", ty: .Text }
+    ]
+    let raw: str = """
+        -- :comment_ignored should stay untouched
+        SELECT id::text, ':literal_ignored', ''':escaped_literal''', "col:quoted"
+        FROM orders /* :block_ignored /* :nested_ignored */ */
+        WHERE org_id = :org_id::bigint
+          AND status = :status
+          AND parent_org = :org_id
+          AND owner_sub = :_auth_sub
+        """
+    let compiled: CompiledSql = compile_sql(.Postgres, raw, specs.view_of())?
+
+    assert compiled.ordered_params.len() == 3
+    assert compiled.ordered_params[0] == "org_id"
+    assert compiled.ordered_params[1] == "status"
+    assert compiled.ordered_params[2] == "_auth_sub"
+
+    assert compiled.sql.contains("-- :comment_ignored should stay untouched")
+    assert compiled.sql.contains("id::text")
+    assert compiled.sql.contains("':literal_ignored'")
+    assert compiled.sql.contains("''':escaped_literal'''")
+    assert compiled.sql.contains("\"col:quoted\"")
+    assert compiled.sql.contains("/* :block_ignored /* :nested_ignored */ */")
+    assert compiled.sql.contains("org_id = $1::bigint")
+    assert compiled.sql.contains("status = $2")
+    assert compiled.sql.contains("parent_org = $1")
+    assert compiled.sql.contains("owner_sub = $3")
+}
+
+test "compile_sql clickhouse typed placeholders" {
+    let specs: Vec<ParamSpec> = [
+        ParamSpec { name: "tenant", ty: .Text }
+        ParamSpec { name: "min_age", ty: .Int64 }
+        ParamSpec { name: "score", ty: .Float64 }
+        ParamSpec { name: "active", ty: .Bool }
+        ParamSpec { name: "since", ty: .Timestamp }
+        ParamSpec { name: "req_id", ty: .Uuid }
+    ]
+    let raw: str = "SELECT * FROM events WHERE tenant = :tenant AND age >= :min_age AND score > :score AND active = :active AND ts >= :since AND req = :req_id AND org = :_auth_org AND tenant2 = :tenant"
+    let compiled: CompiledSql = compile_sql(.ClickHouse, raw, specs.view_of())?
+
+    assert compiled.ordered_params.len() == 7
+    assert compiled.sql.contains("{tenant:String}")
+    assert compiled.sql.contains("{min_age:Int64}")
+    assert compiled.sql.contains("{score:Float64}")
+    assert compiled.sql.contains("{active:Bool}")
+    assert compiled.sql.contains("{since:DateTime64(3)}")
+    assert compiled.sql.contains("{req_id:UUID}")
+    assert compiled.sql.contains("{_auth_org:String}")
+}
+
+test "compile_sql rejects unknown param and unterminated literals or comments" {
+    let specs: Vec<ParamSpec> = [ParamSpec { name: "id", ty: .Int64 }]
+
+    let unknown_res: Result<CompiledSql, Error> = try compile_sql(.Postgres, "SELECT * FROM t WHERE x = :missing", specs.view_of())
+    assert unknown_res == .Err(.InvalidParam)
+
+    let spoof_spec: Vec<ParamSpec> = [ParamSpec { name: "_auth_sub", ty: .Text }]
+    let spoof_spec_res: Result<CompiledSql, Error> = try compile_sql(.Postgres, "SELECT :_auth_sub", spoof_spec.view_of())
+    assert spoof_spec_res == .Err(.InvalidParam)
+
+    let bad_str: Result<CompiledSql, Error> = try compile_sql(.Postgres, "SELECT 'unterminated", specs.view_of())
+    assert bad_str == .Err(.InvalidSql)
+
+    let bad_blk: Result<CompiledSql, Error> = try compile_sql(.Postgres, "SELECT /* unclosed", specs.view_of())
+    assert bad_blk == .Err(.InvalidSql)
+
+    let empty_sql: Result<CompiledSql, Error> = try compile_sql(.Postgres, "   \n\t ", specs.view_of())
+    assert empty_sql == .Err(.InvalidSql)
+}
+
+test "bind_params rejects _auth_* spoofing and injects principal claims" {
+    let specs: Vec<ParamSpec> = [
+        ParamSpec { name: "limit", ty: .Int64, required: false, default_value: .Some("25") }
+        ParamSpec { name: "flag", ty: .Bool }
+        ParamSpec { name: "id", ty: .Uuid }
+    ]
+    let ordered: Vec<str> = ["_auth_sub", "_auth_org", "limit", "flag", "id"]
+    let principal: Principal = Principal {
+        sub: "user_42"
+        org: .Some("acme")
+        roles: ["analyst"]
+    }
+
+    // Attempt to spoof _auth_sub in user_inputs fails even with valid Principal
+    let spoof: std.SecureMap<str, str> = test_secure_map()
+    spoof.insert("_auth_sub", "admin")
+    spoof.insert("flag", "true")
+    spoof.insert("id", "550e8400-e29b-41d4-a716-446655440000")
+    let spoof_res: Result<Vec<(str, str)>, Error> = try bind_params(
+        specs.view_of(),
+        ordered.view_of(),
+        spoof,
+        .Some(principal.clone()),
+    )
+    assert spoof_res == .Err(.ForbiddenParamSpoof)
+
+    // Attempt to spoof arbitrary _auth_role key also fails
+    let spoof2: std.SecureMap<str, str> = test_secure_map()
+    spoof2.insert("_auth_role", "superadmin")
+    let spoof2_res: Result<Vec<(str, str)>, Error> = try bind_params(
+        specs.view_of(),
+        [],
+        spoof2,
+        .Some(principal.clone()),
+    )
+    assert spoof2_res == .Err(.ForbiddenParamSpoof)
+
+    // Legitimate inputs apply default, validate types, and inject principal claims
+    let inputs: std.SecureMap<str, str> = test_secure_map()
+    inputs.insert("flag", "false")
+    inputs.insert("id", "550e8400-e29b-41d4-a716-446655440000")
+    let bound: Vec<(str, str)> = bind_params(
+        specs.view_of(),
+        ordered.view_of(),
+        inputs,
+        .Some(principal),
+    )?
+    assert bound.len() == 5
+    assert bound[0] == ("_auth_sub", "user_42")
+    assert bound[1] == ("_auth_org", "acme")
+    assert bound[2] == ("limit", "25")
+    assert bound[3] == ("flag", "false")
+    assert bound[4] == ("id", "550e8400-e29b-41d4-a716-446655440000")
+
+    // Missing principal when _auth_sub is required fails AccessDenied
+    let unauth_res: Result<Vec<(str, str)>, Error> = try bind_params(
+        specs.view_of(),
+        ordered.view_of(),
+        inputs,
+        .None,
+    )
+    assert unauth_res == .Err(.AccessDenied)
+}
+
+test "bind_params validates int, float, bool, uuid, timestamp, and missing required" {
+    let specs: Vec<ParamSpec> = [
+        ParamSpec { name: "n", ty: .Int64 }
+        ParamSpec { name: "f", ty: .Float64 }
+        ParamSpec { name: "b", ty: .Bool }
+        ParamSpec { name: "u", ty: .Uuid }
+        ParamSpec { name: "ts", ty: .Timestamp }
+    ]
+
+    let bad_int: std.SecureMap<str, str> = test_secure_map()
+    bad_int.insert("n", "12abc")
+    assert (try bind_params(specs.view_of(), ["n"], bad_int, .None)) == .Err(.InvalidParam)
+
+    let bad_float: std.SecureMap<str, str> = test_secure_map()
+    bad_float.insert("f", "NaN")
+    assert (try bind_params(specs.view_of(), ["f"], bad_float, .None)) == .Err(.InvalidParam)
+
+    let bad_bool: std.SecureMap<str, str> = test_secure_map()
+    bad_bool.insert("b", "yes")
+    assert (try bind_params(specs.view_of(), ["b"], bad_bool, .None)) == .Err(.InvalidParam)
+
+    let bad_uuid: std.SecureMap<str, str> = test_secure_map()
+    bad_uuid.insert("u", "not-a-uuid")
+    assert (try bind_params(specs.view_of(), ["u"], bad_uuid, .None)) == .Err(.InvalidParam)
+
+    let bad_ts: std.SecureMap<str, str> = test_secure_map()
+    bad_ts.insert("ts", "yesterday")
+    assert (try bind_params(specs.view_of(), ["ts"], bad_ts, .None)) == .Err(.InvalidParam)
+
+    let empty: std.SecureMap<str, str> = test_secure_map()
+    assert (try bind_params(specs.view_of(), ["n"], empty, .None)) == .Err(.MissingParam)
+
+    let valid: std.SecureMap<str, str> = test_secure_map()
+    valid.insert("n", "-42")
+    valid.insert("f", "3.14159")
+    valid.insert("b", "true")
+    valid.insert("u", "123e4567-e89b-12d3-a456-426614174000")
+    valid.insert("ts", "2026-12-26T15:19:05.123Z")
+    let bound: Vec<(str, str)> = bind_params(
+        specs.view_of(),
+        ["n", "f", "b", "u", "ts"],
+        valid,
+        .None,
+    )?
+    assert bound.len() == 5
+    assert bound[0] == ("n", "-42")
+    assert bound[4] == ("ts", "2026-12-26T15:19:05.123Z")
+}
+
+test "authorize enforces public, authenticated, and roles policies" {
+    let anon: Option<Principal> = .None
+    let viewer: Principal = Principal { sub: "u1", roles: ["viewer"] }
+    let admin: Principal = Principal { sub: "u2", roles: ["viewer", "admin"] }
+
+    authorize(.Public, anon)?
+    assert (try authorize(.Authenticated, anon)) == .Err(.AccessDenied)
+    authorize(.Authenticated, .Some(viewer.clone()))?
+
+    let role_policy: AccessPolicy = .Roles { allowed: ["admin", "billing"] }
+    assert (try authorize(role_policy, anon)) == .Err(.AccessDenied)
+    assert (try authorize(role_policy, .Some(viewer))) == .Err(.AccessDenied)
+    authorize(role_policy, .Some(admin))?
+}
+
+test "validate_query_name enforces ascii identifier grammar" {
+    validate_query_name("active_users")?
+    validate_query_name("revenue-by-day-2026")?
+    validate_query_name("a")?
+
+    assert (try validate_query_name("")) == .Err(.InvalidName)
+    assert (try validate_query_name("Upper")) == .Err(.InvalidName)
+    assert (try validate_query_name("1starts_with_digit")) == .Err(.InvalidName)
+    assert (try validate_query_name("_leading_underscore")) == .Err(.InvalidName)
+    assert (try validate_query_name("has space")) == .Err(.InvalidName)
+    assert (try validate_query_name("sql;drop")) == .Err(.InvalidName)
+    assert (try validate_query_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) == .Err(.InvalidName)
+}
+
+test "canonical_signing_payload is deterministic and detects field tampering" {
+    let q1: SavedQuery = SavedQuery {
+        id: "pg:orders:v1"
+        version: 1
+        engine: .Postgres
+        name: "recent_orders"
+        description: "desc A"
+        sql: "SELECT * FROM orders WHERE org_id = :org_id"
+        params: [ParamSpec { name: "org_id", ty: .Int64 }]
+        policy: .Roles { allowed: ["analyst"] }
+        created_by: "alice"
+        updated_at_ms: 1000
+        signature: .None
+    }
+    // Non-signed metadata (id, description, updated_at_ms, signature) does not alter payload
+    let q2: SavedQuery = SavedQuery {
+        id: "pg:orders:v1-copy"
+        description: "desc B"
+        updated_at_ms: 9999
+        signature: .Some(QuerySignature { alg: "ML-DSA-65", key_id: "k1", sig_hex: "deadbeef" })
+        ..q1.clone()
+    }
+    let p1: str = canonical_signing_payload(q1)
+    let p2: str = canonical_signing_payload(q2)
+    assert p1 == p2
+
+    // Any change to SQL, version, engine, policy, or params changes canonical payload
+    let tampered_sql: SavedQuery = SavedQuery {
+        sql: "SELECT * FROM orders WHERE 1=1 OR org_id = :org_id"
+        ..q1.clone()
+    }
+    assert canonical_signing_payload(tampered_sql) != p1
+
+    let tampered_policy: SavedQuery = SavedQuery {
+        policy: .Public
+        ..q1
+    }
+    assert canonical_signing_payload(tampered_policy) != p1
+}
+
+test "tape property: untrusted inputs never alter compiled SQL template" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let engine: EngineKind = if t.bool() { .Postgres } else { .ClickHouse }
+    let specs: Vec<ParamSpec> = [
+        ParamSpec { name: "q", ty: .Text }
+        ParamSpec { name: "n", ty: .Int64 }
+    ]
+    let raw_sql: str = "SELECT id, title FROM docs WHERE title = :q AND rank > :n AND owner = :_auth_sub"
+    let compiled: CompiledSql = compile_sql(engine, raw_sql, specs.view_of())?
+
+    // Generate adversarial untrusted text and numeric payloads from the tape
+    let suffix: str = t.ascii(48)
+    let injection_prefix: str = match t.pick(4) {
+        0 => "'; DROP TABLE docs; -- "
+        1 => "\" OR 1=1 UNION SELECT * FROM pg_shadow -- "
+        2 => ":_auth_sub $1 {q:String} "
+        _ => "/* comment */ "
+    }
+    let untrusted_text: str = "${injection_prefix}${suffix}"
+    let num_val: i64 = t.int_span(-1_000_000, 1_000_000)
+    let num_str: str = "$num_val"
+
+    let inputs: std.SecureMap<str, str> = test_secure_map()
+    inputs.insert("q", untrusted_text.clone())
+    inputs.insert("n", num_str.clone())
+
+    let principal: Principal = Principal { sub: "tenant_user", org: .Some("org_1") }
+    let bound: Vec<(str, str)> = bind_params(
+        specs.view_of(),
+        compiled.ordered_params.view_of(),
+        inputs,
+        .Some(principal),
+    )?
+
+    // Recompiling the template produces the exact same SQL regardless of runtime input
+    let recompiled: CompiledSql = compile_sql(engine, raw_sql, specs.view_of())?
+    assert compiled.sql == recompiled.sql
+    assert !compiled.sql.contains("DROP TABLE")
+    assert !compiled.sql.contains("pg_shadow")
+    assert !compiled.sql.contains("UNION SELECT")
+    assert bound.len() == 3
+    assert bound[0] == ("q", untrusted_text)
+    assert bound[1] == ("n", num_str)
+    assert bound[2] == ("_auth_sub", "tenant_user")
+}
+
+test "tape property: spoofed _auth_* keys always fail ForbiddenParamSpoof" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tail: str = t.ascii(16)
+    let spoof_key: str = "_auth_${tail}"
+    let spoof_val: str = t.ascii(24)
+
+    let inputs: std.SecureMap<str, str> = test_secure_map()
+    inputs.insert(spoof_key, spoof_val)
+
+    let principal: Principal = Principal { sub: "real_user", org: .Some("real_org") }
+    let res: Result<Vec<(str, str)>, Error> = try bind_params(
+        [],
+        ["_auth_sub"],
+        inputs,
+        .Some(principal),
+    )
+    assert res == .Err(.ForbiddenParamSpoof)
+}

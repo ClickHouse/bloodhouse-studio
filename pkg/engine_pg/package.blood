@@ -1,0 +1,15 @@
+Package {
+    name: "engine_pg"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../domain" } }
+        Dep { name: "engine", source: .Path { path: "../engine" } }
+        Dep { name: "pqc", source: .Path { path: "../pqc" }, allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

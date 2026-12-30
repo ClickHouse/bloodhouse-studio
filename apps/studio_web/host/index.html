@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#141414" />
+  <title>BloodBaas SQL Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" />
+  <style>
+    :root {
+      --bg-canvas: #141414;
+      --bg-rail: #181816;
+      --bg-surface: #1c1c1a;
+      --bg-elevated: #222220;
+      --bg-hover: #2a2a27;
+      --border: #2e2e2a;
+      --border-strong: #3d3d37;
+      --yellow: #faff69;
+      --yellow-hover: #eff558;
+      --yellow-tint: #2b2c1b;
+      --yellow-border: #8c9036;
+      --ink-dark: #141412;
+      --text: #f2f2ee;
+      --text-muted: #a3a39b;
+      --text-dim: #72726b;
+      --pg-bg: #162436;
+      --pg-border: #284b73;
+      --pg-text: #60a5fa;
+      --ok: #34d399;
+      --ok-bg: #11241e;
+      --ok-border: #1e5240;
+      --err: #f87171;
+      --err-bg: #2a1616;
+      --err-border: #732a2a;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg-canvas);
+      color: var(--text);
+      font-family: var(--font-sans);
+      overscroll-behavior: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #gpu-canvas {
+      display: block;
+      width: 100vw;
+      height: 100dvh;
+      touch-action: none;
+      cursor: default;
+    }
+    .edit-box {
+      position: fixed; display: flex; align-items: center; overflow: hidden;
+      box-sizing: border-box; background: #2e2e2c; border-radius: 4px;
+      font: 500 13px var(--font-sans); color: #ddd;
+    }
+    /* Chromium can cull the vertically mirrored region of a WebGL canvas
+       behind opaque inputs. Keep the underlying results layer composited. */
+    #gpu-canvas[data-renderer="webgl2"] ~ .edit-box { opacity: .995; }
+    .edit-box:focus-within { outline: 1px solid #93944c; outline-offset: -1px; }
+    .edit-box input, .edit-box textarea {
+      color: inherit; background: transparent; outline: none; border: 0;
+      box-sizing: border-box; min-width: 0; width: 100%; height: 100%;
+      font: inherit; padding: 0 7px; margin: 0; user-select: text; -webkit-user-select: text;
+    }
+    .edit-box input::placeholder { color: #aeaea7; }
+    .edit-box .param-name {
+      padding-left: 6px; white-space: pre; color: var(--yellow);
+      max-width: 60%; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+    }
+    .edit-box[data-kind="2"] { background: #20201d; }
+    .edit-box[data-kind="1"] {
+      background: #20201d; border-radius: 0; outline: none;
+      font: 14px/23px var(--font-mono); font-variant-ligatures: none;
+    }
+    .edit-box pre, .edit-box textarea {
+      position: absolute; inset: 0; box-sizing: border-box; margin: 0;
+      font: inherit; font-variant-ligatures: none; tab-size: 4; white-space: pre;
+      padding: 9px 10px 9px 44px; resize: none; overflow: auto; scrollbar-width: none;
+    }
+    .edit-box pre { pointer-events: none; overflow: hidden; color: #eee; }
+    .edit-box .line-numbers {
+      width: 40px; padding: 9px 9px 9px 0; text-align: right; color: #989891;
+    }
+    .edit-box .sql-colors { left: 40px; padding-left: 4px; }
+    .edit-box textarea { color: transparent; caret-color: white; }
+    .edit-box textarea::selection { color: transparent; background: #739cfc66; }
+    #result-json {
+      background: #20201d; color: #ecece7; padding: 12px 16px;
+      font: 13px/1.6 var(--font-mono); white-space: pre-wrap;
+      overflow-wrap: anywhere; scrollbar-width: thin; color-scheme: dark;
+    }
+    #result-json::selection { color: white; background: #395782; }
+    .sql-colors .keyword { color: #87b4ec; }
+    .sql-colors .string { color: #86efac; }
+    .sql-colors .number, .sql-colors .function { color: #f5ad65; }
+    .sql-colors .comment { color: #a4a49a; }
+    .sql-colors .parameter { color: #fb7185; }
+    .sql-colors .type { color: #c4b5fd; }
+    #connection-opener {
+      position: fixed;
+      right: 1rem;
+      top: 0.4rem;
+      z-index: 1;
+      font: 500 12px var(--font-sans);
+      background: var(--bg-elevated);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    #connection-opener:not(:focus) { clip-path: inset(50%); }
+
+    dialog#connection-dialog {
+      box-sizing: border-box;
+      width: min(54rem, calc(100vw - 2rem));
+      max-height: calc(100dvh - 2rem);
+      overflow: auto;
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      background: var(--bg-surface);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      user-select: text;
+    }
+    dialog#connection-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(4px);
+    }
+    .dlg-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 22px;
+      background: var(--bg-rail);
+      border-bottom: 1px solid var(--border);
+    }
+    .dlg-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .dlg-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      background: var(--yellow);
+      color: var(--ink-dark);
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: -0.02em;
+    }
+    .dlg-header h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .dlg-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .dlg-close-x {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-muted);
+      width: 28px;
+      height: 28px;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .dlg-close-x:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+    .dlg-close-x[hidden] { display: none; }
+
+    .dlg-body {
+      display: grid;
+      grid-template-columns: minmax(220px, 0.92fr) minmax(300px, 1.18fr);
+    }
+    @media (max-width: 720px) {
+      .dlg-body { grid-template-columns: 1fr; }
+    }
+    .dlg-pane {
+      padding: 18px 22px;
+    }
+    .dlg-pane-services {
+      background: var(--bg-rail);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    @media (max-width: 720px) {
+      .dlg-pane-services {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+    }
+    .section-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+      margin: 0 0 8px;
+    }
+    .services-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .svc-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      transition: border-color 0.12s ease;
+    }
+    .svc-card.is-active {
+      border-color: var(--yellow-border);
+      background: #20201a;
+    }
+    .svc-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .svc-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .svc-pill {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+    .svc-pill.pg {
+      background: var(--pg-bg);
+      border: 1px solid var(--pg-border);
+      color: var(--pg-text);
+    }
+    .svc-pill.ch {
+      background: var(--yellow-tint);
+      border: 1px solid var(--yellow-border);
+      color: var(--yellow);
+    }
+    .svc-target {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .svc-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .svc-empty {
+      font-size: 12.5px;
+      color: var(--text-dim);
+      padding: 14px;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      text-align: center;
+    }
+
+    .engine-seg {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .seg-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 9px 12px;
+      border-radius: 7px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font: 600 13px var(--font-sans);
+      cursor: pointer;
+    }
+    .seg-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+    .seg-btn[aria-pressed="true"] {
+      background: var(--yellow-tint);
+      border-color: var(--yellow-border);
+      color: var(--yellow);
+    }
+    .seg-btn[data-engine="postgres"][aria-pressed="true"] {
+      background: var(--pg-bg);
+      border-color: var(--pg-border);
+      color: var(--pg-text);
+    }
+
+    .field-grid {
+      display: grid;
+      gap: 11px;
+    }
+    .field-row-2 {
+      display: grid;
+      grid-template-columns: 1fr 110px;
+      gap: 10px;
+    }
+    .field-row-eq {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    label.field {
+      display: grid;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+    label.field input {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-canvas);
+      color: var(--text);
+      font: 12.5px var(--font-mono);
+    }
+    label.field input::placeholder { color: var(--text-dim); }
+    label.field input:focus {
+      outline: none;
+      border-color: var(--yellow);
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .check-row input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--yellow);
+      margin: 0;
+      cursor: pointer;
+    }
+    details.token-details {
+      margin-top: 2px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      background: var(--bg-rail);
+    }
+    details.token-details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-muted);
+      list-style: none;
+    }
+    details.token-details[open] summary { margin-bottom: 8px; }
+
+    .banner {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font: 12px var(--font-mono);
+      display: none;
+    }
+    .banner.visible { display: block; }
+    .banner.ok {
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+      color: var(--ok);
+    }
+    .banner.err {
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err);
+    }
+    .banner.info {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+    }
+
+    .btn {
+      font: 600 12.5px var(--font-sans);
+      border-radius: 6px;
+      padding: 8px 13px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); }
+    .btn:disabled { opacity: 0.55; cursor: default; }
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 11.5px;
+    }
+    .btn-primary {
+      background: var(--yellow);
+      border-color: var(--yellow);
+      color: var(--ink-dark);
+      font-weight: 700;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--yellow-hover);
+      border-color: var(--yellow-hover);
+    }
+    .btn-danger {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--text-muted);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--err-bg);
+      border-color: var(--err-border);
+      color: var(--err);
+    }
+    .dlg-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .dlg-actions-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    :focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <canvas id="gpu-canvas"></canvas>
+  <button id="connection-opener" type="button">Connect / Services</button>
+
+  <dialog id="connection-dialog" aria-labelledby="connection-title" aria-describedby="connection-message">
+    <div class="dlg-header">
+      <div class="dlg-brand">
+        <span class="dlg-badge">BB</span>
+        <div>
+          <h1 id="connection-title">Connect to a Service</h1>
+          <div class="dlg-subtitle">Switch between saved databases or register a new PostgreSQL / ClickHouse service</div>
+        </div>
+      </div>
+      <button id="connection-close-x" class="dlg-close-x" type="button" aria-label="Close dialog">&times;</button>
+    </div>
+
+    <div class="dlg-body">
+      <section class="dlg-pane dlg-pane-services" aria-label="Saved Services">
+        <div class="section-title">
+          <span>Saved Services</span>
+          <span id="services-count">0</span>
+        </div>
+        <div id="services-list" class="services-list"></div>
+      </section>
+
+      <section class="dlg-pane" aria-label="New Connection">
+        <form id="connection-form">
+          <div class="section-title"><span>New Connection</span></div>
+
+          <div class="engine-seg" role="group" aria-label="Database engine">
+            <button id="eng-postgres" class="seg-btn" type="button" data-engine="postgres" aria-pressed="true">PostgreSQL</button>
+            <button id="eng-clickhouse" class="seg-btn" type="button" data-engine="clickhouse" aria-pressed="false">ClickHouse</button>
+          </div>
+
+          <div class="field-grid">
+            <label class="field">
+              <span>Service Name</span>
+              <input id="connection-service-name" autocomplete="off" placeholder="e.g. Prod Analytics (optional)" />
+            </label>
+
+            <div class="field-row-2">
+              <label class="field">
+                <span>Host</span>
+                <input id="connection-host" autocomplete="off" placeholder="127.0.0.1" />
+              </label>
+              <label class="field">
+                <span>Port</span>
+                <input id="connection-port" inputmode="numeric" autocomplete="off" placeholder="5432" />
+              </label>
+            </div>
+
+            <div class="field-row-eq">
+              <label class="field">
+                <span>Username</span>
+                <input id="connection-user" autocomplete="username" placeholder="bloodbaas" />
+              </label>
+              <label class="field">
+                <span>Password</span>
+                <input id="connection-password" type="password" autocomplete="current-password" placeholder="••••••••" />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Database</span>
+              <input id="connection-database" autocomplete="off" placeholder="bloodbaas" />
+            </label>
+
+            <label class="check-row">
+              <input id="connection-save-service" type="checkbox" checked />
+              <span>Save connection as a Service</span>
+            </label>
+
+            <details class="token-details">
+              <summary>Access Token (OIDC servers)</summary>
+              <label class="field">
+                <span>Bearer token</span>
+                <input id="connection-token" type="password" autocomplete="off" spellcheck="false" placeholder="Optional JWT for OIDC-protected servers" />
+              </label>
+            </details>
+          </div>
+
+          <div id="connection-test-status" class="banner" role="status" aria-live="polite"></div>
+          <div id="connection-message" class="banner" role="status" aria-live="polite" tabindex="-1"></div>
+
+          <div class="dlg-actions">
+            <button id="connection-test" class="btn" type="button">Test Connection</button>
+            <div class="dlg-actions-right">
+              <button id="connection-cancel" class="btn" type="button">Cancel</button>
+              <button id="connection-submit" class="btn btn-primary" type="submit">Save &amp; Connect</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </div>
+  </dialog>
+
+  <script type="module" src="./host.js?v=studio-json-results"></script>
+</body>
+</html>

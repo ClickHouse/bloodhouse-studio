@@ -1,0 +1,973 @@
+namespace engine_pg
+
+pub const NOTIFY_CHANNEL: str = "bloodbaas_query_invalidated"
+
+pub const LISTEN_SQL: str = "LISTEN bloodbaas_query_invalidated"
+
+pub const PG_BOOTSTRAP_SQL: str = """
+    CREATE SCHEMA IF NOT EXISTS _bloodbaas;
+    CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries (
+        name TEXT NOT NULL,
+        version BIGINT NOT NULL,
+        id TEXT NOT NULL,
+        description TEXT NOT NULL,
+        sql_text TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_at_ms BIGINT NOT NULL,
+        sig_alg TEXT NOT NULL,
+        sig_key_id TEXT NOT NULL,
+        sig_hex TEXT NOT NULL,
+        PRIMARY KEY (name, version)
+    );
+    """
+
+pub const SQLITE_BOOTSTRAP_SQL: str = """
+    CREATE TABLE IF NOT EXISTS _bloodbaas_saved_queries (
+        name TEXT NOT NULL,
+        version BIGINT NOT NULL,
+        id TEXT NOT NULL,
+        description TEXT NOT NULL,
+        sql_text TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        policy_json TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        updated_at_ms BIGINT NOT NULL,
+        sig_alg TEXT NOT NULL,
+        sig_key_id TEXT NOT NULL,
+        sig_hex TEXT NOT NULL,
+        PRIMARY KEY (name, version)
+    );
+    """
+
+@derive(Copy, Eq, Show)
+pub enum SqlDialect {
+    Postgres
+    SqliteTest
+}
+
+/// Thread-safe ML-DSA key ring handle (linear by its `SharedDsaKeys` field; left without `linear`
+/// so structural `Shareable` holds across HTTP worker tasks, matching `sql.pg.Pool`).
+/// Must be consumed with `KeyRing.wipe`.
+pub struct KeyRing {
+    priv keys: pqc.SharedDsaKeys
+}
+
+pub fn KeyRing.from_shared(move keys: pqc.SharedDsaKeys) -> KeyRing {
+    KeyRing { keys }
+}
+
+pub fn KeyRing.new(verifying_key: pqc.DsaPublicKey, move signing_key: pqc.DsaSecretKey) -> KeyRing {
+    let kp: pqc.DsaKeypair = pqc.DsaKeypair.from_parts(verifying_key, move signing_key)
+    KeyRing { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn KeyRing.from_keypair(move kp: pqc.DsaKeypair) -> KeyRing {
+    KeyRing { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn KeyRing.verifying_key(keys: KeyRing) -> pqc.DsaPublicKey {
+    keys.keys.active_public_key()
+}
+
+pub fn KeyRing.wipe(move keys: KeyRing) {
+    let KeyRing { keys: shared } = keys
+    pqc.SharedDsaKeys.release(move shared)
+}
+
+pub fn invalidation_payload(name: str, version: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("engine", "postgres")
+        w.field_str("name", name)
+        w.field_u64("version", version)
+    }
+    w.finish()
+}
+
+pub fn parse_pg_config(url: str) -> sql.pg.PoolConfig fails { engine.Error } {
+    let pg_cfg: pg.Config = try {
+        pg.Config.from_url(url)?
+    } catch {
+        _ => fail engine.Error.ConnectionFailed("invalid postgres URL")
+    }
+    sql.pg.PoolConfig.from_pg(pg_cfg)
+}
+
+pub fn pg_config_from_target(target: engine.PostgresTarget) -> pg.Config fails { engine.Error } {
+    if !target.url.trim().is_empty() {
+        let cfg: pg.Config = try {
+            pg.Config.from_url(target.url.trim())?
+        } catch {
+            _ => fail engine.Error.ConnectionFailed("invalid postgres URL")
+        }
+        return cfg
+    }
+    let host: str = target.host.trim()
+    let database: str = target.database.trim()
+    if host.is_empty() || database.is_empty() || target.port == 0u16 {
+        fail engine.Error.ConnectionFailed("postgres target requires host, database, and valid port")
+    }
+    let user: str = if target.user.trim().is_empty() { "postgres" } else { target.user.trim() }
+    pg.Config {
+        host
+        port: target.port
+        user
+        password: target.password.clone()
+        database
+    }
+}
+
+pub fn pg_connection_id(config: pg.Config) -> str {
+    "pg:${config.host}:${config.port}/${config.database}"
+}
+
+pub fn pg_redacted_summary(config: pg.Config) -> str {
+    "postgres://${config.user}@${config.host}:${config.port}/${config.database}"
+}
+
+pub fn probe_connection() needs { sql.Db } fails { engine.Error } {
+    let _ = query_rows(.Auto, "SELECT 1", [], "probe")?
+}
+
+priv fn map_sql_error(err: sql.Error, context: str) -> engine.Error {
+    match err {
+        .Connection => engine.Error.ConnectionFailed("$context: $err")
+        _ => engine.Error.QueryFailed("$context: $err")
+    }
+}
+
+priv fn query_rows(
+    tx: sql.TxScope,
+    sql_text: str,
+    params: [sql.Val],
+    context: str,
+) -> sql.Rows needs { sql.Db } fails { engine.Error } {
+    let out: sql.BatchOut = try {
+        sql.Db.run(tx, .Query, sql_text, params, 0)?
+    } catch {
+        e => fail map_sql_error(e, context)
+    }
+    match out {
+        .Rows { rows } => rows
+        .Exec { .. } => fail engine.Error.QueryFailed("$context: expected rows result")
+    }
+}
+
+priv fn exec_stmt(
+    tx: sql.TxScope,
+    sql_text: str,
+    params: [sql.Val],
+    context: str,
+) -> i64 needs { sql.Db } fails { engine.Error } {
+    let out: sql.BatchOut = try {
+        sql.Db.run(tx, .Exec, sql_text, params, 0)?
+    } catch {
+        e => fail map_sql_error(e, context)
+    }
+    match out {
+        .Exec { changes } => changes
+        .Rows { .. } => 0
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Rejects multi-statement SQL (any semicolon outside literals/comments that is followed
+/// by non-whitespace/non-comment tokens) before passing SQL to EXPLAIN.
+priv fn reject_multi_statement(raw_sql: str) fails { engine.Error } {
+    let n: u64 = raw_sql.len()
+    let i: u64 = 0
+    let saw_semicolon: bool = false
+    while i < n {
+        let b: u8 = raw_sql.byte(i)
+        if b == '\'' {
+            if saw_semicolon {
+                fail engine.Error.Domain(.InvalidSql)
+            }
+            i += 1
+            while i < n {
+                let c: u8 = raw_sql.byte(i)
+                i += 1
+                if c == '\'' {
+                    if i < n && raw_sql.byte(i) == '\'' {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if b == '"' {
+            if saw_semicolon {
+                fail engine.Error.Domain(.InvalidSql)
+            }
+            i += 1
+            while i < n {
+                let c: u8 = raw_sql.byte(i)
+                i += 1
+                if c == '"' {
+                    if i < n && raw_sql.byte(i) == '"' {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if b == '-' && i + 1 < n && raw_sql.byte(i + 1) == '-' {
+            while i < n && raw_sql.byte(i) != '\n' {
+                i += 1
+            }
+        } else if b == '/' && i + 1 < n && raw_sql.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if i + 1 < n && raw_sql.byte(i) == '/' && raw_sql.byte(i + 1) == '*' {
+                    i += 2
+                    depth += 1
+                } else if i + 1 < n && raw_sql.byte(i) == '*' && raw_sql.byte(i + 1) == '/' {
+                    i += 2
+                    depth -= 1
+                } else {
+                    i += 1
+                }
+            }
+        } else if b == ';' {
+            if saw_semicolon {
+                fail engine.Error.Domain(.InvalidSql)
+            }
+            saw_semicolon = true
+            i += 1
+        } else if is_ascii_ws(b) {
+            i += 1
+        } else {
+            if saw_semicolon {
+                fail engine.Error.Domain(.InvalidSql)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Converts PostgreSQL `$1..$N` positional placeholders to SQLite `?1..?N` placeholders
+/// while preserving string literals, quoted identifiers, and comments verbatim.
+priv fn translate_pg_placeholders_for_sqlite(compiled_sql: str) -> str fails { engine.Error } {
+    let n: u64 = compiled_sql.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = compiled_sql.byte(i)
+        if b == '\'' {
+            out.push_byte('\'')
+            i += 1
+            while i < n {
+                let c: u8 = compiled_sql.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\'' {
+                    if i < n && compiled_sql.byte(i) == '\'' {
+                        out.push_byte('\'')
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if b == '"' {
+            out.push_byte('"')
+            i += 1
+            while i < n {
+                let c: u8 = compiled_sql.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '"' {
+                    if i < n && compiled_sql.byte(i) == '"' {
+                        out.push_byte('"')
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if b == '-' && i + 1 < n && compiled_sql.byte(i + 1) == '-' {
+            while i < n {
+                let c: u8 = compiled_sql.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\n' {
+                    break
+                }
+            }
+        } else if b == '/' && i + 1 < n && compiled_sql.byte(i + 1) == '*' {
+            out.push_byte('/')
+            out.push_byte('*')
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if i + 1 < n && compiled_sql.byte(i) == '/' && compiled_sql.byte(i + 1) == '*' {
+                    out.push_byte('/')
+                    out.push_byte('*')
+                    i += 2
+                    depth += 1
+                } else if i + 1 < n && compiled_sql.byte(i) == '*' && compiled_sql.byte(i + 1) == '/' {
+                    out.push_byte('*')
+                    out.push_byte('/')
+                    i += 2
+                    depth -= 1
+                } else {
+                    out.push_byte(compiled_sql.byte(i))
+                    i += 1
+                }
+            }
+        } else if b == '$' && i + 1 < n && is_ascii_digit(compiled_sql.byte(i + 1)) {
+            out.push_byte('?')
+            i += 1
+            while i < n && is_ascii_digit(compiled_sql.byte(i)) {
+                out.push_byte(compiled_sql.byte(i))
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail engine.Error.Domain(.InvalidSql)
+    }
+}
+
+priv fn dummy_param_val(name: str, specs: [domain.ParamSpec]) -> sql.Val {
+    if name == "_auth_sub" || name == "_auth_org" {
+        return sql.text("")
+    }
+    for spec in specs {
+        if spec.name == name {
+            return match spec.ty {
+                .Text => sql.text("")
+                .Int64 => sql.int(0)
+                .Float64 => sql.real(0.0)
+                .Bool => sql.bool(false)
+                .Timestamp => sql.text("1970-01-01T00:00:00Z")
+                .Uuid => sql.text("00000000-0000-0000-0000-000000000000")
+            }
+        }
+    }
+    sql.null()
+}
+
+priv fn run_bootstrap(dialect: SqlDialect) needs { sql.Db } fails { engine.Error } {
+    let ddl: str = match dialect {
+        .Postgres => PG_BOOTSTRAP_SQL
+        .SqliteTest => SQLITE_BOOTSTRAP_SQL
+    }
+    try {
+        sql.exec_script(ddl)?
+    } catch {
+        e => fail engine.Error.BootstrapFailed("bootstrap failed: $e")
+    }
+}
+
+priv fn strip_trailing_semicolon(s: str) -> str {
+    let trimmed: str = s.trim()
+    if trimmed.ends_with(";") {
+        trimmed[0..(trimmed.len() - 1)].trim()
+    } else {
+        trimmed
+    }
+}
+
+priv fn quote_sqlite_ident(name: str) -> str {
+    let escaped: str = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+priv fn run_explain(
+    dialect: SqlDialect,
+    raw_sql: str,
+    params: [domain.ParamSpec],
+) needs { sql.Db } fails { engine.Error } {
+    let compiled: domain.CompiledSql = try {
+        domain.compile_sql(.Postgres, raw_sql, params)?
+    } catch {
+        e => fail engine.Error.Domain(e)
+    }
+    reject_multi_statement(compiled.sql)?
+
+    let dummy_vals: Vec<sql.Val> = Vec.with_capacity(compiled.ordered_params.len())
+    for p_name in compiled.ordered_params {
+        dummy_vals.push(dummy_param_val(p_name, params))
+    }
+
+    let explain_sql: str = match dialect {
+        .Postgres => "EXPLAIN ${compiled.sql}"
+        .SqliteTest => {
+            let sqlite_sql: str = strip_trailing_semicolon(translate_pg_placeholders_for_sqlite(compiled.sql)?)
+            "SELECT * FROM ($sqlite_sql) WHERE 1 = 0"
+        }
+    }
+    let _ = query_rows(.Auto, explain_sql, dummy_vals.view_of(), "explain")?
+}
+
+priv fn val_to_str(val: sql.Val, col: str) -> str fails { engine.Error } {
+    match val {
+        .Text(s) => s.clone()
+        _ => fail engine.Error.QueryFailed("expected text in column '$col'")
+    }
+}
+
+priv fn val_to_i64(val: sql.Val, col: str) -> i64 fails { engine.Error } {
+    match val {
+        .Int(n) => n
+        _ => fail engine.Error.QueryFailed("expected integer in column '$col'")
+    }
+}
+
+priv fn decode_and_verify_saved_query(
+    keys: KeyRing,
+    rec: sql.Record,
+) -> domain.SavedQuery needs { pqc.PqcCrypto } fails { engine.Error } {
+    if rec.vals.len() != 12 {
+        fail engine.Error.SignatureError("corrupt saved_queries row: expected 12 columns")
+    }
+
+    let name: str = val_to_str(rec.vals[0], "name")?
+    let ver_i64: i64 = val_to_i64(rec.vals[1], "version")?
+    if ver_i64 <= 0 {
+        fail engine.Error.SignatureError("invalid version $ver_i64 for query '$name'")
+    }
+    let version: u64 = ver_i64.to_u64()
+    let id: str = val_to_str(rec.vals[2], "id")?
+    let description: str = val_to_str(rec.vals[3], "description")?
+    let sql_text: str = val_to_str(rec.vals[4], "sql_text")?
+    let params_json: str = val_to_str(rec.vals[5], "params_json")?
+    let policy_json: str = val_to_str(rec.vals[6], "policy_json")?
+    let created_by: str = val_to_str(rec.vals[7], "created_by")?
+    let updated_at_ms: i64 = val_to_i64(rec.vals[8], "updated_at_ms")?
+    let sig_alg: str = val_to_str(rec.vals[9], "sig_alg")?
+    let sig_key_id: str = val_to_str(rec.vals[10], "sig_key_id")?
+    let sig_hex: str = val_to_str(rec.vals[11], "sig_hex")?
+
+    let params: Vec<domain.ParamSpec> = try {
+        std.json.decode<Vec<domain.ParamSpec>>(params_json)?
+    } catch {
+        e => fail engine.Error.SignatureError("invalid params_json for query '$name': $e")
+    }
+    let policy: domain.AccessPolicy = try {
+        std.json.decode<domain.AccessPolicy>(policy_json)?
+    } catch {
+        e => fail engine.Error.SignatureError("invalid policy_json for query '$name': $e")
+    }
+
+    if sig_alg.is_empty() || sig_hex.is_empty() {
+        fail engine.Error.SignatureError("missing ML-DSA signature on query '$name' v$version")
+    }
+
+    let q: domain.SavedQuery = domain.SavedQuery {
+        id
+        version
+        engine: .Postgres
+        name: name.clone()
+        description
+        sql: sql_text
+        params
+        policy
+        created_by
+        updated_at_ms
+        signature: .Some(domain.QuerySignature {
+            alg: sig_alg
+            key_id: sig_key_id
+            sig_hex
+        })
+    }
+
+    try {
+        pqc.verify_saved_query_shared(keys.keys, q)?
+    } catch {
+        e => fail engine.Error.SignatureError("signature verification failed for query '$name' v$version: $e")
+    }
+    q
+}
+
+priv fn db_now_ms(tx: sql.TxScope, dialect: SqlDialect) -> i64 needs { sql.Db } fails { engine.Error } {
+    let ts_sql: str = match dialect {
+        .Postgres => "SELECT (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000)::BIGINT"
+        .SqliteTest => "SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000"
+    }
+    let rows: sql.Rows = query_rows(tx, ts_sql, [], "db_now_ms")?
+    if rows.items.is_empty() || rows.items[0].vals.is_empty() {
+        fail engine.Error.QueryFailed("db_now_ms returned no rows")
+    }
+    val_to_i64(rows.items[0].vals[0], "updated_at_ms")?
+}
+
+priv fn insert_signed_query(
+    keys: KeyRing,
+    dialect: SqlDialect,
+    input: engine.SaveQueryInput,
+) -> domain.SavedQuery needs { sql.Db, pqc.PqcCrypto } fails { engine.Error } {
+    try {
+        domain.validate_query_name(input.name)?
+    } catch {
+        e => fail engine.Error.Domain(e)
+    }
+
+    run_explain(dialect, input.sql, input.params.view_of())?
+
+    let next_ver_sql: str = match dialect {
+        .Postgres => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodbaas.saved_queries WHERE name = $1"
+        .SqliteTest => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodbaas_saved_queries WHERE name = ?1"
+    }
+    let insert_sql: str = match dialect {
+        .Postgres => """
+            INSERT INTO _bloodbaas.saved_queries (
+                name, version, id, description, sql_text, params_json, policy_json,
+                created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            """
+        .SqliteTest => """
+            INSERT INTO _bloodbaas_saved_queries (
+                name, version, id, description, sql_text, params_json, policy_json,
+                created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            """
+    }
+
+    let saved: domain.SavedQuery = try {
+        sql.tx_write { mut tx =>
+            let scope: sql.TxScope = .In(tx.id())
+            let ver_rows: sql.Rows = query_rows(scope, next_ver_sql, [sql.text(input.name)], "next_version")?
+            if ver_rows.items.is_empty() || ver_rows.items[0].vals.is_empty() {
+                fail engine.Error.QueryFailed("next_version returned no rows")
+            }
+            let next_ver_i64: i64 = val_to_i64(ver_rows.items[0].vals[0], "next_version")?
+            if next_ver_i64 <= 0 {
+                fail engine.Error.QueryFailed("invalid next_version: $next_ver_i64")
+            }
+            let next_ver: u64 = next_ver_i64.to_u64()
+            let updated_at_ms: i64 = db_now_ms(scope, dialect)?
+            let id: str = "pg:${input.name}:v${next_ver}"
+
+            let unsigned: domain.SavedQuery = domain.SavedQuery {
+                id
+                version: next_ver
+                engine: .Postgres
+                name: input.name.clone()
+                description: input.description.clone()
+                sql: input.sql.clone()
+                params: input.params.clone()
+                policy: input.policy.clone()
+                created_by: input.created_by.clone()
+                updated_at_ms
+                signature: .None
+            }
+
+            let sig: domain.QuerySignature = try {
+                pqc.sign_saved_query_shared(keys.keys, unsigned)?
+            } catch {
+                e => fail engine.Error.SignatureError("failed to sign query '${input.name}': $e")
+            }
+
+            let params_json: str = std.json.encode(unsigned.params)
+            let policy_json: str = std.json.encode(unsigned.policy)
+
+            let insert_params: Vec<sql.Val> = [
+                sql.text(unsigned.name),
+                sql.int(next_ver_i64),
+                sql.text(unsigned.id),
+                sql.text(unsigned.description),
+                sql.text(unsigned.sql),
+                sql.text(params_json),
+                sql.text(policy_json),
+                sql.text(unsigned.created_by),
+                sql.int(updated_at_ms),
+                sql.text(sig.alg),
+                sql.text(sig.key_id),
+                sql.text(sig.sig_hex),
+            ]
+            let _ = exec_stmt(scope, insert_sql, insert_params.view_of(), "insert_saved_query")?
+
+            domain.SavedQuery {
+                signature: .Some(sig)
+                ..unsigned
+            }
+        }?
+    } catch {
+        engine.Error.Domain(e) => fail engine.Error.Domain(e)
+        engine.Error.ConnectionFailed(m) => fail engine.Error.ConnectionFailed(m)
+        engine.Error.QueryFailed(m) => fail engine.Error.QueryFailed(m)
+        engine.Error.BootstrapFailed(m) => fail engine.Error.BootstrapFailed(m)
+        engine.Error.SignatureError(m) => fail engine.Error.SignatureError(m)
+        sql_err => fail map_sql_error(sql_err, "save_query transaction")
+    }
+
+    saved
+}
+
+priv fn run_get_query(
+    keys: KeyRing,
+    dialect: SqlDialect,
+    name: str,
+    version: Option<u64>,
+) -> domain.SavedQuery needs { sql.Db, pqc.PqcCrypto } fails { engine.Error } {
+    let rows: sql.Rows = match version {
+        .Some(v) => {
+            if v == 0 || v > std.i64.MAX.to_u64() {
+                fail engine.Error.Domain(.NotFound)
+            }
+            let q_sql: str = match dialect {
+                .Postgres => """
+                    SELECT name, version, id, description, sql_text, params_json, policy_json,
+                           created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+                    FROM _bloodbaas.saved_queries
+                    WHERE name = $1 AND version = $2
+                    """
+                .SqliteTest => """
+                    SELECT name, version, id, description, sql_text, params_json, policy_json,
+                           created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+                    FROM _bloodbaas_saved_queries
+                    WHERE name = ?1 AND version = ?2
+                    """
+            }
+            query_rows(.Auto, q_sql, [sql.text(name), sql.int(v.to_i64())], "get_query")?
+        }
+        .None => {
+            let q_sql: str = match dialect {
+                .Postgres => """
+                    SELECT name, version, id, description, sql_text, params_json, policy_json,
+                           created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+                    FROM _bloodbaas.saved_queries
+                    WHERE name = $1
+                    ORDER BY version DESC
+                    LIMIT 1
+                    """
+                .SqliteTest => """
+                    SELECT name, version, id, description, sql_text, params_json, policy_json,
+                           created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
+                    FROM _bloodbaas_saved_queries
+                    WHERE name = ?1
+                    ORDER BY version DESC
+                    LIMIT 1
+                    """
+            }
+            query_rows(.Auto, q_sql, [sql.text(name)], "get_query")?
+        }
+    }
+
+    if rows.items.is_empty() {
+        fail engine.Error.Domain(.NotFound)
+    }
+    decode_and_verify_saved_query(keys, rows.items[0])?
+}
+
+priv fn run_list_queries(
+    keys: KeyRing,
+    dialect: SqlDialect,
+) -> Vec<domain.SavedQuery> needs { sql.Db, pqc.PqcCrypto } fails { engine.Error } {
+    let q_sql: str = match dialect {
+        .Postgres => """
+            SELECT q.name, q.version, q.id, q.description, q.sql_text, q.params_json, q.policy_json,
+                   q.created_by, q.updated_at_ms, q.sig_alg, q.sig_key_id, q.sig_hex
+            FROM _bloodbaas.saved_queries q
+            INNER JOIN (
+                SELECT name, MAX(version) AS max_ver
+                FROM _bloodbaas.saved_queries
+                GROUP BY name
+            ) latest ON q.name = latest.name AND q.version = latest.max_ver
+            ORDER BY q.name ASC
+            """
+        .SqliteTest => """
+            SELECT q.name, q.version, q.id, q.description, q.sql_text, q.params_json, q.policy_json,
+                   q.created_by, q.updated_at_ms, q.sig_alg, q.sig_key_id, q.sig_hex
+            FROM _bloodbaas_saved_queries q
+            INNER JOIN (
+                SELECT name, MAX(version) AS max_ver
+                FROM _bloodbaas_saved_queries
+                GROUP BY name
+            ) latest ON q.name = latest.name AND q.version = latest.max_ver
+            ORDER BY q.name ASC
+            """
+    }
+    let rows: sql.Rows = query_rows(.Auto, q_sql, [], "list_queries")?
+    let out: Vec<domain.SavedQuery> = Vec.with_capacity(rows.items.len())
+    for rec in rows.items {
+        out.push(decode_and_verify_saved_query(keys, rec)?)
+    }
+    out
+}
+
+priv fn introspect_postgres() -> Vec<domain.TableMeta> needs { sql.Db } fails { engine.Error } {
+    let q_sql: str = """
+        SELECT table_schema, table_name, column_name, data_type, is_nullable
+        FROM information_schema.columns
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema', '_bloodbaas')
+        ORDER BY table_schema, table_name, ordinal_position
+        """
+    let rows: sql.Rows = query_rows(.Auto, q_sql, [], "introspect_schema")?
+    let tables: Vec<domain.TableMeta> = []
+
+    for rec in rows.items {
+        if rec.vals.len() < 5 {
+            fail engine.Error.QueryFailed("introspect_schema: unexpected column count")
+        }
+        let schema_name: str = val_to_str(rec.vals[0], "table_schema")?
+        let table_name: str = val_to_str(rec.vals[1], "table_name")?
+        let col_name: str = val_to_str(rec.vals[2], "column_name")?
+        let data_type: str = val_to_str(rec.vals[3], "data_type")?
+        let nullable_str: str = val_to_str(rec.vals[4], "is_nullable")?
+        let col: domain.ColumnMeta = domain.ColumnMeta {
+            name: col_name
+            data_type
+            nullable: nullable_str == "YES"
+        }
+
+        let append_to_last: bool = if tables.is_empty() {
+            false
+        } else {
+            let last_idx: u64 = tables.len() - 1
+            tables[last_idx].schema == schema_name && tables[last_idx].name == table_name
+        }
+        if append_to_last {
+            let last_idx: u64 = tables.len() - 1
+            tables[last_idx].columns.push(move col)
+        } else {
+            tables.push(domain.TableMeta {
+                schema: schema_name
+                name: table_name
+                columns: [move col]
+            })
+        }
+    }
+    tables
+}
+
+priv fn introspect_sqlite() -> Vec<domain.TableMeta> needs { sql.Db } fails { engine.Error } {
+    let tables_sql: str = """
+        SELECT name FROM sqlite_master
+        WHERE type IN ('table', 'view')
+          AND name NOT LIKE 'sqlite_%'
+          AND name != '_bloodbaas_saved_queries'
+        ORDER BY name ASC
+        """
+    let table_rows: sql.Rows = query_rows(.Auto, tables_sql, [], "introspect_schema")?
+    let tables: Vec<domain.TableMeta> = Vec.with_capacity(table_rows.items.len())
+
+    for rec in table_rows.items {
+        if rec.vals.is_empty() {
+            continue
+        }
+        let tbl_name: str = val_to_str(rec.vals[0], "name")?
+        let pragma_sql: str = "PRAGMA table_info(${quote_sqlite_ident(tbl_name)})"
+        let col_rows: sql.Rows = query_rows(
+            .Auto,
+            pragma_sql,
+            [],
+            "introspect_schema_columns",
+        )?
+        let cols: Vec<domain.ColumnMeta> = Vec.with_capacity(col_rows.items.len())
+        for crec in col_rows.items {
+            if crec.vals.len() < 4 {
+                fail engine.Error.QueryFailed("PRAGMA table_info returned fewer than 4 columns")
+            }
+            let col_name: str = val_to_str(crec.vals[1], "name")?
+            let col_type: str = val_to_str(crec.vals[2], "type")?
+            let not_null: i64 = val_to_i64(crec.vals[3], "notnull")?
+            cols.push(domain.ColumnMeta {
+                name: col_name
+                data_type: if col_type.is_empty() { "TEXT" } else { col_type }
+                nullable: not_null == 0
+            })
+        }
+        tables.push(domain.TableMeta {
+            schema: "public"
+            name: tbl_name
+            columns: move cols
+        })
+    }
+    tables
+}
+
+priv fn infer_column_type(rows: sql.Rows, col_idx: u64) -> str {
+    for rec in rows.items {
+        if col_idx < rec.vals.len() {
+            match rec.vals[col_idx] {
+                .Null => ()
+                .Bool(_) => return "boolean"
+                .Int(_) => return "bigint"
+                .Real(_) => return "double precision"
+                .Text(_) => return "text"
+                .Bytes(_) => return "bytea"
+                .Ext { .. } => return "text"
+            }
+        }
+    }
+    "unknown"
+}
+
+priv fn val_to_cell(v: sql.Val) -> domain.CellValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int64(n)
+        .Real(f) => .Float64(f)
+        .Text(s) => .Text(s.clone())
+        .Bytes(bs) => .Text(std.enc.hex_str(bs))
+        .Ext { bytes, .. } => .Text(std.text.from_utf8_lossy(bytes))
+    }
+}
+
+priv fn run_execute_compiled(
+    dialect: SqlDialect,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+) -> domain.QueryResult needs { sql.Db } fails { engine.Error } {
+    if bound.len() != compiled.ordered_params.len() {
+        fail engine.Error.Domain(.InvalidParam)
+    }
+    for i in 0..bound.len() {
+        if bound[i].0 != compiled.ordered_params[i] {
+            fail engine.Error.Domain(.InvalidParam)
+        }
+    }
+
+    let sql_vals: Vec<sql.Val> = Vec.with_capacity(bound.len())
+    for pair in bound {
+        sql_vals.push(sql.text(pair.1))
+    }
+
+    let exec_sql: str = match dialect {
+        .Postgres => compiled.sql.clone()
+        .SqliteTest => translate_pg_placeholders_for_sqlite(compiled.sql)?
+    }
+
+    let rows: sql.Rows = query_rows(.Auto, exec_sql, sql_vals.view_of(), "execute_compiled")?
+
+    let columns: Vec<domain.ColumnMeta> = Vec.with_capacity(rows.columns.len())
+    for col_idx in 0..rows.columns.len() {
+        columns.push(domain.ColumnMeta {
+            name: rows.columns[col_idx].clone()
+            data_type: infer_column_type(rows, col_idx)
+            nullable: true
+        })
+    }
+
+    let result_rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity(rows.items.len())
+    for rec in rows.items {
+        let cells: Vec<domain.CellValue> = Vec.with_capacity(rec.vals.len())
+        for v in rec.vals {
+            cells.push(val_to_cell(v))
+        }
+        result_rows.push(move cells)
+    }
+    let row_count: u64 = result_rows.len()
+
+    domain.QueryResult {
+        columns
+        rows: result_rows
+        row_count
+    }
+}
+
+pub layer Postgres(
+    move keys: KeyRing,
+    dialect: SqlDialect,
+): engine.QueryEngine needs { sql.Db, pqc.PqcCrypto } {
+    defer KeyRing.wipe(move keys)
+
+    fn engine_kind() -> domain.EngineKind {
+        .Postgres
+    }
+
+    fn bootstrap() fails { engine.Error } {
+        run_bootstrap(dialect)?
+    }
+
+    fn introspect_schema() -> Vec<domain.TableMeta> fails { engine.Error } {
+        match dialect {
+            .Postgres => introspect_postgres()?
+            .SqliteTest => introspect_sqlite()?
+        }
+    }
+
+    fn explain(sql_text: str, params: [domain.ParamSpec]) fails { engine.Error } {
+        run_explain(dialect, sql_text, params)?
+    }
+
+    fn save_query(input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        let saved: domain.SavedQuery = insert_signed_query(keys, dialect, input)?
+        if dialect == .Postgres {
+            let payload: str = invalidation_payload(saved.name, saved.version)
+            let _ = query_rows(
+                .Auto,
+                "SELECT pg_notify($1, $2)",
+                [sql.text(NOTIFY_CHANNEL), sql.text(payload)],
+                "pg_notify",
+            )?
+        }
+        saved
+    }
+
+    fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        run_get_query(keys, dialect, name, version)?
+    }
+
+    fn list_queries() -> Vec<domain.SavedQuery> fails { engine.Error } {
+        run_list_queries(keys, dialect)?
+    }
+
+    fn execute_compiled(compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        run_execute_compiled(dialect, compiled, bound)?
+    }
+}
+
+pub layer PostgresWithNotify(
+    move keys: KeyRing,
+): engine.QueryEngine needs { sql.Db, sql.pg.Pg, pqc.PqcCrypto } {
+    defer KeyRing.wipe(move keys)
+
+    fn engine_kind() -> domain.EngineKind {
+        .Postgres
+    }
+
+    fn bootstrap() fails { engine.Error } {
+        run_bootstrap(.Postgres)?
+    }
+
+    fn introspect_schema() -> Vec<domain.TableMeta> fails { engine.Error } {
+        introspect_postgres()?
+    }
+
+    fn explain(sql_text: str, params: [domain.ParamSpec]) fails { engine.Error } {
+        run_explain(.Postgres, sql_text, params)?
+    }
+
+    fn save_query(input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        let saved: domain.SavedQuery = insert_signed_query(keys, .Postgres, input)?
+        let payload: str = invalidation_payload(saved.name, saved.version)
+        try {
+            sql.pg.Pg.notify(NOTIFY_CHANNEL, payload)?
+        } catch {
+            e => fail map_sql_error(e, "pg_notify")
+        }
+        saved
+    }
+
+    fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        run_get_query(keys, .Postgres, name, version)?
+    }
+
+    fn list_queries() -> Vec<domain.SavedQuery> fails { engine.Error } {
+        run_list_queries(keys, .Postgres)?
+    }
+
+    fn execute_compiled(compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        run_execute_compiled(.Postgres, compiled, bound)?
+    }
+}

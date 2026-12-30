@@ -1,0 +1,565 @@
+namespace mcp_srv
+
+priv const ROUTE_MCP: u32 = 9001u32
+priv const SERVER_NAME: str = "bloodbaas"
+priv const SERVER_VERSION: str = "0.1.0"
+
+priv fn schema_or_empty(raw: str) -> mcp.Schema {
+    mcp.Schema.parse(raw) catch {
+        mcp.Error { .. } => mcp.Schema.empty_object()
+    }
+}
+
+priv fn validate_query_schema() -> mcp.Schema {
+    schema_or_empty("""
+        {"type":"object","properties":{"sql":{"type":"string"},"params":{"type":"array","items":{"type":"object"}}},"required":["sql"],"additionalProperties":false}
+        """)
+}
+
+priv fn save_query_schema() -> mcp.Schema {
+    schema_or_empty("""
+        {"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"sql":{"type":"string"},"params":{"type":"array","items":{"type":"object"}},"policy":{"type":"object"},"created_by":{"type":"string"}},"required":["name","sql"],"additionalProperties":false}
+        """)
+}
+
+pub fn dynamic_tool_name(engine_kind: domain.EngineKind, query_name: str) -> str {
+    "query_${api.engine_slug(engine_kind)}_$query_name"
+}
+
+/// Builds the full MCP tool catalog on a pinned connection: 4 built-in tools plus one dynamically
+/// generated tool (`query_<engine>_<name>`) per verified Saved Query.
+pub fn build_tools_pinned(
+    cache: api.VerifiedCache,
+    pin: engine.ConnectionPin,
+) -> Vec<mcp.Tool> needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { api.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "introspect_schema",
+            "Introspect live tables and columns in the connected BloodBaas database engine.",
+            mcp.Schema.empty_object(),
+        ),
+        mcp.Tool.new(
+            "validate_query",
+            "Compile named parameters and run EXPLAIN to validate a SQL query without persisting it.",
+            validate_query_schema(),
+        ),
+        mcp.Tool.new(
+            "save_query",
+            "Validate, ML-DSA sign, and persist a named parameterized Saved Query.",
+            save_query_schema(),
+        ),
+        mcp.Tool.new(
+            "list_queries",
+            "List all verified Saved Queries registered in the connected BloodBaas engine.",
+            mcp.Schema.empty_object(),
+        ),
+    ]
+
+    let queries: Vec<domain.SavedQuery> = api.list_verified_queries_pinned(cache, pin)?
+    for q in queries {
+        let name: str = dynamic_tool_name(q.engine, q.name)
+        let desc: str = if q.description.is_empty() {
+            "Execute Saved Query '${q.name}' (v${q.version}) on ${api.engine_slug(q.engine)}."
+        } else {
+            q.description.clone()
+        }
+        let schema_json: str = api.param_specs_json_schema(q.params.view_of())
+        tools.push(mcp.Tool.new(move name, move desc, schema_or_empty(schema_json)))
+    }
+    tools
+}
+
+priv fn acquire_pin_api() -> engine.ConnectionPin needs { engine.ConnectionRouter } fails { api.Error } {
+    try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        engine.ConnectionError.CounterOverflow(_) => fail api.Error.Internal("connection counter exhausted")
+        _ => fail api.Error.Internal("connection unavailable")
+    }
+}
+
+pub fn build_tools(
+    cache: api.VerifiedCache,
+) -> Vec<mcp.Tool> needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { api.Error } {
+    let pin: engine.ConnectionPin = acquire_pin_api()?
+    defer engine.ConnectionRouter.release_pin(move pin)
+    build_tools_pinned(cache, pin)?
+}
+
+priv fn encode_tools_list_result(tools: [mcp.Tool]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("tools") { mut w =>
+            for t in tools {
+                w.object { mut w =>
+                    w.field_str("name", t.name)
+                    if t.description is .Some(desc) {
+                        w.field_str("description", desc)
+                    }
+                    w.field_raw("inputSchema", t.input_schema.as_str()) catch {
+                        std.json.Bad { .. } => {
+                            w.field_object("inputSchema") { mut w =>
+                                w.field_str("type", "object")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn encode_tool_result(res: mcp.Tool.Result) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("content") { mut w =>
+            for item in res.content {
+                match item {
+                    .Text { text } => {
+                        w.object { mut w =>
+                            w.field_str("type", "text")
+                            w.field_str("text", text)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        w.field_bool("isError", res.is_error())
+    }
+    w.finish()
+}
+
+priv fn encode_rpc_ok_raw(id: jsonrpc.Id, result_json: str) -> str {
+    let resp: jsonrpc.Response = try {
+        jsonrpc.Response.ok_raw(id.clone(), result_json.clone())?
+    } catch {
+        jsonrpc.Error { .. } => jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.internal_error("failed to encode JSON-RPC result"))
+    }
+    jsonrpc.encode_response(resp) catch {
+        jsonrpc.Error { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode failed\"}}"
+    }
+}
+
+priv fn encode_rpc_err(id: jsonrpc.Id, move err: jsonrpc.RpcError) -> str {
+    let resp: jsonrpc.Response = jsonrpc.Response.err(id.clone(), move err)
+    jsonrpc.encode_response(resp) catch {
+        jsonrpc.Error { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode failed\"}}"
+    }
+}
+
+priv fn handle_initialize(id: jsonrpc.Id, params_raw: Option<str>) -> str {
+    let negotiated: str = mcp.Version.latest().to_str()
+    if params_raw is .Some(raw) {
+        let cur: std.json.Cursor = std.json.Cursor.new(raw)
+        let req_ver: Option<str> = cur.opt_str("protocolVersion") catch {
+            std.json.Bad { .. } => .None
+        }
+        if req_ver is .Some(v) {
+            if mcp.Version.parse(v) is .Some(parsed) {
+                negotiated = parsed.to_str()
+            }
+        }
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("protocolVersion", negotiated)
+        w.field_object("capabilities") { mut w =>
+            w.field_object("tools") { mut w =>
+                w.field_bool("listChanged", true)
+            }
+        }
+        w.field_object("serverInfo") { mut w =>
+            w.field_str("name", SERVER_NAME)
+            w.field_str("version", SERVER_VERSION)
+        }
+    }
+    encode_rpc_ok_raw(id, w.finish())
+}
+
+priv fn parse_dynamic_query_tool(tool_name: str) -> Option<(domain.EngineKind, str)> {
+    if tool_name.starts_with("query_postgres_") && tool_name.len() > 15 {
+        return .Some((.Postgres, tool_name[15..tool_name.len()].clone()))
+    }
+    if tool_name.starts_with("query_clickhouse_") && tool_name.len() > 17 {
+        return .Some((.ClickHouse, tool_name[17..tool_name.len()].clone()))
+    }
+    .None
+}
+
+priv fn format_engine_error(prefix: str, err: engine.Error) -> str {
+    match err {
+        .Domain(de) => "$prefix: domain error ($de)"
+        .ConnectionFailed(_) => "$prefix: database connection failed"
+        .BootstrapFailed(_) => "$prefix: database bootstrap failed"
+        .QueryFailed(_) => "$prefix: database query execution failed"
+        .SignatureError(_) => "$prefix: saved query signature verification failed"
+    }
+}
+
+priv fn format_api_error(err: api.Error) -> str {
+    match err {
+        .Domain(de) => match de {
+            .ForbiddenParamSpoof => "forbidden: reserved _auth_* parameter cannot be supplied by caller"
+            _ => "domain error: $de"
+        }
+        .Engine(ee) => format_engine_error("engine error", ee)
+        .Pqc(pe) => "pqc error: $pe"
+        .Auth(ae) => "auth error: $ae"
+        .EngineMismatch => "engine mismatch"
+        .BadRequest(m) => "bad request: $m"
+        .Unauthorized(m) => "unauthorized: $m"
+        .Forbidden(m) => "forbidden: $m"
+        .NotFound(m) => "not found: $m"
+        .Conflict(m) => "conflict: $m"
+        .UnsupportedMediaType(m) => "unsupported media type: $m"
+        .BadGateway(m) => "bad gateway: $m"
+        .SignatureRejected(m) => "signature rejected: $m"
+        .Internal(m) => "internal error: $m"
+    }
+}
+
+priv fn dispatch_tool_call(
+    cache: api.VerifiedCache,
+    pin: engine.ConnectionPin,
+    principal: Option<domain.Principal>,
+    tool_name: str,
+    args_raw: str,
+) -> Result<mcp.Tool.Result, jsonrpc.RpcError> needs { engine.ConnectionRouter, pqc.PqcCrypto } {
+    if tool_name == "introspect_schema" {
+        let tables: Vec<domain.TableMeta> = try {
+            engine.ConnectionRouter.introspect_schema(pin)?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_engine_error("introspect_schema failed", e)))
+        }
+        let resp: api.SchemaResponse = api.SchemaResponse {
+            engine: api.engine_slug(pin.scope.engine)
+            tables
+        }
+        return .Ok(mcp.Tool.Result.text(std.json.encode(resp)))
+    }
+
+    if tool_name == "list_queries" {
+        let queries: Vec<domain.SavedQuery> = try {
+            api.list_verified_queries_pinned(cache, pin)?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_api_error(e)))
+        }
+        let resp: api.QueryListResponse = api.QueryListResponse { queries }
+        return .Ok(mcp.Tool.Result.text(std.json.encode(resp)))
+    }
+
+    if tool_name == "validate_query" {
+        let body: api.ExplainBody = try {
+            std.json.decode<api.ExplainBody>(args_raw)?
+        } catch {
+            std.json.Bad { .. } => return .Ok(mcp.Tool.Result.error("invalid validate_query arguments"))
+        }
+        let compiled: domain.CompiledSql = try {
+            domain.compile_sql(pin.scope.engine, body.sql, body.params.view_of())?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error("SQL compile error: $e"))
+        }
+        try {
+            engine.ConnectionRouter.explain(pin, body.sql, body.params.view_of())?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_engine_error("EXPLAIN failed", e)))
+        }
+        let resp: api.ExplainResponse = api.ExplainResponse {
+            ok: true
+            compiled_sql: compiled.sql
+            ordered_params: compiled.ordered_params
+        }
+        return .Ok(mcp.Tool.Result.text(std.json.encode(resp)))
+    }
+
+    if tool_name == "save_query" {
+        let body: api.SaveQueryBody = try {
+            std.json.decode<api.SaveQueryBody>(args_raw)?
+        } catch {
+            std.json.Bad { .. } => return .Ok(mcp.Tool.Result.error("invalid save_query arguments"))
+        }
+        let created_by: str = if !body.created_by.is_empty() {
+            body.created_by
+        } else if principal is .Some(p) {
+            p.sub.clone()
+        } else {
+            "mcp"
+        }
+        let input: engine.SaveQueryInput = engine.SaveQueryInput {
+            name: body.name
+            description: body.description
+            sql: body.sql
+            params: body.params
+            policy: body.policy
+            created_by
+            signature: .None
+        }
+        let saved: domain.SavedQuery = try {
+            api.save_and_sign_query_pinned(cache, pin, input)?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_api_error(e)))
+        }
+        return .Ok(mcp.Tool.Result.text(std.json.encode(saved)))
+    }
+
+    if parse_dynamic_query_tool(tool_name) is .Some((req_engine, query_name)) {
+        if req_engine != pin.scope.engine {
+            return .Ok(mcp.Tool.Result.error("engine mismatch for tool '$tool_name'"))
+        }
+        let inputs: std.SecureMap<str, str> = try {
+            api.parse_json_params(args_raw, cache.sip_key())?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_api_error(e)))
+        }
+        let result: domain.QueryResult = try {
+            api.execute_saved_query_pinned(cache, pin, query_name, .None, inputs, principal)?
+        } catch {
+            e => return .Ok(mcp.Tool.Result.error(format_api_error(e)))
+        }
+        return .Ok(mcp.Tool.Result.text(std.json.encode(result)))
+    }
+
+    .Err(jsonrpc.RpcError.invalid_params("unknown tool: $tool_name"))
+}
+
+priv fn handle_tools_call(
+    cache: api.VerifiedCache,
+    pin: engine.ConnectionPin,
+    principal: Option<domain.Principal>,
+    id: jsonrpc.Id,
+    params_raw: Option<str>,
+) -> str needs { engine.ConnectionRouter, pqc.PqcCrypto } {
+    let .Some(raw) = params_raw else {
+        return encode_rpc_err(id, jsonrpc.RpcError.invalid_params("missing tools/call params"))
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    let name_opt: Option<str> = cur.opt_str("name") catch {
+        std.json.Bad { .. } => return encode_rpc_err(id, jsonrpc.RpcError.invalid_params("malformed tools/call params"))
+    }
+    let .Some(tool_name) = name_opt else {
+        return encode_rpc_err(id, jsonrpc.RpcError.invalid_params("missing tool name"))
+    }
+    let args_raw: str = try {
+        match cur.opt_field("arguments")? {
+            .Some(arg_cur) => {
+                let raw_bytes: [u8] = arg_cur.raw()?
+                try {
+                    std.text.from_utf8_slice(raw_bytes)?
+                } catch {
+                    std.Malformed { .. } => return encode_rpc_err(id, jsonrpc.RpcError.invalid_params("non-utf8 arguments"))
+                }
+            }
+            .None => "{}"
+        }
+    } catch {
+        std.json.Bad { .. } => return encode_rpc_err(id, jsonrpc.RpcError.invalid_params("malformed arguments field"))
+    }
+
+    match dispatch_tool_call(cache, pin, principal, tool_name, args_raw) {
+        .Ok(tool_res) => encode_rpc_ok_raw(id, encode_tool_result(tool_res))
+        .Err(rpc_err) => encode_rpc_err(id, move rpc_err)
+    }
+}
+
+priv fn handle_request(
+    cache: api.VerifiedCache,
+    principal: Option<domain.Principal>,
+    req: jsonrpc.Request,
+) -> str needs { engine.ConnectionRouter, pqc.PqcCrypto } {
+    match req.method {
+        "initialize" => handle_initialize(req.id, req.params)
+        "ping" => encode_rpc_ok_raw(req.id, "{}")
+        "tools/list" => {
+            let pin: engine.ConnectionPin = try {
+                acquire_pin_api()?
+            } catch {
+                e => return encode_rpc_err(req.id, jsonrpc.RpcError.internal_error(format_api_error(e)))
+            }
+            defer engine.ConnectionRouter.release_pin(move pin)
+            let tools: Vec<mcp.Tool> = try {
+                build_tools_pinned(cache, pin)?
+            } catch {
+                e => return encode_rpc_err(req.id, jsonrpc.RpcError.internal_error(format_api_error(e)))
+            }
+            encode_rpc_ok_raw(req.id, encode_tools_list_result(tools.view_of()))
+        }
+        "tools/call" => {
+            let pin: engine.ConnectionPin = try {
+                acquire_pin_api()?
+            } catch {
+                e => return encode_rpc_err(req.id, jsonrpc.RpcError.internal_error(format_api_error(e)))
+            }
+            defer engine.ConnectionRouter.release_pin(move pin)
+            handle_tools_call(cache, pin, principal, req.id, req.params)
+        }
+        _ => encode_rpc_err(req.id, jsonrpc.RpcError.method_not_found_name(req.method))
+    }
+}
+
+/// Processes one MCP JSON-RPC 2.0 request line and returns the compact JSON-RPC response line
+/// (or empty string for notifications that require no reply).
+pub fn handle_jsonrpc_line(
+    cache: api.VerifiedCache,
+    principal: Option<domain.Principal>,
+    line: str,
+) -> str needs { engine.ConnectionRouter, pqc.PqcCrypto } {
+    let trimmed: str = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let incoming: jsonrpc.Incoming = try {
+        jsonrpc.parse_incoming(trimmed)?
+    } catch {
+        e => {
+            let rpc_err: jsonrpc.RpcError = match e.kind {
+                .ParseError => jsonrpc.RpcError.parse_error()
+                _ => jsonrpc.RpcError.invalid_request()
+            }
+            return encode_rpc_err(jsonrpc.Id.null(), move rpc_err)
+        }
+    }
+
+    match incoming {
+        .Single { item } => match item {
+            .Request { request } => handle_request(cache, principal, request)
+            .Notification { .. } => ""
+            .Invalid { id, error } => encode_rpc_err(id, move error)
+        }
+        .Batch { items } => {
+            let replies: Vec<str> = []
+            for item in items {
+                let r: str = match item {
+                    .Request { request } => handle_request(cache, principal, request)
+                    .Notification { .. } => ""
+                    .Invalid { id, error } => encode_rpc_err(id, error.clone())
+                }
+                if !r.is_empty() {
+                    replies.push(move r)
+                }
+            }
+            if replies.is_empty() {
+                ""
+            } else {
+                let joined: str = std.text.join(replies, ",")
+                "[$joined]"
+            }
+        }
+    }
+}
+
+/// Runs the MCP JSON-RPC 2.0 line loop over `std.sys.Stdio` using `mcp.LineFramer`.
+pub fn serve_stdio(
+    cache: api.VerifiedCache,
+    principal: Option<domain.Principal>,
+) needs { engine.ConnectionRouter, pqc.PqcCrypto, std.sys.Stdio } fails { std.sys.IoError } {
+    let framer: mcp.LineFramer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES) catch {
+        mcp.Error { .. } => return
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            break
+        }
+        let offset: u64 = 0
+        while offset < chunk.len() {
+            line_buf.clear()
+            let slice: [u8] = chunk.view_of()[offset..chunk.len()]
+            match framer.feed(slice, mut line_buf) {
+                .Line { consumed } => {
+                    offset += consumed
+                    let line_str: str = line_buf.to_str() catch {
+                        std.Malformed { .. } => continue
+                    }
+                    let reply: str = handle_jsonrpc_line(cache, principal, line_str)
+                    if !reply.is_empty() {
+                        std.sys.Stdio.write_out("$reply\n")?
+                    }
+                }
+                .TooLong { consumed } => {
+                    offset += consumed
+                    let err_reply: str = encode_rpc_err(
+                        jsonrpc.Id.null(),
+                        jsonrpc.RpcError.invalid_request_msg("message exceeds maximum line size"),
+                    )
+                    std.sys.Stdio.write_out("$err_reply\n")?
+                }
+                .NeedMore => {
+                    offset = chunk.len()
+                }
+            }
+        }
+    }
+
+    line_buf.clear()
+    if framer.finish_into(mut line_buf) is .Line {
+        let line_str: str = line_buf.to_str() catch {
+            std.Malformed { .. } => return
+        }
+        let reply: str = handle_jsonrpc_line(cache, principal, line_str)
+        if !reply.is_empty() {
+            std.sys.Stdio.write_out("$reply\n")?
+        }
+    }
+}
+
+/// Composable `http.App` middleware layer exposing `POST /mcp` alongside the inner `api.Gateway`.
+pub layer McpHttp(
+    move cache: api.VerifiedCache,
+    security: api.SecurityConfig,
+): http.App needs { http.App, engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier } {
+    defer api.VerifiedCache.wipe(move cache)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", ROUTE_MCP)?
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id() == ROUTE_MCP {
+            try {
+                api.check_host_header(req, security)?
+                api.check_control_origin(req, security)?
+                api.check_json_content_type(req)?
+            } catch {
+                e => return api.finalize_plane_cors(req, api.error_response(e), security.control_cors)
+            }
+            let principal: Option<domain.Principal> = try {
+                api.extract_optional_principal(req)?
+            } catch {
+                e => {
+                    let err_resp: http.Response = http.Response.json(401u16, api.ErrorBody {
+                        code: "unauthorized"
+                        message: format_api_error(e)
+                    })
+                    return api.finalize_plane_cors(req, move err_resp, security.control_cors)
+                }
+            }
+            let line: str = try {
+                std.text.from_utf8_slice(req.body_bytes())?
+            } catch {
+                std.Malformed { .. } => {
+                    let bad_resp: http.Response = http.Response.json(400u16, api.ErrorBody {
+                        code: "bad_request"
+                        message: "MCP request body must be valid UTF-8"
+                    })
+                    return api.finalize_plane_cors(req, move bad_resp, security.control_cors)
+                }
+            }
+            let reply: str = handle_jsonrpc_line(cache, principal, line)
+            let resp: http.Response = if reply.is_empty() {
+                http.Response.no_content()
+            } else {
+                http.Response.text(200u16, move reply).with_content_type("application/json")
+            }
+            return api.finalize_plane_cors(req, move resp, security.control_cors)
+        }
+        http.App.handle(mut req)
+    }
+}

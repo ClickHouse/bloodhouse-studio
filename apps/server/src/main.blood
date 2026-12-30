@@ -1,0 +1,1028 @@
+namespace server
+
+priv const DEFAULT_PORT: u16 = 8080u16
+
+@derive(Copy, Eq, Show)
+priv enum DefaultEngineChoice {
+    Auto
+    Postgres
+    ClickHouse
+    Memory
+}
+
+@derive(Eq, Show)
+priv struct ServerConfig {
+    port: u16
+    studio_dir: Option<str>
+    pg_url: Option<str>
+    ch_url: Option<str>
+    ch_db: str
+    ch_user: str
+    ch_password: str
+    default_engine: DefaultEngineChoice
+    allow_runtime_dsn: bool
+    allow_local_dev_dsn: bool = false
+    require_admin_for_switch: bool
+    oidc_issuer: Option<str>
+    oidc_audience: Option<str>
+    allow_http_upstream: bool
+    allow_private_upstream_ips: bool
+    signing_key_path: Option<str>
+    master_kem_key_path: Option<str>
+    allow_plaintext_signing_key: bool
+    allowed_origins: Vec<str>
+    data_cors_origins: Vec<str>
+    ephemeral_key: bool
+}
+
+@derive(Eq, Show)
+priv enum AuthMode {
+    /// Local-dev convenience ONLY (NOT authentication; accepts any non-empty bearer token).
+    /// Forbidden whenever `require_admin_for_switch`, `allow_runtime_dsn`, or OIDC config is set.
+    LocalDevFake
+    /// Real OIDC JWT/JWKS verification via `auth.AuthVerifier.Oidc` using ephemeral per-process
+    /// ML-DSA-65 capability-token signing keys.
+    Oidc(auth.OidcConfig)
+}
+
+@derive(Eq, Show)
+priv enum Action {
+    Serve(ServerConfig)
+    McpStdio(ServerConfig)
+    SelfCheck
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SelfCheckReport {
+    ok: bool
+    pqc_tls_groups: str
+    mldsa_alg: str
+    seeded_query: str
+    rows: u64
+}
+
+priv fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for item in raw.split(",") {
+        let trimmed: str = item.trim()
+        if !trimmed.is_empty() {
+            out.push(move trimmed)
+        }
+    }
+    out
+}
+
+priv fn parse_bool_env(name: str, raw: str) -> Result<bool, str> {
+    let t: str = raw.trim()
+    if t == "1" || t == "true" || t == "TRUE" || t == "yes" || t == "YES" {
+        .Ok(true)
+    } else if t == "0" || t == "false" || t == "FALSE" || t == "no" || t == "NO" {
+        .Ok(false)
+    } else {
+        .Err("invalid $name value '$raw' (expected true/false, yes/no, or 1/0)")
+    }
+}
+
+priv fn parse_default_engine(raw: str) -> Result<DefaultEngineChoice, str> {
+    let t: str = raw.trim()
+    if t.is_empty() || t == "auto" {
+        .Ok(.Auto)
+    } else if t == "postgres" || t == "pg" {
+        .Ok(.Postgres)
+    } else if t == "clickhouse" || t == "ch" {
+        .Ok(.ClickHouse)
+    } else if t == "memory" || t == "demo" {
+        .Ok(.Memory)
+    } else {
+        .Err("invalid --default-engine value '$raw' (expected postgres, clickhouse, or memory)")
+    }
+}
+
+priv fn default_signing_key_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODBAAS_HOME") is .Some(home) {
+        return std.path.join(home, "keys/query-signing-mldsa65.bbks")
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(home, ".local/share/bloodbaas/keys/query-signing-mldsa65.bbks")
+    }
+    ".bloodbaas-keys/query-signing-mldsa65.bbks"
+}
+
+priv fn parse_args(args: [str]) -> Result<Action, str> needs { std.sys.Env } {
+    let port: u16 = match std.sys.Env.var_non_empty("BLOODBAAS_PORT") {
+        .Some(raw) => {
+            let parsed: u64 = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid BLOODBAAS_PORT value: $raw")
+            }
+            if parsed == 0u64 || parsed > 65_535u64 {
+                return .Err("BLOODBAAS_PORT must be between 1 and 65535")
+            }
+            parsed.to_u16()
+        }
+        .None => DEFAULT_PORT
+    }
+    let studio_dir: Option<str> = .None
+    let pg_url: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_PG_URL")
+    let ch_url: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_CH_URL")
+    let ch_db: str = std.sys.Env.var_non_empty("BLOODBAAS_CH_DB") ?? "default"
+    let ch_user: str = std.sys.Env.var_non_empty("BLOODBAAS_CH_USER") ?? "default"
+    let ch_password: str = std.sys.Env.var("BLOODBAAS_CH_PASSWORD") ?? ""
+    let default_engine: DefaultEngineChoice = match std.sys.Env.var_non_empty("BLOODBAAS_DEFAULT_ENGINE") {
+        .Some(raw) => match parse_default_engine(raw) {
+            .Ok(c) => c
+            .Err(msg) => return .Err(msg)
+        }
+        .None => .Auto
+    }
+    let allow_runtime_dsn: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_RUNTIME_DSN") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_RUNTIME_DSN", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let allow_local_dev_dsn: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_LOCAL_DEV_DSN") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_LOCAL_DEV_DSN", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let require_admin_for_switch: bool = match std.sys.Env.var_non_empty("BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let oidc_issuer: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_OIDC_ISSUER")
+    let oidc_audience: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_OIDC_AUDIENCE")
+    let allow_http_upstream: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_HTTP_UPSTREAM") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_HTTP_UPSTREAM", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let allow_private_upstream_ips: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let signing_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_SIGNING_KEY_PATH")
+    let master_kem_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_MASTER_KEM_KEY_PATH")
+    let allow_plaintext_signing_key: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY") {
+        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY", v) {
+            .Ok(value) => value
+            .Err(msg) => return .Err(msg)
+        }
+        .None => false
+    }
+    let allowed_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOWED_ORIGINS") {
+        .Some(raw) => parse_csv_list(raw)
+        .None => []
+    }
+    let data_cors_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODBAAS_DATA_CORS_ORIGINS") {
+        .Some(raw) => parse_csv_list(raw)
+        .None => []
+    }
+    let ephemeral_key: bool = false
+    let want_mcp_stdio: bool = false
+    let want_self_check: bool = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: view str = args[i]
+        if arg == "--port" {
+            if i + 1u64 >= args.len() { return .Err("--port requires a numeric argument") }
+            let raw_port: view str = args[i + 1u64]
+            let parsed: u64 = try {
+                std.num.parse_u64(raw_port)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid --port value: $raw_port")
+            }
+            if parsed == 0u64 || parsed > 65_535u64 {
+                return .Err("--port must be between 1 and 65535")
+            }
+            port = parsed.to_u16()
+            i += 2u64
+        } else if arg == "--studio-dir" {
+            if i + 1u64 >= args.len() { return .Err("--studio-dir requires a directory path") }
+            studio_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--pg-url" {
+            if i + 1u64 >= args.len() { return .Err("--pg-url requires a PostgreSQL URL") }
+            pg_url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--ch-url" {
+            if i + 1u64 >= args.len() { return .Err("--ch-url requires a ClickHouse HTTP URL") }
+            ch_url = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--ch-db" {
+            if i + 1u64 >= args.len() { return .Err("--ch-db requires a database name") }
+            ch_db = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--ch-user" {
+            if i + 1u64 >= args.len() { return .Err("--ch-user requires a username") }
+            ch_user = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--ch-password" {
+            if i + 1u64 >= args.len() { return .Err("--ch-password requires a value") }
+            ch_password = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--default-engine" {
+            if i + 1u64 >= args.len() { return .Err("--default-engine requires postgres|clickhouse|memory") }
+            match parse_default_engine(args[i + 1u64]) {
+                .Ok(c) => { default_engine = c }
+                .Err(msg) => return .Err(msg)
+            }
+            i += 2u64
+        } else if arg == "--allow-runtime-dsn" {
+            allow_runtime_dsn = true
+            i += 1u64
+        } else if arg == "--allow-local-dev-dsn" {
+            allow_local_dev_dsn = true
+            i += 1u64
+        } else if arg == "--require-admin-for-switch" {
+            require_admin_for_switch = true
+            i += 1u64
+        } else if arg == "--oidc-issuer" {
+            if i + 1u64 >= args.len() { return .Err("--oidc-issuer requires an OIDC issuer URL") }
+            oidc_issuer = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--oidc-audience" {
+            if i + 1u64 >= args.len() { return .Err("--oidc-audience requires an OIDC audience") }
+            oidc_audience = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--allow-http-upstream" {
+            allow_http_upstream = true
+            i += 1u64
+        } else if arg == "--allow-private-upstream-ips" {
+            allow_private_upstream_ips = true
+            i += 1u64
+        } else if arg == "--signing-key-path" {
+            if i + 1u64 >= args.len() { return .Err("--signing-key-path requires a file path") }
+            signing_key_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--master-kem-key-path" {
+            if i + 1u64 >= args.len() { return .Err("--master-kem-key-path requires a file path") }
+            master_kem_key_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--allow-plaintext-signing-key" {
+            allow_plaintext_signing_key = true
+            i += 1u64
+        } else if arg == "--allowed-origins" {
+            if i + 1u64 >= args.len() { return .Err("--allowed-origins requires a comma-separated origin list") }
+            for o in parse_csv_list(args[i + 1u64]) {
+                allowed_origins.push(o.clone())
+            }
+            i += 2u64
+        } else if arg == "--data-cors-origins" {
+            if i + 1u64 >= args.len() { return .Err("--data-cors-origins requires a comma-separated origin list") }
+            for o in parse_csv_list(args[i + 1u64]) {
+                data_cors_origins.push(o.clone())
+            }
+            i += 2u64
+        } else if arg == "--ephemeral-key" {
+            ephemeral_key = true
+            i += 1u64
+        } else if arg == "--mcp-stdio" {
+            want_mcp_stdio = true
+            i += 1u64
+        } else if arg == "--self-check" {
+            want_self_check = true
+            i += 1u64
+        } else if arg == "--dev-http" {
+            i += 1u64
+        } else {
+            return .Err("unknown argument: $arg")
+        }
+    }
+
+    if want_self_check {
+        return .Ok(.SelfCheck)
+    }
+
+    let cfg: ServerConfig = ServerConfig {
+        port
+        studio_dir
+        pg_url
+        ch_url
+        ch_db
+        ch_user
+        ch_password
+        default_engine
+        allow_runtime_dsn
+        allow_local_dev_dsn
+        require_admin_for_switch
+        oidc_issuer
+        oidc_audience
+        allow_http_upstream
+        allow_private_upstream_ips
+        signing_key_path
+        master_kem_key_path
+        allow_plaintext_signing_key
+        allowed_origins
+        data_cors_origins
+        ephemeral_key
+    }
+    if want_mcp_stdio {
+        return .Ok(.McpStdio(move cfg))
+    }
+    .Ok(.Serve(move cfg))
+}
+
+priv fn build_demo_store() -> engine.MemoryStore {
+    let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+    store.add_table(domain.TableMeta {
+        schema: "public"
+        name: "orders"
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+            domain.ColumnMeta { name: "customer", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "amount_cents", data_type: "bigint", nullable: false },
+            domain.ColumnMeta { name: "created_at", data_type: "timestamptz", nullable: false },
+        ]
+    })
+    store.add_table(domain.TableMeta {
+        schema: "public"
+        name: "events"
+        columns: [
+            domain.ColumnMeta { name: "event_id", data_type: "uuid", nullable: false },
+            domain.ColumnMeta { name: "org_id", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "kind", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "payload", data_type: "text", nullable: true },
+            domain.ColumnMeta { name: "ts", data_type: "timestamptz", nullable: false },
+        ]
+    })
+
+    let canned_sql: str = "SELECT id, customer, status, amount_cents FROM orders WHERE amount_cents >= $1 ORDER BY id DESC LIMIT $2"
+    store.set_canned_result(canned_sql, domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+            domain.ColumnMeta { name: "customer", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "amount_cents", data_type: "bigint", nullable: false },
+        ]
+        rows: [
+            [.Int64(1003), .Text("acme-corp"), .Text("paid"), .Int64(14900)],
+            [.Int64(1002), .Text("globex"), .Text("paid"), .Int64(8500)],
+            [.Int64(1001), .Text("initech"), .Text("pending"), .Int64(4200)],
+        ]
+        row_count: 3
+    })
+    store
+}
+
+priv fn seed_demo_queries(cache: api.VerifiedCache) needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { api.Error } {
+    let input: engine.SaveQueryInput = engine.SaveQueryInput {
+        name: "recent_orders"
+        description: "List recent orders filtered by minimum amount in cents"
+        sql: "SELECT id, customer, status, amount_cents FROM orders WHERE amount_cents >= :min_amount ORDER BY id DESC LIMIT :limit"
+        params: [
+            domain.ParamSpec {
+                name: "min_amount"
+                ty: .Int64
+                required: false
+                default_value: .Some("0")
+            },
+            domain.ParamSpec {
+                name: "limit"
+                ty: .Int64
+                required: false
+                default_value: .Some("10")
+            },
+        ]
+        policy: .Public
+        created_by: "system"
+        signature: .None
+    }
+    let _ = api.save_and_sign_query(cache, input)?
+}
+
+priv fn demo_principal() -> domain.Principal {
+    domain.Principal {
+        sub: "demo-operator"
+        org: .Some("bloodbaas")
+        roles: ["admin", "analyst"]
+    }
+}
+
+priv fn init_sip_key(pk_bytes: [u8]) -> std.crypto.SipKey needs { std.sys.Random } {
+    std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => api.derive_sip_key(pk_bytes)
+    }
+}
+
+/// Builds the outbound `http.Client.Reactor` transport policy from server configuration.
+/// Defaults fail closed (`allow_http: false`, `allow_private_ips: false`). Enabling either
+/// allowance is intended only for trusted local/private infrastructure (e.g. local ClickHouse)
+/// and is NOT safe for untrusted or arbitrary URLs.
+priv fn http_client_reactor_config(cfg: ServerConfig) -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: cfg.allow_http_upstream
+        allow_private_ips: cfg.allow_private_upstream_ips
+    }
+}
+
+priv fn build_profiles(cfg: ServerConfig) -> engine_router.ConfiguredProfiles {
+    let pg_profile: Option<engine.PostgresTarget> = match cfg.pg_url {
+        .Some(u) => .Some(engine.PostgresTarget { url: u.clone() })
+        .None => .None
+    }
+    let ch_profile: Option<engine.ClickHouseTarget> = match cfg.ch_url {
+        .Some(u) => .Some(engine.ClickHouseTarget {
+            base_url: u.clone()
+            database: cfg.ch_db.clone()
+            user: cfg.ch_user.clone()
+            password: cfg.ch_password.clone()
+        })
+        .None => .None
+    }
+    engine_router.ConfiguredProfiles {
+        postgres: pg_profile
+        clickhouse: ch_profile
+    }
+}
+
+priv fn choose_initial_target(
+    cfg: ServerConfig,
+    profiles: engine_router.ConfiguredProfiles,
+) -> Result<engine.SwitchTarget, str> {
+    match cfg.default_engine {
+        .Postgres => {
+            if profiles.postgres is .None {
+                return .Err("--default-engine postgres requires --pg-url or BLOODBAAS_PG_URL")
+            }
+            .Ok(.Profile { engine: .Postgres })
+        }
+        .ClickHouse => {
+            if profiles.clickhouse is .None {
+                return .Err("--default-engine clickhouse requires --ch-url or BLOODBAAS_CH_URL")
+            }
+            .Ok(.Profile { engine: .ClickHouse })
+        }
+        .Memory => .Ok(.DemoMemory { engine: .Postgres })
+        .Auto => {
+            if profiles.postgres is .Some(_) {
+                .Ok(.Profile { engine: .Postgres })
+            } else if profiles.clickhouse is .Some(_) {
+                .Ok(.Profile { engine: .ClickHouse })
+            } else {
+                .Ok(.DemoMemory { engine: .Postgres })
+            }
+        }
+    }
+}
+
+priv fn str_has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn raw_url_authority_has_at(raw_url: str) -> bool {
+    let start: u64 = if raw_url.starts_with("https://") {
+        8u64
+    } else if raw_url.starts_with("http://") {
+        7u64
+    } else {
+        0u64
+    }
+    let i: u64 = start
+    while i < raw_url.len() {
+        let b: u8 = raw_url.byte(i)
+        if b == '@' {
+            return true
+        }
+        if b == '/' || b == '?' || b == '#' {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+priv fn validate_oidc_issuer(raw_issuer: str) -> Result<str, str> {
+    let trimmed: str = raw_issuer.trim()
+    if trimmed.is_empty() || str_has_control_char(trimmed) || raw_url_authority_has_at(trimmed) {
+        return .Err("invalid OIDC issuer URL (expected https:// or loopback http:// without credentials, query, or fragment)")
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid OIDC issuer URL (expected https:// or loopback http:// without credentials, query, or fragment)")
+    }
+    if parsed.host.is_empty() || !parsed.userinfo.is_empty() || parsed.query is .Some(_) || parsed.fragment is .Some(_) || parsed.port == .Some(0u16) {
+        return .Err("invalid OIDC issuer URL (expected https:// or loopback http:// without credentials, query, or fragment)")
+    }
+    let scheme_ok: bool = parsed.scheme == "https" || (parsed.scheme == "http" && is_loopback_host(parsed.host))
+    if !scheme_ok {
+        return .Err("invalid OIDC issuer URL (expected https:// or loopback http:// without credentials, query, or fragment)")
+    }
+    .Ok(trimmed)
+}
+
+priv fn opt_trimmed_non_empty(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(s) => {
+            let t: str = s.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+}
+
+/// Resolves HTTP server authentication mode and whether connection switch/test require `admin` role.
+/// Fails closed if protected switching or arbitrary runtime DSN switching is enabled without valid
+/// OIDC issuer and audience configuration (unless explicit loopback-only `--allow-local-dev-dsn` is
+/// set with neither OIDC nor `require_admin_for_switch`). Never falls back to `Fake` when OIDC or
+/// protected mode is requested.
+priv fn resolve_auth_mode(cfg: ServerConfig) -> Result<(AuthMode, bool), str> {
+    let issuer_opt: Option<str> = opt_trimmed_non_empty(cfg.oidc_issuer)
+    let audience_opt: Option<str> = opt_trimmed_non_empty(cfg.oidc_audience)
+    let any_oidc_set: bool = issuer_opt is .Some(_) || audience_opt is .Some(_)
+    let local_dev_dsn_allowed: bool = cfg.allow_local_dev_dsn && !cfg.require_admin_for_switch && !any_oidc_set
+
+    if cfg.allow_runtime_dsn && !cfg.require_admin_for_switch && !local_dev_dsn_allowed {
+        return .Err(
+            "runtime DSN switching (--allow-runtime-dsn / BLOODBAAS_ALLOW_RUNTIME_DSN=1) requires protected switching (--require-admin-for-switch / BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH=1) with valid --oidc-issuer and --oidc-audience (or explicit --allow-local-dev-dsn / BLOODBAAS_ALLOW_LOCAL_DEV_DSN=1 for loopback local dev only)",
+        )
+    }
+
+    if cfg.require_admin_for_switch || any_oidc_set {
+        let .Some(raw_issuer) = issuer_opt else {
+            return .Err(
+                "protected OIDC mode requires both --oidc-issuer / BLOODBAAS_OIDC_ISSUER and --oidc-audience / BLOODBAAS_OIDC_AUDIENCE",
+            )
+        }
+        let .Some(raw_audience) = audience_opt else {
+            return .Err(
+                "protected OIDC mode requires both --oidc-issuer / BLOODBAAS_OIDC_ISSUER and --oidc-audience / BLOODBAAS_OIDC_AUDIENCE",
+            )
+        }
+        let issuer: str = match validate_oidc_issuer(raw_issuer) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(msg)
+        }
+        if str_has_control_char(raw_audience) {
+            return .Err("invalid OIDC audience (must be non-empty without control characters)")
+        }
+        let oidc_cfg: auth.OidcConfig = auth.OidcConfig {
+            issuer
+            audience: raw_audience
+        }
+        return .Ok((.Oidc(oidc_cfg), cfg.require_admin_for_switch))
+    }
+
+    .Ok((.LocalDevFake, false))
+}
+
+/// Generates an ephemeral per-process ML-DSA-65 keypair for signing short-lived BloodBaas
+/// capability tokens (`POST /api/v1/auth/token`, `typ: bb-cap+jwt`). Kept strictly in memory
+/// (never persisted to disk) and wiped on shutdown; capability tokens expire on server restart
+/// and callers re-exchange their OIDC JWT.
+priv fn generate_ephemeral_auth_keys() -> auth.AuthKeys needs { pqc.PqcCrypto } fails { pqc.Error } {
+    let raw_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ephemeral-cap")?
+    let kid: str = pqc.derive_key_id(.Level3, raw_kp.public_key.bytes.view_of())
+    auth.AuthKeys.from_keypair(raw_kp.with_key_id(kid))
+}
+
+priv fn format_keystore_startup_error(err: KeyStoreError) -> str {
+    match err {
+        .PlaintextKeyStorageDisabled => "persistent signing key requires --master-kem-key-path / BLOODBAAS_MASTER_KEM_KEY_PATH for ML-KEM envelope sealing (or pass --ephemeral-key for in-memory keys, or --allow-plaintext-signing-key / BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY=1 for local dev only)"
+        .MasterKeyRequired => "sealed signing keyfile requires --master-kem-key-path / BLOODBAAS_MASTER_KEM_KEY_PATH"
+        .InsecureKeyPermissions(_) => "key file has insecure permissions; restrict to chmod 0600"
+        .CorruptKeyFile(_) => "key file is corrupt or unsupported"
+        .Io(_) => "failed to access key file"
+        .Pqc(_) => "PQC key initialization or unsealing failed"
+    }
+}
+
+priv fn init_signing_keys(
+    cfg: ServerConfig,
+) -> pqc.SharedDsaKeys needs { std.sys.Fs, std.sys.Env, pqc.PqcCrypto } fails { KeyStoreError } {
+    if cfg.ephemeral_key {
+        let raw_kp: pqc.DsaKeypair = try {
+            pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ephemeral")?
+        } catch {
+            e => fail KeyStoreError.Pqc(e)
+        }
+        let kid: str = pqc.derive_key_id(.Level3, raw_kp.public_key.bytes.view_of())
+        return pqc.SharedDsaKeys.from_keypair(raw_kp.with_key_id(kid))
+    }
+    let key_path: str = cfg.signing_key_path ?? default_signing_key_path()
+    match cfg.master_kem_key_path {
+        .Some(kem_path) => {
+            let kek: pqc.KemKeypair = load_or_create_master_kem(kem_path)?
+            defer kek.wipe()
+            load_or_create_dsa_keys(key_path, .Some(kek), false)?
+        }
+        .None => {
+            if !cfg.allow_plaintext_signing_key {
+                fail KeyStoreError.PlaintextKeyStorageDisabled
+            }
+            load_or_create_dsa_keys(key_path, .None, true)?
+        }
+    }
+}
+
+priv fn run_self_check() -> u8 needs { pqc.PqcCrypto, std.sys.Stdio, std.sys.Random } {
+    try {
+        pqc.PqcCrypto.verify_tls_pqc_groups(.Level3)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("self-check failed (PQC TLS groups): $e")
+            return 1u8
+        }
+    }
+
+    let kp: pqc.DsaKeypair = try {
+        pqc.PqcCrypto.generate_dsa_keypair(.Level3, "self-check-mldsa65")?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("self-check failed (ML-DSA-65 keygen): $e")
+            return 1u8
+        }
+    }
+    let sip_key: std.crypto.SipKey = init_sip_key(kp.public_key.bytes)
+    let cache: api.VerifiedCache = api.VerifiedCache.from_keypair_with_key(move kp, sip_key)
+    defer api.VerifiedCache.wipe(move cache)
+
+    let store: engine.MemoryStore = build_demo_store()
+    provide { engine.QueryEngine.Memory(move store) } {
+        provide { engine.ConnectionRouter.FromQueryEngine("memory:self-check", .Memory) } {
+            try {
+                seed_demo_queries(cache)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("self-check failed (seed query): $e")
+                    return 1u8
+                }
+            }
+
+            let inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+            let res: domain.QueryResult = try {
+                api.execute_saved_query(cache, "recent_orders", .None, inputs, .None)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("self-check failed (execute query): $e")
+                    return 1u8
+                }
+            }
+
+            if res.row_count != 3 {
+                std.sys.Stdio.eprintln("self-check failed: expected 3 seeded rows, got ${res.row_count}")
+                return 1u8
+            }
+
+            let report: SelfCheckReport = SelfCheckReport {
+                ok: true
+                pqc_tls_groups: pqc.Level.Level3.tls_groups()
+                mldsa_alg: pqc.Level.Level3.dsa_alg_name()
+                seeded_query: "recent_orders"
+                rows: res.row_count
+            }
+            let line: str = "${std.json.encode(report)}\n"
+            try {
+                std.sys.Stdio.write_out(line)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("self-check failed writing stdout: $e")
+                    return 1u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_mcp_stdio(
+    cfg: ServerConfig,
+) -> u8 needs { http.Call, pqc.PqcCrypto, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
+    try {
+        pqc.PqcCrypto.verify_tls_pqc_groups(.Level3)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (PQC TLS groups): $e")
+            return 1u8
+        }
+    }
+
+    let keys: pqc.SharedDsaKeys = try {
+        init_signing_keys(cfg)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (signing key): ${format_keystore_startup_error(e)}")
+            return 1u8
+        }
+    }
+    let pk_bytes: Vec<u8> = keys.active_public_key().bytes
+    let sip_key: std.crypto.SipKey = init_sip_key(pk_bytes.view_of())
+    let cache: api.VerifiedCache = api.VerifiedCache.from_shared_keys(keys.share(), sip_key)
+    defer api.VerifiedCache.wipe(move cache)
+
+    let profiles: engine_router.ConfiguredProfiles = build_profiles(cfg)
+    let initial_target: engine.SwitchTarget = match choose_initial_target(cfg, profiles) {
+        .Ok(t) => t
+        .Err(msg) => {
+            pqc.SharedDsaKeys.release(move keys)
+            std.sys.Stdio.eprintln("BloodBaas MCP startup failed: $msg")
+            return 1u8
+        }
+    }
+
+    let demo_pg: engine.MemoryStore = build_demo_store()
+    let manager: engine_router.RuntimeConnectionManager = try {
+        engine_router.RuntimeConnectionManager.open_initial(
+            move keys,
+            initial_target,
+            profiles,
+            cfg.allow_runtime_dsn,
+            .Some(move demo_pg),
+            .None,
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (database connection): $e")
+            return 1u8
+        }
+    }
+    let initial_mode: engine.BackendMode = manager.status().mode
+
+    provide { engine_router.DynamicRouter(move manager) } {
+        if initial_mode == .Memory {
+            try {
+                seed_demo_queries(cache)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("BloodBaas MCP startup failed (seed): $e")
+                    return 1u8
+                }
+            }
+        }
+
+        try {
+            mcp_srv.serve_stdio(cache, .Some(demo_principal()))?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("BloodBaas MCP stdio error: $e")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+priv fn serve_http_with_auth(
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    opts: http.ServeOptions,
+    cache: api.VerifiedCache,
+    security: api.SecurityConfig,
+    studio_dir: Option<str>,
+) -> u8 needs { engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    provide { api.Gateway(cache.share(), security.clone(), studio_dir) } {
+        provide { mcp_srv.McpHttp(cache.share(), security) } {
+            try {
+                http.serve_on_signals(listener, signals, opts) { _now => .Continue }?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas server I/O error")
+                    return 1u8
+                }
+                http.RouteConflict.Duplicate { path, .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas duplicate route: $path")
+                    return 1u8
+                }
+                http.RouteConflict.InvalidPattern { path, reason, .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas invalid route $path: $reason")
+                    return 1u8
+                }
+                http.RouteConflict.DuplicateRouteId { id } => {
+                    std.sys.Stdio.eprintln("BloodBaas duplicate route id: $id")
+                    return 1u8
+                }
+                http.RouteConflict.AmbiguousParam { first_path, .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas ambiguous route param: $first_path")
+                    return 1u8
+                }
+                http.RouteConflict.AmbiguousAffix { first_path, .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas ambiguous route affix: $first_path")
+                    return 1u8
+                }
+                http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                    std.sys.Stdio.eprintln("BloodBaas route backtrack limit exceeded")
+                    return 1u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_http_server(
+    cfg: ServerConfig,
+) -> u8 needs { http.Call, pqc.PqcCrypto, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
+    let (auth_mode, require_admin_for_switch): (AuthMode, bool) = match resolve_auth_mode(cfg) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("BloodBaas startup failed (auth config): $msg")
+            return 1u8
+        }
+    }
+
+    try {
+        pqc.PqcCrypto.verify_tls_pqc_groups(.Level3)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas startup failed (PQC TLS groups): $e")
+            return 1u8
+        }
+    }
+
+    let security: api.SecurityConfig = try {
+        api.SecurityConfig.for_loopback(
+            cfg.port,
+            cfg.allowed_origins,
+            cfg.data_cors_origins,
+            require_admin_for_switch,
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas startup failed (security config): $e")
+            return 1u8
+        }
+    }
+
+    let keys: pqc.SharedDsaKeys = try {
+        init_signing_keys(cfg)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas startup failed (signing key): ${format_keystore_startup_error(e)}")
+            return 1u8
+        }
+    }
+    let key_id: str = keys.active_public_key().key_id
+    let pk_bytes: Vec<u8> = keys.active_public_key().bytes
+    let sip_key: std.crypto.SipKey = init_sip_key(pk_bytes.view_of())
+    let cache: api.VerifiedCache = api.VerifiedCache.from_shared_keys(keys.share(), sip_key)
+    defer api.VerifiedCache.wipe(move cache)
+
+    let profiles: engine_router.ConfiguredProfiles = build_profiles(cfg)
+    let initial_target: engine.SwitchTarget = match choose_initial_target(cfg, profiles) {
+        .Ok(t) => t
+        .Err(msg) => {
+            pqc.SharedDsaKeys.release(move keys)
+            std.sys.Stdio.eprintln("BloodBaas startup failed: $msg")
+            return 1u8
+        }
+    }
+
+    let demo_pg: engine.MemoryStore = build_demo_store()
+    let manager: engine_router.RuntimeConnectionManager = try {
+        engine_router.RuntimeConnectionManager.open_initial(
+            move keys,
+            initial_target,
+            profiles,
+            cfg.allow_runtime_dsn,
+            .Some(move demo_pg),
+            .None,
+        )?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("BloodBaas startup failed (database connection): $e")
+            return 1u8
+        }
+    }
+    let initial_status: engine.ConnectionStatus = manager.status()
+
+    provide { engine_router.DynamicRouter(move manager) } {
+        if initial_status.mode == .Memory {
+            try {
+                seed_demo_queries(cache)?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("BloodBaas startup failed (seed): $e")
+                    return 1u8
+                }
+            }
+        }
+
+        let listener: std.os.Fd = try {
+            http.listen_on(http.LOOPBACK, cfg.port)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("BloodBaas failed to listen on 127.0.0.1:${cfg.port}: $e")
+                return 1u8
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        try {
+            std.sys.Net.set_nonblocking(listener, true)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("BloodBaas failed to configure listener: $e")
+                return 1u8
+            }
+        }
+
+        let signals: std.sys.SignalWatcher = try {
+            std.sys.Signals.open([.Int, .Term])?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("BloodBaas failed to open signal watcher: $e")
+                return 1u8
+            }
+        }
+        defer {
+            std.sys.SignalWatcher.close(move signals) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("BloodBaas warning: failed to close signal watcher")
+            }
+        }
+
+        let opts: http.ServeOptions = http.ServeOptions {
+            addr: http.LOOPBACK
+            drain_ms: 2_000
+        }
+
+        match auth_mode {
+            .Oidc(oidc_cfg) => {
+                let auth_keys: auth.AuthKeys = try {
+                    generate_ephemeral_auth_keys()?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("BloodBaas startup failed (ephemeral capability key): $e")
+                        return 1u8
+                    }
+                }
+                std.sys.Stdio.eprintln(
+                    "BloodBaas listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: oidc issuer=${oidc_cfg.issuer}, require_admin_for_switch: $require_admin_for_switch, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
+                )
+                provide { auth.AuthVerifier.Oidc(oidc_cfg, move auth_keys) } {
+                    return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
+                }
+            }
+            .LocalDevFake => {
+                std.sys.Stdio.eprintln(
+                    "BloodBaas listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: local-dev-fake [NOT AUTHENTICATION], require_admin_for_switch: false, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_local_dev_dsn: ${cfg.allow_local_dev_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
+                )
+                provide { auth.AuthVerifier.Fake(.Some(demo_principal())) } {
+                    return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
+                }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pqc.PqcCrypto.OpenSsl } {
+        let args: Vec<str> = std.os.args()
+        let action: Action = match parse_args(args.view_of()) {
+            .Ok(a) => a
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bloodbaas: $msg")
+                std.sys.Stdio.eprintln("usage: bloodbaas [--port N] [--studio-dir DIR] [--pg-url URL] [--ch-url URL] [--ch-db DB] [--ch-user U] [--ch-password P] [--default-engine postgres|clickhouse|memory] [--allow-runtime-dsn] [--allow-local-dev-dsn] [--require-admin-for-switch] [--oidc-issuer URL] [--oidc-audience AUD] [--allow-http-upstream] [--allow-private-upstream-ips] [--signing-key-path PATH] [--master-kem-key-path PATH] [--allow-plaintext-signing-key] [--allowed-origins CSV] [--data-cors-origins CSV] [--ephemeral-key] [--mcp-stdio] [--self-check]")
+                return 2u8
+            }
+        }
+
+        match action {
+            .SelfCheck => run_self_check()
+            .McpStdio(cfg) => {
+                let reactor_cfg: http.ClientReactorConfig = http_client_reactor_config(cfg)
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    provide { http.Call.FromClient } {
+                        run_mcp_stdio(cfg)
+                    }
+                }
+            }
+            .Serve(cfg) => {
+                let reactor_cfg: http.ClientReactorConfig = http_client_reactor_config(cfg)
+                provide { http.Client.Reactor(reactor_cfg) } {
+                    provide { http.Call.FromClient } {
+                        run_http_server(cfg)
+                    }
+                }
+            }
+        }
+    }
+}

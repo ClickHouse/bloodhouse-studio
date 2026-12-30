@@ -1,0 +1,1846 @@
+namespace api
+
+priv const ROUTE_HEALTHZ: u32 = 1u32
+priv const ROUTE_LIST_QUERIES: u32 = 2u32
+priv const ROUTE_SAVE_QUERY: u32 = 3u32
+priv const ROUTE_EXPLAIN_QUERY: u32 = 4u32
+priv const ROUTE_SCHEMA: u32 = 5u32
+priv const ROUTE_SCHEMA_ENGINE: u32 = 6u32
+priv const ROUTE_OPENAPI: u32 = 7u32
+priv const ROUTE_AUTH_TOKEN: u32 = 8u32
+priv const ROUTE_EXEC_GET: u32 = 9u32
+priv const ROUTE_EXEC_POST: u32 = 10u32
+priv const ROUTE_EXEC_VER_GET: u32 = 11u32
+priv const ROUTE_EXEC_VER_POST: u32 = 12u32
+priv const ROUTE_STATIC_ROOT: u32 = 13u32
+priv const ROUTE_STATIC_ASSET: u32 = 14u32
+priv const ROUTE_CONNECTION_GET: u32 = 15u32
+priv const ROUTE_CONNECTION_POST: u32 = 16u32
+priv const ROUTE_CONNECTION_TEST: u32 = 17u32
+priv const ROUTE_EXECUTE_ADHOC: u32 = 18u32
+priv const ROUTE_SERVICES_LIST: u32 = 19u32
+priv const ROUTE_SERVICES_CREATE: u32 = 20u32
+priv const ROUTE_SERVICES_DELETE: u32 = 21u32
+
+priv const DEFAULT_CAP_TTL_MS: i64 = 300_000
+priv const PQC_SUITE_LABEL: str = "X25519MLKEM768+ML-DSA-65"
+priv const STUDIO_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'"
+
+@derive(Eq, Show)
+pub enum Error {
+    Domain(domain.Error)
+    Engine(engine.Error)
+    Pqc(pqc.Error)
+    Auth(auth.Error)
+    EngineMismatch
+    BadRequest(str)
+    Unauthorized(str)
+    Forbidden(str)
+    NotFound(str)
+    Conflict(str)
+    UnsupportedMediaType(str)
+    BadGateway(str)
+    SignatureRejected(str)
+    Internal(str)
+}
+
+pub struct SecurityConfig {
+    pub allowed_hosts: Vec<str>
+    pub control_cors: http.CorsConfig
+    pub data_cors: http.CorsConfig
+    pub require_admin_for_switch: bool
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn vec_contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_str(mut items: Vec<str>, val: str) {
+    let trimmed: str = val.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if !vec_contains_str(items.view_of(), trimmed) {
+        items.push(move trimmed)
+    }
+}
+
+pub fn SecurityConfig.for_loopback(
+    port: u16,
+    extra_control_origins: Vec<str> = [],
+    extra_data_origins: Vec<str> = [],
+    require_admin_for_switch: bool = false,
+) -> SecurityConfig fails { Error } {
+    for origin in extra_control_origins {
+        if origin.trim() == "*" {
+            fail .BadRequest("control plane CORS cannot allow wildcard '*'")
+        }
+    }
+
+    let allowed_hosts: Vec<str> = [
+        "127.0.0.1:$port",
+        "localhost:$port",
+        "[::1]:$port",
+    ]
+    if port == 80u16 {
+        push_unique_str(mut allowed_hosts, "127.0.0.1")
+        push_unique_str(mut allowed_hosts, "localhost")
+        push_unique_str(mut allowed_hosts, "[::1]")
+    }
+
+    let control_origins: Vec<str> = [
+        "http://127.0.0.1:$port",
+        "http://localhost:$port",
+        "http://[::1]:$port",
+    ]
+    for origin in extra_control_origins {
+        push_unique_str(mut control_origins, origin)
+    }
+
+    let data_origins: Vec<str> = control_origins.clone()
+    for origin in extra_data_origins {
+        push_unique_str(mut data_origins, origin)
+    }
+
+    SecurityConfig {
+        allowed_hosts
+        control_cors: http.CorsConfig {
+            allow_origins: move control_origins
+            allow_methods: "GET, POST, DELETE, OPTIONS"
+            allow_headers: "Authorization, Content-Type, Accept"
+            allow_credentials: false
+            max_age_secs: .Some(600)
+        }
+        data_cors: http.CorsConfig {
+            allow_origins: move data_origins
+            allow_methods: "GET, POST, OPTIONS"
+            allow_headers: "Authorization, Content-Type, Accept"
+            allow_credentials: false
+            max_age_secs: .Some(600)
+        }
+        require_admin_for_switch
+    }
+}
+
+pub fn SecurityConfig.for_local_test() -> SecurityConfig {
+    SecurityConfig {
+        allowed_hosts: ["localhost", "127.0.0.1", "[::1]"]
+        control_cors: http.CorsConfig {
+            allow_origins: ["http://localhost", "http://127.0.0.1"]
+            allow_methods: "GET, POST, DELETE, OPTIONS"
+            allow_headers: "Authorization, Content-Type, Accept"
+            allow_credentials: false
+            max_age_secs: .Some(600)
+        }
+        data_cors: http.CorsConfig {
+            allow_origins: ["http://localhost", "http://127.0.0.1"]
+            allow_methods: "GET, POST, OPTIONS"
+            allow_headers: "Authorization, Content-Type, Accept"
+            allow_credentials: false
+            max_age_secs: .Some(600)
+        }
+        require_admin_for_switch: false
+    }
+}
+
+pub fn check_host_header(req: http.Request, security: SecurityConfig) fails { Error } {
+    if security.allowed_hosts.is_empty() {
+        return
+    }
+    let .Some(raw_host) = req.header("Host") else {
+        fail .Forbidden("host_not_allowed")
+    }
+    let normalized: str = ascii_lower(raw_host.trim())
+    for allowed in security.allowed_hosts {
+        if ascii_lower(allowed.trim()) == normalized {
+            return
+        }
+    }
+    fail .Forbidden("host_not_allowed")
+}
+
+pub fn check_control_origin(req: http.Request, security: SecurityConfig) fails { Error } {
+    if req.header("Origin") is .Some(raw_origin) {
+        let origin: str = raw_origin.trim()
+        if !vec_contains_str(security.control_cors.allow_origins.view_of(), origin) {
+            fail .Forbidden("cross_origin_forbidden")
+        }
+    }
+    if req.header("Sec-Fetch-Site") is .Some(raw_sfs) {
+        let sfs: str = ascii_lower(raw_sfs.trim())
+        if sfs != "same-origin" && sfs != "none" {
+            let .Some(raw_origin) = req.header("Origin") else {
+                fail .Forbidden("cross_site_forbidden")
+            }
+            if !vec_contains_str(security.control_cors.allow_origins.view_of(), raw_origin.trim()) {
+                fail .Forbidden("cross_site_forbidden")
+            }
+        }
+    }
+}
+
+pub fn check_json_content_type(req: http.Request) fails { Error } {
+    let .Some(raw_ct) = req.header("Content-Type") else {
+        fail .UnsupportedMediaType("Content-Type must be application/json")
+    }
+    let media_type: str = try {
+        let semi: u64 = raw_ct.find(";")?
+        ascii_lower(raw_ct[0u64..semi].trim())
+    } catch {
+        NotFound { .. } => ascii_lower(raw_ct.trim())
+    }
+    if media_type != "application/json" {
+        fail .UnsupportedMediaType("Content-Type must be application/json")
+    }
+}
+
+pub fn finalize_plane_cors(req: http.Request, move resp: http.Response, cors: http.CorsConfig) -> http.Response {
+    let out: http.Response = resp
+    req.apply_cors(mut out, cors)
+    out
+}
+
+pub fn apply_studio_security_headers(move resp: http.Response) -> http.Response {
+    resp
+        .with_added_header("X-Content-Type-Options", "nosniff")
+        .with_added_header("X-Frame-Options", "DENY")
+        .with_added_header("Referrer-Policy", "no-referrer")
+        .with_added_header("Content-Security-Policy", STUDIO_CSP)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveQueryBody {
+    pub name: str
+    pub description: str = ""
+    pub sql: str
+    pub params: Vec<domain.ParamSpec> = []
+    pub policy: domain.AccessPolicy = .Public
+    pub created_by: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainBody {
+    pub sql: str
+    pub params: Vec<domain.ParamSpec> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParamBinding {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExecuteAdhocBody {
+    pub sql: str
+    pub params: Vec<domain.ParamSpec> = []
+    pub values: Vec<ParamBinding> = []
+    pub expected_epoch: Option<u64> = .None
+    pub connection_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplainResponse {
+    pub ok: bool
+    pub compiled_sql: str
+    pub ordered_params: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QueryListResponse {
+    pub queries: Vec<domain.SavedQuery>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SchemaResponse {
+    pub engine: str
+    pub tables: Vec<domain.TableMeta>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub ok: bool
+    pub pqc: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TokenExchangeBody {
+    pub allowed_queries: Vec<str> = []
+    pub ttl_ms: i64 = DEFAULT_CAP_TTL_MS
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TokenExchangeResponse {
+    pub token: str
+    pub token_type: str
+    pub expires_in_ms: i64
+    pub sub: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceListResponse {
+    pub services: Vec<engine.ServiceSummary>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveServiceBody {
+    pub name: str
+    pub engine: domain.EngineKind
+    pub host: str
+    pub port: u16
+    pub user: str = ""
+    pub password: str = ""
+    pub database: str = ""
+    pub connect: bool = false
+    pub expected_epoch: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveServiceResponse {
+    pub service: engine.ServiceSummary
+    pub connection: Option<engine.ConnectionStatus> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeleteServiceResponse {
+    pub deleted: str
+}
+
+priv linear struct CacheState {
+    current_epoch: u64
+    entries: std.SecureMap<str, domain.SavedQuery>
+    keys: pqc.SharedDsaKeys
+    sip_key: std.crypto.SipKey
+}
+
+/// Thread-safe verified query cache (linear by its `Shared` fields; left without `linear` so
+/// structural `Shareable` holds, matching `sql.pg.Pool` and `engine.MemoryStore`).
+/// Must be consumed with `VerifiedCache.wipe`.
+pub struct VerifiedCache {
+    priv inner: Shared<Mutex<CacheState>>
+    /// Cache/manager-instance-local serializer for Saved Query version allocation and cache publication.
+    /// Does not coordinate across separate `VerifiedCache` / `RuntimeConnectionManager` instances.
+    priv save_gate: Shared<Mutex<()>>
+}
+
+pub fn derive_sip_key(seed: [u8]) -> std.crypto.SipKey {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-api-securemap-v1")
+    h.update(seed)
+    let digest: [u8; 32] = h.finish()
+    let key_bytes: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+pub fn VerifiedCache.from_shared_keys(
+    move keys: pqc.SharedDsaKeys,
+    sip_key: std.crypto.SipKey,
+    initial_epoch: u64 = 1u64,
+) -> VerifiedCache {
+    let state: CacheState = CacheState {
+        current_epoch: initial_epoch
+        entries: std.SecureMap.with_key(sip_key)
+        keys
+        sip_key
+    }
+    VerifiedCache {
+        inner: Shared.new_mutex(move state)
+        save_gate: Shared.new_mutex(())
+    }
+}
+
+pub fn VerifiedCache.new(
+    verifying_key: pqc.DsaPublicKey,
+    move signing_key: pqc.DsaSecretKey,
+    sip_key: std.crypto.SipKey,
+) -> VerifiedCache {
+    let kp: pqc.DsaKeypair = pqc.DsaKeypair.from_parts(verifying_key, move signing_key)
+    VerifiedCache.from_shared_keys(pqc.SharedDsaKeys.from_keypair(move kp), sip_key, 1u64)
+}
+
+pub fn VerifiedCache.from_keypair(move kp: pqc.DsaKeypair) -> VerifiedCache {
+    let sip_key: std.crypto.SipKey = derive_sip_key(kp.public_key.bytes)
+    VerifiedCache.from_shared_keys(pqc.SharedDsaKeys.from_keypair(move kp), sip_key, 1u64)
+}
+
+pub fn VerifiedCache.from_keypair_with_key(
+    move kp: pqc.DsaKeypair,
+    sip_key: std.crypto.SipKey,
+) -> VerifiedCache {
+    VerifiedCache.from_shared_keys(pqc.SharedDsaKeys.from_keypair(move kp), sip_key, 1u64)
+}
+
+pub fn VerifiedCache.share(c: VerifiedCache) -> VerifiedCache {
+    VerifiedCache {
+        inner: c.inner.share()
+        save_gate: c.save_gate.share()
+    }
+}
+
+pub fn VerifiedCache.wipe(move c: VerifiedCache) {
+    let VerifiedCache { inner, save_gate } = c
+    Shared.release_mutex(move save_gate)
+    Shared.release_mutex_with(move inner) { move st =>
+        let CacheState { current_epoch: _, entries: _, keys, sip_key: _ } = st
+        pqc.SharedDsaKeys.release(move keys)
+    }
+}
+
+pub fn VerifiedCache.verifying_key(c: VerifiedCache) -> pqc.DsaPublicKey {
+    c.inner.with_mutex { mut st => st.keys.active_public_key() }
+}
+
+pub fn VerifiedCache.shared_keys(c: VerifiedCache) -> pqc.SharedDsaKeys {
+    c.inner.with_mutex { mut st => st.keys.share() }
+}
+
+pub fn VerifiedCache.sip_key(c: VerifiedCache) -> std.crypto.SipKey {
+    c.inner.with_mutex { mut st => st.sip_key }
+}
+
+pub fn VerifiedCache.current_epoch(c: VerifiedCache) -> u64 {
+    c.inner.with_mutex { mut st => st.current_epoch }
+}
+
+pub fn VerifiedCache.cached_len(c: VerifiedCache) -> u64 {
+    c.inner.with_mutex { mut st => st.entries.len() }
+}
+
+pub fn VerifiedCache.clear(c: VerifiedCache) {
+    c.inner.with_mutex { mut st =>
+        st.entries = std.SecureMap.with_key(st.sip_key)
+    }
+}
+
+pub fn VerifiedCache.advance_epoch(c: VerifiedCache, new_epoch: u64) {
+    c.inner.with_mutex { mut st =>
+        if new_epoch > st.current_epoch {
+            st.current_epoch = new_epoch
+            st.entries = std.SecureMap.with_key(st.sip_key)
+        }
+    }
+}
+
+pub fn VerifiedCache.get_scoped(
+    c: VerifiedCache,
+    scope: engine.ConnectionScope,
+    name: str,
+    version: Option<u64>,
+) -> Option<domain.SavedQuery> {
+    let key: str = cache_key(scope, name, version)
+    c.inner.with_mutex { mut st =>
+        if scope.epoch != st.current_epoch {
+            return .None
+        }
+        st.entries.get_cloned_str(key)
+    }
+}
+
+pub fn VerifiedCache.put_scoped(
+    c: VerifiedCache,
+    scope: engine.ConnectionScope,
+    saved: domain.SavedQuery,
+    include_latest: bool,
+) {
+    if saved.engine != scope.engine {
+        return
+    }
+    let ver_key: str = cache_key(scope, saved.name, .Some(saved.version))
+    let latest_key: str = cache_key(scope, saved.name, .None)
+    c.inner.with_mutex { mut st =>
+        if scope.epoch < st.current_epoch {
+            return
+        }
+        if scope.epoch > st.current_epoch {
+            st.current_epoch = scope.epoch
+            st.entries = std.SecureMap.with_key(st.sip_key)
+        }
+        st.entries.insert(move ver_key, saved.clone())
+        if include_latest {
+            let should_update_latest: bool = match st.entries.get_view_str(latest_key) {
+                .Some(existing) => saved.version >= existing.version
+                .None => true
+            }
+            if should_update_latest {
+                st.entries.insert(move latest_key, saved.clone())
+            }
+        }
+    }
+}
+
+pub fn VerifiedCache.invalidate_scoped(
+    c: VerifiedCache,
+    scope: engine.ConnectionScope,
+    name: str,
+) {
+    let prefix: str = "e${scope.epoch}:${engine_slug(scope.engine)}:${scope.connection_id}:$name@"
+    c.inner.with_mutex { mut st =>
+        if scope.epoch != st.current_epoch {
+            return
+        }
+        st.entries.retain { k, _v => !k.starts_with(prefix) }
+    }
+}
+
+pub fn VerifiedCache.invalidate(c: VerifiedCache, name: str) {
+    let needle: str = ":$name@"
+    c.inner.with_mutex { mut st =>
+        st.entries.retain { k, _v => !k.contains(needle) }
+    }
+}
+
+pub fn engine_slug(kind: domain.EngineKind) -> str {
+    match kind {
+        .Postgres => "postgres"
+        .ClickHouse => "clickhouse"
+    }
+}
+
+pub fn parse_engine_slug(slug: str) -> Option<domain.EngineKind> {
+    if slug == "postgres" {
+        .Some(.Postgres)
+    } else if slug == "clickhouse" {
+        .Some(.ClickHouse)
+    } else {
+        .None
+    }
+}
+
+priv fn cache_key(scope: engine.ConnectionScope, name: str, version: Option<u64>) -> str {
+    let slug: str = engine_slug(scope.engine)
+    match version {
+        .Some(v) => "e${scope.epoch}:$slug:${scope.connection_id}:$name@v$v"
+        .None => "e${scope.epoch}:$slug:${scope.connection_id}:$name@latest"
+    }
+}
+
+priv fn map_engine_error(err: engine.Error) -> Error {
+    match err {
+        .Domain(de) => match de {
+            .NotFound => .NotFound("saved query not found")
+            _ => .Domain(de)
+        }
+        .SignatureError(msg) => .SignatureRejected(msg.clone())
+        other => .Engine(other.clone())
+    }
+}
+
+priv fn map_connection_error(err: engine.ConnectionError) -> Error {
+    match err {
+        .InvalidTarget(_) => .BadRequest("invalid connection target")
+        .ProfileNotConfigured(eng) => .BadRequest("connection profile not configured for ${engine_slug(eng)}")
+        .ServiceNotFound(_) => .NotFound("saved service not found")
+        .ServiceAlreadyExists(_) => .Conflict("saved service already exists")
+        .RuntimeDsnDisabled => .Forbidden("runtime DSN switching is disabled on this server")
+        .EpochConflict { expected, actual } => .Conflict("connection epoch conflict: expected $expected, actual $actual")
+        .ProbeFailed(_) => .BadGateway("database connection probe failed")
+        .BootstrapFailed(_) => .BadGateway("database catalog bootstrap failed")
+        .InvalidPin => .Internal("connection lease invalidated")
+        .CounterOverflow(_) => .Internal("connection counter exhausted")
+        .Engine(ee) => map_engine_error(ee)
+    }
+}
+
+priv fn acquire_pin_mapped() -> engine.ConnectionPin needs { engine.ConnectionRouter } fails { Error } {
+    try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        ce => fail map_connection_error(ce)
+    }
+}
+
+priv fn verify_query_sig(cache: VerifiedCache, q: domain.SavedQuery) needs { pqc.PqcCrypto } fails { Error } {
+    if q.signature is .None {
+        fail .SignatureRejected("saved query '${q.name}' v${q.version} is missing ML-DSA signature")
+    }
+    let keys: pqc.SharedDsaKeys = cache.shared_keys()
+    defer pqc.SharedDsaKeys.release(move keys)
+    try {
+        pqc.verify_saved_query_shared(keys, q)?
+    } catch {
+        e => fail .SignatureRejected("saved query '${q.name}' v${q.version} signature verification failed: $e")
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Rejects multi-statement SQL (any semicolon outside literals/comments followed by tokens).
+priv fn reject_multi_statement_sql(raw_sql: str) fails { Error } {
+    let n: u64 = raw_sql.len()
+    let i: u64 = 0u64
+    let saw_semi: bool = false
+    while i < n {
+        let b: u8 = raw_sql.byte(i)
+        if b == '\'' {
+            if saw_semi { fail .Domain(.InvalidSql) }
+            i += 1u64
+            while i < n {
+                let c: u8 = raw_sql.byte(i)
+                i += 1u64
+                if c == '\'' {
+                    if i < n && raw_sql.byte(i) == '\'' { i += 1u64 } else { break }
+                }
+            }
+        } else if b == '"' {
+            if saw_semi { fail .Domain(.InvalidSql) }
+            i += 1u64
+            while i < n {
+                let c: u8 = raw_sql.byte(i)
+                i += 1u64
+                if c == '"' {
+                    if i < n && raw_sql.byte(i) == '"' { i += 1u64 } else { break }
+                }
+            }
+        } else if b == '-' && i + 1u64 < n && raw_sql.byte(i + 1u64) == '-' {
+            while i < n && raw_sql.byte(i) != '\n' { i += 1u64 }
+        } else if b == '/' && i + 1u64 < n && raw_sql.byte(i + 1u64) == '*' {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if i + 1u64 < n && raw_sql.byte(i) == '/' && raw_sql.byte(i + 1u64) == '*' {
+                    i += 2u64
+                    depth += 1u64
+                } else if i + 1u64 < n && raw_sql.byte(i) == '*' && raw_sql.byte(i + 1u64) == '/' {
+                    i += 2u64
+                    depth -= 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if b == ';' {
+            if saw_semi { fail .Domain(.InvalidSql) }
+            saw_semi = true
+            i += 1u64
+        } else if is_ascii_ws(b) {
+            i += 1u64
+        } else {
+            if saw_semi { fail .Domain(.InvalidSql) }
+            i += 1u64
+        }
+    }
+}
+
+/// Validates, ML-DSA signs, persists, verifies, and updates `VerifiedCache` for a Saved Query on a pinned connection.
+/// Serializes version allocation and cache publication per `VerifiedCache` instance via `save_gate`
+/// (and per backend instance inside `engine_router`), so concurrent saves sharing one cache/manager
+/// instance cannot collide on the same version.
+/// Limitation: serialization is manager/cache-instance-local only. Separate `VerifiedCache` /
+/// `RuntimeConnectionManager` instances in the same process and separate OS processes sharing one
+/// ClickHouse database are NOT serialized against each other because ClickHouse `ReplacingMergeTree`
+/// does not enforce unique keys on `INSERT`. PostgreSQL additionally enforces database-global
+/// uniqueness via `PRIMARY KEY (name, version)`.
+pub fn save_and_sign_query_pinned(
+    cache: VerifiedCache,
+    pin: engine.ConnectionPin,
+    input: engine.SaveQueryInput,
+) -> domain.SavedQuery needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    try {
+        domain.validate_query_name(input.name)?
+    } catch {
+        e => fail .Domain(e)
+    }
+
+    let kind: domain.EngineKind = pin.scope.engine
+    let _ = try {
+        domain.compile_sql(kind, input.sql, input.params.view_of())?
+    } catch {
+        e => fail .Domain(e)
+    }
+
+    let result: Result<domain.SavedQuery, Error> = cache.save_gate.with_mutex { mut _gate =>
+        try {
+            let next_ver: u64 = try {
+                let existing: domain.SavedQuery = engine.ConnectionRouter.get_query(pin, input.name, .None)?
+                existing.version + 1
+            } catch {
+                engine.Error.Domain(.NotFound) => 1
+                e => fail map_engine_error(e)
+            }
+
+            let unsigned: domain.SavedQuery = domain.SavedQuery {
+                id: ""
+                version: next_ver
+                engine: kind
+                name: input.name.clone()
+                description: input.description.clone()
+                sql: input.sql.clone()
+                params: input.params.clone()
+                policy: input.policy.clone()
+                created_by: input.created_by.clone()
+                updated_at_ms: 0
+                signature: .None
+            }
+
+            let keys: pqc.SharedDsaKeys = cache.shared_keys()
+            defer pqc.SharedDsaKeys.release(move keys)
+            let sig: domain.QuerySignature = try {
+                pqc.sign_saved_query_shared(keys, unsigned)?
+            } catch {
+                e => fail .Pqc(e)
+            }
+
+            let signed_input: engine.SaveQueryInput = engine.SaveQueryInput {
+                name: input.name.clone()
+                description: input.description.clone()
+                sql: input.sql.clone()
+                params: input.params.clone()
+                policy: input.policy.clone()
+                created_by: input.created_by.clone()
+                signature: .Some(sig)
+            }
+
+            let saved: domain.SavedQuery = try {
+                engine.ConnectionRouter.save_query(pin, signed_input)?
+            } catch {
+                e => fail map_engine_error(e)
+            }
+
+            if saved.engine != pin.scope.engine {
+                fail .EngineMismatch
+            }
+            verify_query_sig(cache, saved)?
+            cache.put_scoped(pin.scope, saved, true)
+            saved
+        }
+    }
+    match result {
+        .Ok(saved) => saved
+        .Err(e) => fail e
+    }
+}
+
+pub fn save_and_sign_query(
+    cache: VerifiedCache,
+    input: engine.SaveQueryInput,
+) -> domain.SavedQuery needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+    defer engine.ConnectionRouter.release_pin(move pin)
+    save_and_sign_query_pinned(cache, pin, input)?
+}
+
+/// Shared verified execution pipeline used by BOTH HTTP Data Plane and MCP `tools/call` on a pinned connection.
+pub fn execute_saved_query_pinned(
+    cache: VerifiedCache,
+    pin: engine.ConnectionPin,
+    name: str,
+    version: Option<u64>,
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    try {
+        domain.validate_query_name(name)?
+    } catch {
+        e => fail .Domain(e)
+    }
+
+    let cached: Option<domain.SavedQuery> = cache.get_scoped(pin.scope, name, version)
+
+    let q: domain.SavedQuery = match cached {
+        .Some(found) => {
+            if found.engine != pin.scope.engine {
+                fail .EngineMismatch
+            }
+            found
+        }
+        .None => {
+            let loaded: domain.SavedQuery = try {
+                engine.ConnectionRouter.get_query(pin, name, version)?
+            } catch {
+                e => fail map_engine_error(e)
+            }
+            if loaded.engine != pin.scope.engine {
+                fail .EngineMismatch
+            }
+            verify_query_sig(cache, loaded)?
+            cache.put_scoped(pin.scope, loaded, version is .None)
+            loaded
+        }
+    }
+
+    try {
+        domain.authorize(q.policy, principal)?
+    } catch {
+        domain.Error.AccessDenied => {
+            if principal is .None {
+                fail .Unauthorized("authentication required")
+            } else {
+                fail .Forbidden("principal lacks required role")
+            }
+        }
+        e => fail .Domain(e)
+    }
+
+    let compiled: domain.CompiledSql = try {
+        domain.compile_sql(q.engine, q.sql, q.params.view_of())?
+    } catch {
+        e => fail .Domain(e)
+    }
+
+    let bound: Vec<(str, str)> = try {
+        domain.bind_params(
+            q.params.view_of(),
+            compiled.ordered_params.view_of(),
+            user_inputs,
+            principal,
+        )?
+    } catch {
+        domain.Error.ForbiddenParamSpoof => fail .Domain(.ForbiddenParamSpoof)
+        domain.Error.AccessDenied => {
+            if principal is .None {
+                fail .Unauthorized("authentication required for trusted _auth_* parameter")
+            } else {
+                fail .Forbidden("principal missing required claim for _auth_* parameter")
+            }
+        }
+        e => fail .Domain(e)
+    }
+
+    try {
+        engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())?
+    } catch {
+        e => fail map_engine_error(e)
+    }
+}
+
+pub fn execute_saved_query(
+    cache: VerifiedCache,
+    name: str,
+    version: Option<u64>,
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+    defer engine.ConnectionRouter.release_pin(move pin)
+    execute_saved_query_pinned(cache, pin, name, version, user_inputs, principal)?
+}
+
+/// Safe parameterized ad-hoc SQL execution on a pinned connection.
+/// Rejects multi-statement SQL and binds all parameters through `domain.compile_sql` + `domain.bind_params`.
+pub fn execute_adhoc_query_pinned(
+    pin: engine.ConnectionPin,
+    sql_text: str,
+    params: [domain.ParamSpec],
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+) -> domain.QueryResult needs { engine.ConnectionRouter } fails { Error } {
+    reject_multi_statement_sql(sql_text)?
+
+    let compiled: domain.CompiledSql = try {
+        domain.compile_sql(pin.scope.engine, sql_text, params)?
+    } catch {
+        e => fail .Domain(e)
+    }
+
+    let bound: Vec<(str, str)> = try {
+        domain.bind_params(
+            params,
+            compiled.ordered_params.view_of(),
+            user_inputs,
+            principal,
+        )?
+    } catch {
+        domain.Error.ForbiddenParamSpoof => fail .Domain(.ForbiddenParamSpoof)
+        domain.Error.AccessDenied => {
+            if principal is .None {
+                fail .Unauthorized("authentication required for trusted _auth_* parameter")
+            } else {
+                fail .Forbidden("principal missing required claim for _auth_* parameter")
+            }
+        }
+        e => fail .Domain(e)
+    }
+
+    try {
+        engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())?
+    } catch {
+        e => fail map_engine_error(e)
+    }
+}
+
+/// Lists all Saved Queries from the pinned engine, verifying every ML-DSA signature before returning.
+pub fn list_verified_queries_pinned(
+    cache: VerifiedCache,
+    pin: engine.ConnectionPin,
+) -> Vec<domain.SavedQuery> needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    let raw: Vec<domain.SavedQuery> = try {
+        engine.ConnectionRouter.list_queries(pin)?
+    } catch {
+        e => fail map_engine_error(e)
+    }
+    for q in raw {
+        if q.engine != pin.scope.engine {
+            fail .EngineMismatch
+        }
+        verify_query_sig(cache, q)?
+    }
+    raw
+}
+
+pub fn list_verified_queries(
+    cache: VerifiedCache,
+) -> Vec<domain.SavedQuery> needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+    defer engine.ConnectionRouter.release_pin(move pin)
+    list_verified_queries_pinned(cache, pin)?
+}
+
+priv fn write_param_type_schema(mut w: std.json.Writer, ty: domain.ParamType) {
+    match ty {
+        .Text => {
+            w.field_str("type", "string")
+        }
+        .Int64 => {
+            w.field_str("type", "integer")
+            w.field_str("format", "int64")
+        }
+        .Float64 => {
+            w.field_str("type", "number")
+            w.field_str("format", "double")
+        }
+        .Bool => {
+            w.field_str("type", "boolean")
+        }
+        .Timestamp => {
+            w.field_str("type", "string")
+            w.field_str("format", "date-time")
+        }
+        .Uuid => {
+            w.field_str("type", "string")
+            w.field_str("format", "uuid")
+        }
+    }
+}
+
+priv fn write_params_object_fields(mut w: std.json.Writer, params: [domain.ParamSpec]) {
+    w.field_str("type", "object")
+    w.field_object("properties") { mut w =>
+        for p in params {
+            w.field_object(p.name) { mut w =>
+                write_param_type_schema(mut w, p.ty)
+                if p.default_value is .Some(d) {
+                    w.field_str("default", d)
+                }
+            }
+        }
+    }
+    let required_names: Vec<str> = []
+    for p in params {
+        if p.required && p.default_value is .None {
+            required_names.push(p.name.clone())
+        }
+    }
+    if !required_names.is_empty() {
+        w.field_array("required") { mut w =>
+            for rn in required_names {
+                w.str(rn)
+            }
+        }
+    }
+    w.field_bool("additionalProperties", false)
+}
+
+priv fn write_params_object_schema(mut w: std.json.Writer, params: [domain.ParamSpec]) {
+    w.object { mut w =>
+        write_params_object_fields(mut w, params)
+    }
+}
+
+/// Generates a JSON Schema object describing a Saved Query's `ParamSpec` list.
+/// Shared by both OpenAPI 3.1 generation and MCP `tools/list`.
+pub fn param_specs_json_schema(params: [domain.ParamSpec]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_params_object_schema(mut w, params)
+    w.finish()
+}
+
+priv fn policy_label(policy: domain.AccessPolicy) -> str {
+    match policy {
+        .Public => "public"
+        .Authenticated => "authenticated"
+        .Roles { .. } => "roles"
+    }
+}
+
+/// Emits a valid OpenAPI 3.1.0 JSON document listing `/q/{engine}/{name}` endpoints
+/// and typed JSON Schema parameters derived from each Saved Query's `ParamSpec` list.
+pub fn generate_openapi_json(queries: [domain.SavedQuery]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("openapi", "3.1.0")
+        w.field_object("info") { mut w =>
+            w.field_str("title", "BloodBaas Execution Proxy API")
+            w.field_str("version", "1.0.0")
+        }
+        w.field_object("paths") { mut w =>
+            for q in queries {
+                let slug: str = engine_slug(q.engine)
+                let path: str = "/q/$slug/${q.name}"
+                w.field_object(path) { mut w =>
+                    w.field_object("get") { mut w =>
+                        w.field_str("operationId", "get_${slug}_${q.name}")
+                        w.field_str("description", q.description)
+                        w.field_u64("x-bloodbaas-version", q.version)
+                        w.field_str("x-bloodbaas-policy", policy_label(q.policy))
+                        w.field_array("parameters") { mut w =>
+                            for p in q.params {
+                                w.object { mut w =>
+                                    w.field_str("name", p.name)
+                                    w.field_str("in", "query")
+                                    w.field_bool("required", p.required && p.default_value is .None)
+                                    w.field_object("schema") { mut w =>
+                                        write_param_type_schema(mut w, p.ty)
+                                        if p.default_value is .Some(d) {
+                                            w.field_str("default", d)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        w.field_object("responses") { mut w =>
+                            w.field_object("200") { mut w =>
+                                w.field_str("description", "Query execution result")
+                            }
+                        }
+                    }
+                    w.field_object("post") { mut w =>
+                        w.field_str("operationId", "post_${slug}_${q.name}")
+                        w.field_str("description", q.description)
+                        w.field_u64("x-bloodbaas-version", q.version)
+                        w.field_str("x-bloodbaas-policy", policy_label(q.policy))
+                        w.field_object("requestBody") { mut w =>
+                            w.field_bool("required", false)
+                            w.field_object("content") { mut w =>
+                                w.field_object("application/json") { mut w =>
+                                    w.field_object("schema") { mut w =>
+                                        write_params_object_fields(mut w, q.params.view_of())
+                                    }
+                                }
+                            }
+                        }
+                        w.field_object("responses") { mut w =>
+                            w.field_object("200") { mut w =>
+                                w.field_str("description", "Query execution result")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Parses a JSON object of scalar query parameter inputs into a HashDoS-safe `std.SecureMap`.
+/// Rejects duplicate keys, non-object bodies, and non-scalar values.
+pub fn parse_json_params(
+    raw_bytes: [u8],
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> fails { Error } {
+    let inputs: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    let raw_str: str = try {
+        std.text.from_utf8_slice(raw_bytes)?
+    } catch {
+        std.Malformed { .. } => fail .BadRequest("request body is not valid UTF-8")
+    }
+    if raw_str.trim().is_empty() {
+        return inputs
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_bytes)
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => fail .BadRequest("malformed JSON parameter body")
+    }
+    if !(kind is .Object) {
+        fail .BadRequest("expected JSON object for query parameters")
+    }
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail .BadRequest("malformed JSON object field")
+        }
+        let .Some(field) = next else {
+            break
+        }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail .BadRequest("malformed JSON key")
+        }
+        if inputs.contains_str(key) {
+            fail .BadRequest("duplicate parameter key: $key")
+        }
+        let vkind: std.json.Kind = try {
+            field.value.kind()?
+        } catch {
+            std.json.Bad { .. } => fail .BadRequest("malformed JSON value for $key")
+        }
+        match vkind {
+            .Null => ()
+            .Str => {
+                let s: str = try {
+                    field.value.as_str()?
+                } catch {
+                    std.json.Bad { .. } => fail .BadRequest("invalid string for $key")
+                }
+                inputs.insert(move key, move s)
+            }
+            .Number => {
+                let raw_num: [u8] = try {
+                    field.value.raw()?
+                } catch {
+                    std.json.Bad { .. } => fail .BadRequest("invalid number for $key")
+                }
+                let s: str = try {
+                    std.text.from_utf8_slice(raw_num)?
+                } catch {
+                    std.Malformed { .. } => fail .BadRequest("invalid UTF-8 number for $key")
+                }
+                inputs.insert(move key, move s)
+            }
+            .Bool => {
+                let b: bool = try {
+                    field.value.as_bool()?
+                } catch {
+                    std.json.Bad { .. } => fail .BadRequest("invalid bool for $key")
+                }
+                let s: str = if b { "true" } else { "false" }
+                inputs.insert(move key, move s)
+            }
+            .Array | .Object => {
+                fail .BadRequest("parameter '$key' must be a scalar value")
+            }
+        }
+    }
+    if !cur.at_end() {
+        fail .BadRequest("trailing data after JSON object")
+    }
+    inputs
+}
+
+/// Parses URL query string (`a=1&b=two`) into a HashDoS-safe `std.SecureMap`.
+pub fn parse_query_string_params(
+    raw_query: [u8],
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> fails { Error } {
+    let inputs: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    if raw_query.is_empty() {
+        return inputs
+    }
+    let query_str: str = try {
+        std.text.from_utf8_slice(raw_query)?
+    } catch {
+        std.Malformed { .. } => fail .BadRequest("query string is not valid UTF-8")
+    }
+    let at: u64 = 0
+    loop {
+        let param: Option<std.url.Param> = try {
+            .Some(std.url.next_param(query_str, mut at)?)
+        } catch {
+            NotFound { .. } => .None
+            std.Malformed { .. } => fail .BadRequest("malformed percent-encoding in query string")
+        }
+        let .Some(p) = param else {
+            break
+        }
+        if !p.key.is_empty() {
+            inputs.insert(p.key.clone(), p.value.clone())
+        }
+    }
+    inputs
+}
+
+/// Formats a `domain.QueryResult` as NDJSON (one JSON object per row terminated by `\n`).
+pub fn encode_result_ndjson(res: domain.QueryResult) -> str {
+    let out: str = ""
+    for row in res.rows {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.object { mut w =>
+            for i in 0..res.columns.len() {
+                let col_name: view str = res.columns[i].name
+                if i < row.len() {
+                    match row[i] {
+                        .Null => w.field_null(col_name)
+                        .Text(s) => w.field_str(col_name, s)
+                        .Int64(n) => w.field_i64(col_name, n)
+                        .Float64(f) => w.field_f64(col_name, f)
+                        .Bool(b) => w.field_bool(col_name, b)
+                    }
+                } else {
+                    w.field_null(col_name)
+                }
+            }
+        }
+        out.push(w.finish())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn error_response(err: Error) -> http.Response {
+    match err {
+        .Domain(de) => match de {
+            .InvalidName => http.Response.json(400u16, ErrorBody { code: "invalid_name", message: "invalid saved query name" })
+            .InvalidParam => http.Response.json(400u16, ErrorBody { code: "invalid_param", message: "invalid parameter value or declaration" })
+            .MissingParam => http.Response.json(400u16, ErrorBody { code: "missing_param", message: "missing required parameter" })
+            .InvalidSql => http.Response.json(400u16, ErrorBody { code: "invalid_sql", message: "invalid SQL template" })
+            .ForbiddenParamSpoof => http.Response.json(403u16, ErrorBody { code: "forbidden_param_spoof", message: "reserved _auth_* parameter cannot be supplied by caller" })
+            .AccessDenied => http.Response.json(403u16, ErrorBody { code: "access_denied", message: "access denied" })
+            .NotFound => http.Response.json(404u16, ErrorBody { code: "not_found", message: "saved query not found" })
+            .SignatureMissing => http.Response.json(500u16, ErrorBody { code: "signature_missing", message: "saved query missing ML-DSA signature" })
+            .SignatureInvalid => http.Response.json(500u16, ErrorBody { code: "signature_invalid", message: "saved query signature invalid" })
+            .VersionConflict => http.Response.json(409u16, ErrorBody { code: "version_conflict", message: "saved query version conflict" })
+        }
+        .EngineMismatch => http.Response.json(404u16, ErrorBody { code: "engine_mismatch", message: "unknown or unconfigured engine" })
+        .BadRequest(msg) => http.Response.json(400u16, ErrorBody { code: "bad_request", message: msg.clone() })
+        .Unauthorized(msg) => http.Response.json(401u16, ErrorBody { code: "unauthorized", message: msg.clone() })
+        .Forbidden(msg) => http.Response.json(403u16, ErrorBody { code: "forbidden", message: msg.clone() })
+        .NotFound(msg) => http.Response.json(404u16, ErrorBody { code: "not_found", message: msg.clone() })
+        .Conflict(msg) => http.Response.json(409u16, ErrorBody { code: "conflict", message: msg.clone() })
+        .UnsupportedMediaType(msg) => http.Response.json(415u16, ErrorBody { code: "unsupported_media_type", message: msg.clone() })
+        .BadGateway(msg) => http.Response.json(502u16, ErrorBody { code: "bad_gateway", message: msg.clone() })
+        .SignatureRejected(msg) => http.Response.json(500u16, ErrorBody { code: "signature_invalid", message: msg.clone() })
+        .Auth(ae) => match ae {
+            .Expired => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "token expired" })
+            .NotYetValid => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "token not yet valid" })
+            .InvalidIssuer => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "invalid token issuer" })
+            .InvalidAudience => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "invalid token audience" })
+            .SignatureInvalid => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "invalid token signature" })
+            .UnknownKey(_) => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "unknown signing key" })
+            .UnsupportedAlg(_) => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "unsupported token algorithm" })
+            .DiscoveryFailed(_) => http.Response.json(502u16, ErrorBody { code: "auth_error", message: "identity provider discovery failed" })
+            .InvalidToken(_) | .Pqc(_) => http.Response.json(401u16, ErrorBody { code: "auth_error", message: "invalid bearer token" })
+        }
+        .Pqc(pe) => http.Response.json(500u16, ErrorBody { code: "pqc_error", message: "$pe" })
+        .Engine(ee) => match ee {
+            .ConnectionFailed(_) => http.Response.json(502u16, ErrorBody { code: "engine_connection_failed", message: "database connection failed" })
+            .BootstrapFailed(_) => http.Response.json(502u16, ErrorBody { code: "engine_bootstrap_failed", message: "database bootstrap failed" })
+            .QueryFailed(_) => http.Response.json(500u16, ErrorBody { code: "engine_error", message: "database query execution failed" })
+            .SignatureError(_) => http.Response.json(500u16, ErrorBody { code: "signature_invalid", message: "saved query signature verification failed" })
+            .Domain(_) => http.Response.json(400u16, ErrorBody { code: "domain_error", message: "invalid query request" })
+        }
+        .Internal(msg) => http.Response.json(500u16, ErrorBody { code: "internal_error", message: msg.clone() })
+    }
+}
+
+pub fn extract_optional_principal(req: http.Request) -> Option<domain.Principal> needs { auth.AuthVerifier } fails { Error } {
+    let .Some(tok) = req.bearer() else {
+        return .None
+    }
+    let p: domain.Principal = try {
+        auth.AuthVerifier.verify_bearer(tok)?
+    } catch {
+        e => fail .Auth(e)
+    }
+    .Some(p)
+}
+
+priv fn require_admin_if_configured(
+    req: http.Request,
+    security: SecurityConfig,
+) needs { auth.AuthVerifier } fails { Error } {
+    if !security.require_admin_for_switch {
+        return
+    }
+    let principal: Option<domain.Principal> = extract_optional_principal(req)?
+    let .Some(p) = principal else {
+        fail .Unauthorized("admin authentication required")
+    }
+    try {
+        domain.authorize(.Roles { allowed: ["admin"] }, .Some(p))?
+    } catch {
+        domain.Error.AccessDenied => fail .Forbidden("admin role required")
+        e => fail .Domain(e)
+    }
+}
+
+priv fn handle_connection_get(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        check_control_origin(req, security)?
+        let status: engine.ConnectionStatus = engine.ConnectionRouter.status()
+        http.Response.json(200u16, status)
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_connection_switch(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        require_admin_if_configured(req, security)?
+        let switch_req: engine.SwitchRequest = try {
+            std.json.decode_bytes<engine.SwitchRequest>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for connection switch")
+        }
+        let status: engine.ConnectionStatus = try {
+            engine.ConnectionRouter.switch_connection(switch_req)?
+        } catch {
+            ce => fail map_connection_error(ce)
+        }
+        cache.advance_epoch(status.epoch)
+        http.Response.json(200u16, status)
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_connection_test(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        require_admin_if_configured(req, security)?
+        let target: engine.SwitchTarget = try {
+            std.json.decode_bytes<engine.SwitchTarget>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for connection test")
+        }
+        let report: engine.ProbeReport = try {
+            engine.ConnectionRouter.test_connection(target)?
+        } catch {
+            ce => fail map_connection_error(ce)
+        }
+        http.Response.json(200u16, report)
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_services_list(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        check_control_origin(req, security)?
+        let services: Vec<engine.ServiceSummary> = engine.ConnectionRouter.list_services()
+        http.Response.json(200u16, ServiceListResponse { services })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_services_create(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        require_admin_if_configured(req, security)?
+        let body: SaveServiceBody = try {
+            std.json.decode_bytes<SaveServiceBody>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for save service")
+        }
+        let saved: engine.ServiceSummary = try {
+            engine.ConnectionRouter.save_service(engine.ServiceCreateInput {
+                name: body.name
+                engine: body.engine
+                host: body.host
+                port: body.port
+                user: body.user
+                password: body.password
+                database: body.database
+            })?
+        } catch {
+            ce => fail map_connection_error(ce)
+        }
+        let connection: Option<engine.ConnectionStatus> = if body.connect {
+            let status: engine.ConnectionStatus = try {
+                engine.ConnectionRouter.switch_connection(engine.SwitchRequest {
+                    target: .Service { id: saved.id.clone() }
+                    expected_epoch: body.expected_epoch
+                })?
+            } catch {
+                ce => fail map_connection_error(ce)
+            }
+            cache.advance_epoch(status.epoch)
+            .Some(status)
+        } else {
+            .None
+        }
+        http.Response.json(201u16, SaveServiceResponse {
+            service: saved
+            connection
+        })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_services_delete(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        require_admin_if_configured(req, security)?
+        let .Some(raw_id) = req.param(0) else {
+            fail Error.BadRequest("missing service id path parameter")
+        }
+        let id: str = ""
+        try {
+            std.url.decode_segment(raw_id, mut id)?
+        } catch {
+            std.Malformed { .. } => fail Error.BadRequest("invalid service id path encoding")
+        }
+        try {
+            engine.ConnectionRouter.delete_service(id)?
+        } catch {
+            ce => fail map_connection_error(ce)
+        }
+        http.Response.json(200u16, DeleteServiceResponse { deleted: id })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_save_query(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        let principal: Option<domain.Principal> = extract_optional_principal(req)?
+        let body: SaveQueryBody = try {
+            std.json.decode_bytes<SaveQueryBody>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for save query")
+        }
+        let created_by: str = if !body.created_by.is_empty() {
+            body.created_by
+        } else if principal is .Some(p) {
+            p.sub
+        } else {
+            "anonymous"
+        }
+        let input: engine.SaveQueryInput = engine.SaveQueryInput {
+            name: body.name
+            description: body.description
+            sql: body.sql
+            params: body.params
+            policy: body.policy
+            created_by
+            signature: .None
+        }
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        let saved: domain.SavedQuery = save_and_sign_query_pinned(cache, pin, input)?
+        http.Response.json(201u16, saved)
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_explain(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        let body: ExplainBody = try {
+            std.json.decode_bytes<ExplainBody>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for explain")
+        }
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        let compiled: domain.CompiledSql = try {
+            domain.compile_sql(pin.scope.engine, body.sql, body.params.view_of())?
+        } catch {
+            e => fail Error.Domain(e)
+        }
+        try {
+            engine.ConnectionRouter.explain(pin, body.sql, body.params.view_of())?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+        http.Response.json(200u16, ExplainResponse {
+            ok: true
+            compiled_sql: compiled.sql
+            ordered_params: compiled.ordered_params
+        })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_execute_adhoc(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        let principal: Option<domain.Principal> = extract_optional_principal(req)?
+        if security.require_admin_for_switch && principal is .None {
+            fail Error.Unauthorized("authentication required for ad-hoc execution")
+        }
+        let body: ExecuteAdhocBody = try {
+            std.json.decode_bytes<ExecuteAdhocBody>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for ad-hoc query execution")
+        }
+        let user_inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+        for pair in body.values {
+            if user_inputs.contains_str(pair.name) {
+                fail Error.BadRequest("duplicate parameter key: ${pair.name}")
+            }
+            user_inputs.insert(pair.name.clone(), pair.value.clone())
+        }
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        if (body.expected_epoch is .Some(epoch) && epoch != pin.scope.epoch) ||
+            (body.connection_id is .Some(id) && id != pin.scope.connection_id) {
+            fail Error.Conflict("The active connection changed. Refresh Studio before running SQL.")
+        }
+        let res: domain.QueryResult = execute_adhoc_query_pinned(
+            pin,
+            body.sql,
+            body.params.view_of(),
+            user_inputs,
+            principal,
+        )?
+        http.Response.json(200u16, res)
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_schema(engine_param: Option<str>) -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        let active: domain.EngineKind = pin.scope.engine
+        if engine_param is .Some(slug) {
+            let .Some(requested) = parse_engine_slug(slug) else {
+                fail Error.EngineMismatch
+            }
+            if requested != active {
+                fail Error.EngineMismatch
+            }
+        }
+        let tables: Vec<domain.TableMeta> = try {
+            engine.ConnectionRouter.introspect_schema(pin)?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+        http.Response.json(200u16, SchemaResponse {
+            engine: engine_slug(active)
+            tables
+        })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_auth_token(
+    req: http.Request,
+    security: SecurityConfig,
+) -> http.Response needs { auth.AuthVerifier } {
+    try {
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        let .Some(tok) = req.bearer() else {
+            fail Error.Unauthorized("missing Authorization Bearer token")
+        }
+        let principal: domain.Principal = try {
+            auth.AuthVerifier.verify_bearer(tok)?
+        } catch {
+            e => fail Error.Auth(e)
+        }
+        let body_bytes: [u8] = req.body_bytes()
+        let body: TokenExchangeBody = if body_bytes.is_empty() {
+            TokenExchangeBody {}
+        } else {
+            let trimmed: str = try {
+                std.text.from_utf8_slice(body_bytes)?
+            } catch {
+                std.Malformed { .. } => fail Error.BadRequest("token request body is not valid UTF-8")
+            }
+            if trimmed.trim().is_empty() {
+                TokenExchangeBody {}
+            } else {
+                try {
+                    std.json.decode_bytes<TokenExchangeBody>(body_bytes)?
+                } catch {
+                    std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for token exchange")
+                }
+            }
+        }
+        if body.ttl_ms <= 0 {
+            fail Error.BadRequest("ttl_ms must be positive")
+        }
+        let cap_token: str = try {
+            auth.AuthVerifier.mint_capability_token(principal, body.allowed_queries, body.ttl_ms)?
+        } catch {
+            e => fail Error.Auth(e)
+        }
+        http.Response.json(200u16, TokenExchangeResponse {
+            token: cap_token
+            token_type: "Bearer"
+            expires_in_ms: body.ttl_ms
+            sub: principal.sub
+        })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_execute_proxy(
+    cache: VerifiedCache,
+    req: http.Request,
+    with_version: bool,
+) -> http.Response needs { engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier } {
+    try {
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+
+        let .Some(eng_slug) = req.param(0) else {
+            fail Error.BadRequest("missing engine path parameter")
+        }
+        let .Some(requested_engine) = parse_engine_slug(eng_slug) else {
+            fail Error.EngineMismatch
+        }
+        if requested_engine != pin.scope.engine {
+            fail Error.EngineMismatch
+        }
+
+        let .Some(query_name) = req.param(1) else {
+            fail Error.BadRequest("missing query name path parameter")
+        }
+
+        let version: Option<u64> = if with_version {
+            let .Some(ver_str) = req.param(2) else {
+                fail Error.BadRequest("missing version path parameter")
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(ver_str)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail Error.BadRequest("invalid version number")
+            }
+            if parsed == 0 {
+                fail Error.BadRequest("version must be >= 1")
+            }
+            .Some(parsed)
+        } else {
+            .None
+        }
+
+        let principal: Option<domain.Principal> = extract_optional_principal(req)?
+        let sip_key: std.crypto.SipKey = cache.sip_key()
+        let user_inputs: std.SecureMap<str, str> = match req.method() {
+            .Post => {
+                let body_bytes: [u8] = req.body_bytes()
+                if body_bytes.is_empty() {
+                    parse_query_string_params(req.query(), sip_key)?
+                } else {
+                    parse_json_params(body_bytes, sip_key)?
+                }
+            }
+            _ => parse_query_string_params(req.query(), sip_key)?
+        }
+
+        let result: domain.QueryResult = execute_saved_query_pinned(
+            cache,
+            pin,
+            query_name,
+            version,
+            user_inputs,
+            principal,
+        )?
+
+        let wants_ndjson: bool = match req.header("Accept") {
+            .Some(acc) => acc.contains("application/x-ndjson")
+            .None => false
+        }
+        if wants_ndjson {
+            let body: str = encode_result_ndjson(result)
+            http.Response.text(200u16, move body).with_content_type("application/x-ndjson")
+        } else {
+            http.Response.json(200u16, result)
+        }
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn is_data_plane_path(path: str) -> bool {
+    path == "/healthz" || path.starts_with("/q/")
+}
+
+priv fn plane_cors(req: http.Request, security: SecurityConfig) -> http.CorsConfig {
+    let path: str = std.text.from_utf8_lossy(req.path())
+    if is_data_plane_path(path) {
+        security.data_cors.clone()
+    } else {
+        security.control_cors.clone()
+    }
+}
+
+/// HTTP Gateway layer serving Control Plane (`/api/v1/...`), Data Plane (`/q/{engine}/{name}`),
+/// `/healthz`, fail-closed split-plane CORS, and optional static Blood Studio assets (`studio_dir`).
+pub layer Gateway(
+    move cache: VerifiedCache,
+    security: SecurityConfig,
+    studio_dir: Option<str>,
+): http.App needs { engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier, std.sys.Fs } {
+    defer VerifiedCache.wipe(move cache)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(.Get, "/api/v1/connection", ROUTE_CONNECTION_GET)?
+        b.add(.Post, "/api/v1/connection", ROUTE_CONNECTION_POST)?
+        b.add(.Post, "/api/v1/connection/test", ROUTE_CONNECTION_TEST)?
+        b.add(.Get, "/api/v1/services", ROUTE_SERVICES_LIST)?
+        b.add(.Post, "/api/v1/services", ROUTE_SERVICES_CREATE)?
+        b.add(.Delete, "/api/v1/services/{id}", ROUTE_SERVICES_DELETE)?
+        b.add(.Get, "/api/v1/queries", ROUTE_LIST_QUERIES)?
+        b.add(.Post, "/api/v1/queries", ROUTE_SAVE_QUERY)?
+        b.add(.Post, "/api/v1/queries/explain", ROUTE_EXPLAIN_QUERY)?
+        b.add(.Post, "/api/v1/queries/execute", ROUTE_EXECUTE_ADHOC)?
+        b.add(.Get, "/api/v1/schema", ROUTE_SCHEMA)?
+        b.add(.Get, "/api/v1/schema/{engine}", ROUTE_SCHEMA_ENGINE)?
+        b.add(.Get, "/api/v1/openapi.json", ROUTE_OPENAPI)?
+        b.add(.Post, "/api/v1/auth/token", ROUTE_AUTH_TOKEN)?
+        b.add(.Get, "/q/{engine}/{name}", ROUTE_EXEC_GET)?
+        b.add(.Post, "/q/{engine}/{name}", ROUTE_EXEC_POST)?
+        b.add(.Get, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_GET)?
+        b.add(.Post, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_POST)?
+        if studio_dir is .Some(_) {
+            b.add(.Get, "/", ROUTE_STATIC_ROOT)?
+            b.add(.Get, "/*asset", ROUTE_STATIC_ASSET)?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        try {
+            check_host_header(req, security)?
+        } catch {
+            e => return error_response(e)
+        }
+
+        let cors: http.CorsConfig = plane_cors(req, security)
+        if req.cors_preflight(cors) is .Some(preflight) {
+            return preflight
+        }
+        if req.method() == .Options {
+            return http.Response.no_content()
+        }
+
+        let resp: http.Response = match req.route_id() {
+            ROUTE_HEALTHZ => {
+                http.Response.json(200u16, HealthResponse {
+                    ok: true
+                    pqc: PQC_SUITE_LABEL
+                })
+            }
+            ROUTE_CONNECTION_GET => handle_connection_get(req, security)
+            ROUTE_CONNECTION_POST => handle_connection_switch(cache, req, security)
+            ROUTE_CONNECTION_TEST => handle_connection_test(req, security)
+            ROUTE_SERVICES_LIST => handle_services_list(req, security)
+            ROUTE_SERVICES_CREATE => handle_services_create(cache, req, security)
+            ROUTE_SERVICES_DELETE => handle_services_delete(req, security)
+            ROUTE_LIST_QUERIES => {
+                try {
+                    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+                    defer engine.ConnectionRouter.release_pin(move pin)
+                    let queries: Vec<domain.SavedQuery> = list_verified_queries_pinned(cache, pin)?
+                    http.Response.json(200u16, QueryListResponse { queries })
+                } catch {
+                    e => error_response(e)
+                }
+            }
+            ROUTE_SAVE_QUERY => handle_save_query(cache, req, security)
+            ROUTE_EXPLAIN_QUERY => handle_explain(req, security)
+            ROUTE_EXECUTE_ADHOC => handle_execute_adhoc(cache, req, security)
+            ROUTE_SCHEMA => handle_schema(.None)
+            ROUTE_SCHEMA_ENGINE => handle_schema(req.param(0))
+            ROUTE_OPENAPI => {
+                try {
+                    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+                    defer engine.ConnectionRouter.release_pin(move pin)
+                    let queries: Vec<domain.SavedQuery> = list_verified_queries_pinned(cache, pin)?
+                    let doc: str = generate_openapi_json(queries.view_of())
+                    http.Response.text(200u16, move doc).with_content_type("application/json")
+                } catch {
+                    e => error_response(e)
+                }
+            }
+            ROUTE_AUTH_TOKEN => handle_auth_token(req, security)
+            ROUTE_EXEC_GET | ROUTE_EXEC_POST => handle_execute_proxy(cache, req, false)
+            ROUTE_EXEC_VER_GET | ROUTE_EXEC_VER_POST => handle_execute_proxy(cache, req, true)
+            ROUTE_STATIC_ROOT => {
+                if studio_dir is .Some(dir) {
+                    apply_studio_security_headers(http.serve_file(std.path.OsPath.from_str(dir), "/", req))
+                } else {
+                    http.Response.json(404u16, ErrorBody { code: "not_found", message: "route not found" })
+                }
+            }
+            ROUTE_STATIC_ASSET => {
+                if studio_dir is .Some(dir) {
+                    let rel: str = req.param(0) ?? ""
+                    apply_studio_security_headers(http.serve_file(std.path.OsPath.from_str(dir), rel, req))
+                } else {
+                    http.Response.json(404u16, ErrorBody { code: "not_found", message: "route not found" })
+                }
+            }
+            _ => {
+                if req.match_status == 405u16 {
+                    http.Response.wrong_method_json(req.allow)
+                } else {
+                    http.Response.json(404u16, ErrorBody { code: "not_found", message: "route not found" })
+                }
+            }
+        }
+
+        finalize_plane_cors(req, move resp, cors)
+    }
+}

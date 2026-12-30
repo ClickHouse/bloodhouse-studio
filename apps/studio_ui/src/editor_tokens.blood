@@ -1,0 +1,34 @@
+namespace studio_ui
+
+// Keep token boundaries in Blood. The native editing surface uses the same
+// lexer as the GPU editor, including whitespace and parameter names.
+@derive(std.Json)
+pub struct EditorToken {
+    pub text: str
+    pub tone: str
+}
+
+pub fn editor_tokens(sql: str) -> Vec<EditorToken> {
+    let tokens: Vec<EditorToken> = []
+    let start: u64 = 0
+    for i in 0u64..(sql.len() + 1u64) {
+        if i == sql.len() || sql.byte(i) == '\n' {
+            for tok in highlight_sql_line(sql[start..i].clone()) {
+                let tone: str = match tok.1 {
+                    .Keyword => "keyword"
+                    .StringLit => "string"
+                    .Number => "number"
+                    .Comment => "comment"
+                    .Parameter => "parameter"
+                    .Function => "function"
+                    .Type => "type"
+                    _ => ""
+                }
+                tokens.push(EditorToken { text: tok.0.clone(), tone })
+            }
+            if i < sql.len() { tokens.push(EditorToken { text: "\n", tone: "" }) }
+            start = i + 1u64
+        }
+    }
+    tokens
+}

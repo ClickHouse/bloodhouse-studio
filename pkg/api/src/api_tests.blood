@@ -1,0 +1,1390 @@
+namespace api
+
+priv fn setup_orders_store() -> engine.MemoryStore {
+    let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+    store.add_table(domain.TableMeta {
+        schema: "public"
+        name: "orders"
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+            domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "amount", data_type: "bigint", nullable: false },
+        ]
+    })
+    store.set_canned_result(
+        "SELECT id, status, amount FROM orders WHERE status = $1 AND amount >= $2",
+        domain.QueryResult {
+            columns: [
+                domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+                domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+                domain.ColumnMeta { name: "amount", data_type: "bigint", nullable: false },
+            ]
+            rows: [
+                [.Int64(1), .Text("paid"), .Int64(900)],
+                [.Int64(2), .Text("paid"), .Int64(1500)],
+            ]
+            row_count: 2
+        },
+    )
+    store.set_canned_result(
+        "SELECT id FROM orders WHERE org_id = $1 AND owner = $2",
+        domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }]
+            rows: [[.Int64(42)]]
+            row_count: 1
+        },
+    )
+    store
+}
+
+priv fn loopback_get_h(url: str, headers: [(str, str)]) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+    for h in headers {
+        req = req.with_header(h.0, h.1)?
+    }
+    http.Call.execute(req)?
+}
+
+priv fn loopback_get(url: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    loopback_get_h(url, [])?
+}
+
+priv fn loopback_post_h(url: str, body: str, headers: [(str, str)]) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_text_body(body)
+        .with_header("Content-Type", "application/json")?
+    for h in headers {
+        req = req.with_header(h.0, h.1)?
+    }
+    http.Call.execute(req)?
+}
+
+priv fn loopback_post(url: str, body: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    loopback_post_h(url, body, [])?
+}
+
+priv fn loopback_delete_h(url: str, headers: [(str, str)]) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let req: http.ClientRequest = http.ClientRequest {
+        method: .Delete
+        url: url.clone()
+    }
+    for h in headers {
+        req = req.with_header(h.0, h.1)?
+    }
+    http.Call.execute(req)?
+}
+
+priv fn loopback_delete(url: str) -> http.ClientResponse needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    loopback_delete_h(url, [])?
+}
+
+priv fn resp_text(resp: http.ClientResponse) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(resp.body.view_of())?
+}
+
+test "healthz and CORS preflight over loopback" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let health: http.ClientResponse = loopback_get("http://localhost/healthz")?
+                        assert health.status == 200u16
+                        let body: str = resp_text(health)?
+                        assert body.contains("\"ok\":true")
+                        assert body.contains("X25519MLKEM768+ML-DSA-65")
+
+                        let opt_req: http.ClientRequest = http.ClientRequest {
+                            method: .Options
+                            url: "http://localhost/q/postgres/recent_orders"
+                        }.with_header("Origin", "http://localhost")?
+                        let preflight: http.ClientResponse = http.Call.execute(opt_req)?
+                        assert preflight.status == 204u16
+                        assert preflight.header("Access-Control-Allow-Origin") == .Some("http://localhost")
+
+                        let evil_opt: http.ClientRequest = http.ClientRequest {
+                            method: .Options
+                            url: "http://localhost/api/v1/connection"
+                        }.with_header("Origin", "https://evil.test")?
+                        let evil_preflight: http.ClientResponse = http.Call.execute(evil_opt)?
+                        assert evil_preflight.status == 204u16
+                        assert evil_preflight.header("Access-Control-Allow-Origin") is .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "control plane CRUD, explain, schema, and OpenAPI 3.1 generation" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k2")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        // Schema introspection
+                    let schema_resp: http.ClientResponse = loopback_get("http://localhost/api/v1/schema")?
+                    assert schema_resp.status == 200u16
+                    let schema_body: str = resp_text(schema_resp)?
+                    assert schema_body.contains("\"engine\":\"postgres\"")
+                    assert schema_body.contains("\"orders\"")
+
+                    let schema_pg: http.ClientResponse = loopback_get("http://localhost/api/v1/schema/postgres")?
+                    assert schema_pg.status == 200u16
+
+                    let schema_ch: http.ClientResponse = loopback_get("http://localhost/api/v1/schema/clickhouse")?
+                    assert schema_ch.status == 404u16
+
+                    // Explain valid and invalid SQL
+                    let exp_ok_json: str = """
+                        {"sql":"SELECT id FROM orders WHERE status = :status","params":[{"name":"status","ty":"Text"}]}
+                        """
+                    let exp_ok: http.ClientResponse = loopback_post(
+                        "http://localhost/api/v1/queries/explain",
+                        exp_ok_json,
+                    )?
+                    assert exp_ok.status == 200u16
+                    let exp_body: str = resp_text(exp_ok)?
+                    assert exp_body.contains("\"compiled_sql\":\"SELECT id FROM orders WHERE status = $1\"")
+
+                    let exp_bad_json: str = """
+                        {"sql":"SELECT id FROM orders WHERE status = :undeclared","params":[]}
+                        """
+                    let exp_bad: http.ClientResponse = loopback_post(
+                        "http://localhost/api/v1/queries/explain",
+                        exp_bad_json,
+                    )?
+                    assert exp_bad.status == 400u16
+
+                    // Save v1 and v2
+                    let save_payload: str = """
+                        {"name":"orders_by_status","description":"Filter orders","sql":"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount","params":[{"name":"status","ty":"Text","required":true},{"name":"min_amount","ty":"Int64","required":false,"default_value":"0"}],"policy":"Public"}
+                        """
+                    let save_v1: http.ClientResponse = loopback_post("http://localhost/api/v1/queries", save_payload)?
+                    assert save_v1.status == 201u16
+                    let v1_q: domain.SavedQuery = std.json.decode_bytes<domain.SavedQuery>(save_v1.body.view_of())?
+                    assert v1_q.version == 1
+                    assert v1_q.signature is .Some(_)
+
+                    let save_v2: http.ClientResponse = loopback_post("http://localhost/api/v1/queries", save_payload)?
+                    assert save_v2.status == 201u16
+                    let v2_q: domain.SavedQuery = std.json.decode_bytes<domain.SavedQuery>(save_v2.body.view_of())?
+                    assert v2_q.version == 2
+
+                    // List verified queries
+                    let list_resp: http.ClientResponse = loopback_get("http://localhost/api/v1/queries")?
+                    assert list_resp.status == 200u16
+                    let list_body: str = resp_text(list_resp)?
+                    assert list_body.contains("\"orders_by_status\"")
+
+                    // OpenAPI 3.1
+                    let oa_resp: http.ClientResponse = loopback_get("http://localhost/api/v1/openapi.json")?
+                    assert oa_resp.status == 200u16
+                    let oa_body: str = resp_text(oa_resp)?
+                    assert oa_body.contains("\"openapi\":\"3.1.0\"")
+                    assert oa_body.contains("\"/q/postgres/orders_by_status\"")
+                    assert oa_body.contains("\"format\":\"int64\"")
+                }
+            }
+            }
+        }
+    }
+}
+
+test "data plane GET, POST, pinned version, and NDJSON response" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k3")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let save_payload: str = """
+                        {"name":"orders_by_status","description":"Filter orders","sql":"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount","params":[{"name":"status","ty":"Text","required":true},{"name":"min_amount","ty":"Int64","required":false,"default_value":"100"}],"policy":"Public"}
+                        """
+                    let saved: http.ClientResponse = loopback_post("http://localhost/api/v1/queries", save_payload)?
+                    assert saved.status == 201u16
+
+                    // GET with query string params
+                    let get_resp: http.ClientResponse = loopback_get("http://localhost/q/postgres/orders_by_status?status=paid&min_amount=500")?
+                    assert get_resp.status == 200u16
+                    let qr: domain.QueryResult = std.json.decode_bytes<domain.QueryResult>(get_resp.body.view_of())?
+                    assert qr.row_count == 2
+
+                    // POST with JSON scalar body (number + string)
+                    let post_body: str = """
+                        {"status":"paid","min_amount":500}
+                        """
+                    let post_resp: http.ClientResponse = loopback_post(
+                        "http://localhost/q/postgres/orders_by_status",
+                        post_body,
+                    )?
+                    assert post_resp.status == 200u16
+                    let qr2: domain.QueryResult = std.json.decode_bytes<domain.QueryResult>(post_resp.body.view_of())?
+                    assert qr2.row_count == 2
+
+                    // Pinned version + default param
+                    let ver_resp: http.ClientResponse = loopback_get("http://localhost/q/postgres/orders_by_status/v/1?status=paid")?
+                    assert ver_resp.status == 200u16
+
+                    // NDJSON via Accept header
+                    let nd_resp: http.ClientResponse = loopback_get_h(
+                        "http://localhost/q/postgres/orders_by_status?status=paid&min_amount=500",
+                        [("Accept", "application/x-ndjson")],
+                    )?
+                    assert nd_resp.status == 200u16
+                    let nd_text: str = resp_text(nd_resp)?
+                    let lines: Vec<str> = nd_text.trim().lines()
+                    assert lines.len() == 2
+                    assert lines[0].contains("\"amount\":900")
+                    assert lines[1].contains("\"amount\":1500")
+
+                    // Engine mismatch
+                    let wrong_eng: http.ClientResponse = loopback_get("http://localhost/q/clickhouse/orders_by_status?status=paid")?
+                    assert wrong_eng.status == 404u16
+
+                    // Verify actual bound params passed to engine
+                    let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+                    assert execs.len() == 4
+                    assert execs[0].bound == [("status", "paid"), ("min_amount", "500")]
+                    assert execs[2].bound == [("status", "paid"), ("min_amount", "100")]
+                }
+            }
+            }
+        }
+    }
+}
+
+test "policy enforcement (401/403), bad params (400), and _auth_* spoof rejection (403)" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k4")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        defer VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_orders_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+
+        let admin_p: domain.Principal = domain.Principal {
+            sub: "user-admin"
+            org: .Some("acme")
+            roles: ["admin"]
+        }
+        let viewer_p: domain.Principal = domain.Principal {
+            sub: "user-viewer"
+            org: .Some("acme")
+            roles: ["viewer"]
+        }
+
+        provide { engine.QueryEngine.Memory(move store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+            let _ = save_and_sign_query(cache, engine.SaveQueryInput {
+                name: "tenant_orders"
+                description: "Admin-only tenant query"
+                sql: "SELECT id FROM orders WHERE org_id = :_auth_org AND owner = :_auth_sub"
+                params: []
+                policy: .Roles { allowed: ["admin"] }
+                created_by: "system"
+                signature: .None
+            })?
+            let _ = save_and_sign_query(cache, engine.SaveQueryInput {
+                name: "typed_check"
+                description: "Strict int param"
+                sql: "SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount"
+                params: [
+                    domain.ParamSpec { name: "status", ty: .Text, required: true },
+                    domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                ]
+                policy: .Public
+                created_by: "system"
+                signature: .None
+            })?
+
+            // 1. Viewer lacks admin role -> 403; unauthenticated -> 401; bad param -> 400
+            provide { auth.AuthVerifier.Fake(.Some(viewer_p)) } {
+                provide { Gateway(cache.share(), SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let no_auth: http.ClientResponse = loopback_get("http://localhost/q/postgres/tenant_orders")?
+                        assert no_auth.status == 401u16
+
+                        let wrong_role: http.ClientResponse = loopback_get_h(
+                            "http://localhost/q/postgres/tenant_orders",
+                            [("Authorization", "Bearer viewer-tok")],
+                        )?
+                        assert wrong_role.status == 403u16
+
+                        let missing_param: http.ClientResponse = loopback_get("http://localhost/q/postgres/typed_check?status=paid")?
+                        assert missing_param.status == 400u16
+
+                        let bad_int: http.ClientResponse = loopback_get("http://localhost/q/postgres/typed_check?status=paid&min_amount=abc")?
+                        assert bad_int.status == 400u16
+                    }
+                }
+            }
+
+            // 2. Admin succeeds with trusted _auth_* injection, and spoof attempt -> 403
+            provide { auth.AuthVerifier.Fake(.Some(admin_p)) } {
+                provide { Gateway(cache.share(), SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let spoof_get: http.ClientResponse = loopback_get_h(
+                            "http://localhost/q/postgres/tenant_orders?_auth_org=victim",
+                            [("Authorization", "Bearer admin-tok")],
+                        )?
+                        assert spoof_get.status == 403u16
+                        let spoof_body: str = resp_text(spoof_get)?
+                        assert spoof_body.contains("forbidden_param_spoof")
+
+                        let ok_resp: http.ClientResponse = loopback_get_h(
+                            "http://localhost/q/postgres/tenant_orders",
+                            [("Authorization", "Bearer admin-tok")],
+                        )?
+                        assert ok_resp.status == 200u16
+                        let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+                        assert execs.len() == 1
+                        assert execs[0].bound == [("_auth_org", "acme"), ("_auth_sub", "user-admin")]
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+test "tampered or unsigned Saved Query fails closed with zero SQL executions" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k5")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        defer VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_orders_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            // Directly persist an unsigned query and a forged-signature query into DB (bypassing save_and_sign_query)
+            let _ = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "unsigned_evil"
+                description: "No sig"
+                sql: "SELECT 1"
+                params: []
+                policy: .Public
+                created_by: "attacker"
+                signature: .None
+            })?
+            let _ = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "forged_evil"
+                description: "Bad sig"
+                sql: "SELECT 1"
+                params: []
+                policy: .Public
+                created_by: "attacker"
+                signature: .Some(domain.QuerySignature {
+                    alg: "ML-DSA-65"
+                    key_id: "test-k5"
+                    sig_hex: "deadbeef"
+                })
+            })?
+
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(cache.share(), SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let r1: http.ClientResponse = loopback_get("http://localhost/q/postgres/unsigned_evil")?
+                        assert r1.status == 500u16
+                        assert resp_text(r1)?.contains("signature_invalid")
+
+                        let r2: http.ClientResponse = loopback_get("http://localhost/q/postgres/forged_evil")?
+                        assert r2.status == 500u16
+                        assert resp_text(r2)?.contains("signature_invalid")
+
+                        assert store_check.executions().is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "auth capability token exchange and static studio serving" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        std.sys.Fs.make_dir_all("/studio")?
+        std.sys.write_text("/studio/index.html", "<!doctype html><h1>BloodBaas Studio</h1>")?
+        std.sys.write_text("/studio/host.js", "console.log('blood-studio');")?
+
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k6")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+        let p: domain.Principal = domain.Principal { sub: "alice", org: .Some("acme"), roles: ["analyst"] }
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.Some(p)) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, SecurityConfig.for_local_test(), .Some("/studio")) } {
+                    provide { http.Call.Loopback } {
+                        let no_tok: http.ClientResponse = loopback_post("http://localhost/api/v1/auth/token", "{}")?
+                        assert no_tok.status == 401u16
+
+                        let tok_req_json: str = """
+                            {"allowed_queries":["recent_orders"],"ttl_ms":60000}
+                            """
+                        let ok_tok: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/auth/token",
+                            tok_req_json,
+                            [("Authorization", "Bearer oidc-jwt")],
+                        )?
+                        assert ok_tok.status == 200u16
+                        let tok_body: TokenExchangeResponse = std.json.decode_bytes<TokenExchangeResponse>(ok_tok.body.view_of())?
+                        assert tok_body.sub == "alice"
+                        assert !tok_body.token.is_empty()
+
+                        let index_resp: http.ClientResponse = loopback_get("http://localhost/")?
+                        assert index_resp.status == 200u16
+                        assert resp_text(index_resp)?.contains("BloodBaas Studio")
+                        assert index_resp.header("X-Frame-Options") == .Some("DENY")
+                        assert index_resp.header("X-Content-Type-Options") == .Some("nosniff")
+                        assert index_resp.header("Referrer-Policy") == .Some("no-referrer")
+                        assert index_resp.header("Content-Security-Policy") is .Some(_)
+
+                        let js_resp: http.ClientResponse = loopback_get("http://localhost/host.js")?
+                        assert js_resp.status == 200u16
+                        assert resp_text(js_resp)?.contains("blood-studio")
+                        assert js_resp.header("X-Frame-Options") == .Some("DENY")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "VerifiedCache isolates cross-engine, same-engine cross-db epochs, and blocks TOCTOU stale fill" {
+    provide { pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "cache-iso-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        defer VerifiedCache.wipe(move cache)
+
+        let pg_a: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+        pg_a.set_canned_result("SELECT 1", domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "v", data_type: "bigint", nullable: false }]
+            rows: [[.Int64(1)]]
+            row_count: 1
+        })
+        let saved_a: domain.SavedQuery = provide { engine.QueryEngine.Memory(move pg_a) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("pg:a:5432/db_a", .Postgres) } {
+                let saved: domain.SavedQuery = save_and_sign_query(cache, engine.SaveQueryInput {
+                    name: "orders"
+                    description: "DB A public"
+                    sql: "SELECT 1"
+                    params: []
+                    policy: .Public
+                    created_by: "test"
+                })?
+                assert cache.cached_len() == 2u64
+                saved
+            }
+        }
+
+        // Switching to Postgres DB B at epoch 2 with stricter AccessPolicy must NOT hit DB A's cached Public query
+        let scope_epoch1: engine.ConnectionScope = engine.ConnectionScope {
+            epoch: 1u64
+            engine: .Postgres
+            connection_id: "pg:a:5432/db_a"
+        }
+        cache.advance_epoch(2u64)
+        assert cache.cached_len() == 0u64
+
+        // Simulate TOCTOU race: an in-flight epoch 1 request tries to populate cache AFTER epoch 2 switch
+        cache.put_scoped(scope_epoch1, saved_a, true)
+        assert cache.cached_len() == 0u64
+        let scope_epoch2: engine.ConnectionScope = engine.ConnectionScope {
+            epoch: 2u64
+            engine: .Postgres
+            connection_id: "pg:b:5432/db_b"
+        }
+        assert cache.get_scoped(scope_epoch2, "orders", .None) is .None
+
+        // Same query name on ClickHouse at epoch 2 must NOT reuse Postgres entry
+        let ch_store: engine.MemoryStore = engine.MemoryStore.new(.ClickHouse)
+        provide { engine.QueryEngine.Memory(move ch_store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("ch:local:8123/default", .ClickHouse) } {
+                let inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+                let res: Result<domain.QueryResult, Error> = try execute_saved_query(cache, "orders", .None, inputs, .None)
+                assert res.is_err()
+            }
+        }
+    }
+}
+
+test "security controls enforce Host, Origin, Sec-Fetch-Site, Content-Type 415, admin switch, and adhoc execution" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "sec-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+        let viewer_p: domain.Principal = domain.Principal { sub: "viewer-1", org: .Some("acme"), roles: ["viewer"] }
+
+        // Control CORS rejects wildcard '*' at config construction time
+        let wildcard_cfg: Result<SecurityConfig, Error> = try SecurityConfig.for_loopback(18080u16, ["*"], [], false)
+        assert wildcard_cfg is .Err(.BadRequest(_))
+
+        let sec: SecurityConfig = SecurityConfig {
+            require_admin_for_switch: true
+            ..SecurityConfig.for_local_test()
+        }
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.Some(viewer_p)) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, sec, .None) } {
+                    provide { http.Call.Loopback } {
+                        // GET /api/v1/connection succeeds for CLI (no Origin) and returns sanitized status
+                        let conn_get: http.ClientResponse = loopback_get("http://localhost/api/v1/connection")?
+                        assert conn_get.status == 200u16
+                        let conn_body: str = resp_text(conn_get)?
+                        assert conn_body.contains("\"epoch\":1")
+                        assert conn_body.contains("\"runtime_dsn_allowed\":false")
+
+                        // Forged Host header rejected with 403 (anti-DNS-rebinding)
+                        let bad_host: http.ClientResponse = loopback_get(
+                            "http://rebind.evil.test/api/v1/connection",
+                        )?
+                        assert bad_host.status == 403u16
+
+                        // Disallowed Origin rejected with 403 on GET and POST /api/v1/connection and POST /api/v1/queries
+                        let evil_get: http.ClientResponse = loopback_get_h(
+                            "http://localhost/api/v1/connection",
+                            [("Origin", "https://evil.test")],
+                        )?
+                        assert evil_get.status == 403u16
+                        assert evil_get.header("Access-Control-Allow-Origin") is .None
+
+                        let evil_post: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/connection",
+                            "{\"target\":{\"DemoMemory\":{\"engine\":\"ClickHouse\"}}}",
+                            [("Origin", "https://evil.test")],
+                        )?
+                        assert evil_post.status == 403u16
+
+                        // Cross-site Sec-Fetch-Site without allowed Origin rejected with 403
+                        let sfs_post: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/queries",
+                            "{\"name\":\"x\",\"sql\":\"SELECT 1\"}",
+                            [("Sec-Fetch-Site", "cross-site")],
+                        )?
+                        assert sfs_post.status == 403u16
+
+                        // text/plain Content-Type rejected with 415 Unsupported Media Type (anti-CSRF simple request)
+                        let text_req: http.ClientRequest = http.ClientRequest.post("http://localhost/api/v1/connection")
+                            .with_text_body("{\"target\":{\"DemoMemory\":{\"engine\":\"Postgres\"}}}")
+                            .with_header("Content-Type", "text/plain")?
+                        let ct_resp: http.ClientResponse = http.Call.execute(text_req)?
+                        assert ct_resp.status == 415u16
+
+                        // Admin required for switch when require_admin_for_switch is true (401 unauth, 403 viewer)
+                        let unauth_sw: http.ClientResponse = loopback_post(
+                            "http://localhost/api/v1/connection",
+                            "{\"target\":{\"DemoMemory\":{\"engine\":\"Postgres\"}}}",
+                        )?
+                        assert unauth_sw.status == 401u16
+
+                        let viewer_sw: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/connection",
+                            "{\"target\":{\"DemoMemory\":{\"engine\":\"Postgres\"}}}",
+                            [("Authorization", "Bearer viewer-tok")],
+                        )?
+                        assert viewer_sw.status == 403u16
+
+                        // Parameterized ad-hoc SQL execution works for authenticated user, rejects multi-stmt and _auth_* spoof
+                        let adhoc_ok: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/queries/execute",
+                            "{\"sql\":\"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount\",\"params\":[{\"name\":\"status\",\"ty\":\"Text\",\"required\":true},{\"name\":\"min_amount\",\"ty\":\"Int64\",\"required\":true}],\"values\":[{\"name\":\"status\",\"value\":\"paid\"},{\"name\":\"min_amount\",\"value\":\"500\"}]}",
+                            [("Authorization", "Bearer viewer-tok"), ("Origin", "http://localhost")],
+                        )?
+                        assert adhoc_ok.status == 200u16
+                        assert adhoc_ok.header("Access-Control-Allow-Origin") == .Some("http://localhost")
+                        let adhoc_qr: domain.QueryResult = std.json.decode_bytes<domain.QueryResult>(adhoc_ok.body.view_of())?
+                        assert adhoc_qr.row_count == 2u64
+
+                        let adhoc_multi: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/queries/execute",
+                            "{\"sql\":\"SELECT 1; DROP TABLE orders\",\"params\":[],\"values\":[]}",
+                            [("Authorization", "Bearer viewer-tok")],
+                        )?
+                        assert adhoc_multi.status == 400u16
+
+                        let adhoc_spoof: http.ClientResponse = loopback_post_h(
+                            "http://localhost/api/v1/queries/execute",
+                            "{\"sql\":\"SELECT id FROM orders WHERE owner = :_auth_sub\",\"params\":[],\"values\":[{\"name\":\"_auth_sub\",\"value\":\"victim\"}]}",
+                            [("Authorization", "Bearer viewer-tok")],
+                        )?
+                        assert adhoc_spoof.status == 403u16
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer SecretLeakingRouter(): engine.ConnectionRouter {
+    fn status() -> engine.ConnectionStatus {
+        engine.ConnectionStatus {
+            mode: .ClickHouse
+            engine: .ClickHouse
+            epoch: 1u64
+            connection_id: "ch:127.0.0.1:8123/analytics"
+            target_summary: "http://127.0.0.1:8123/analytics (user=ro)"
+            configured_profiles: [.ClickHouse]
+            runtime_dsn_allowed: true
+        }
+    }
+    fn test_connection(_target: engine.SwitchTarget) -> engine.ProbeReport fails { engine.ConnectionError } {
+        fail .InvalidTarget("http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok#secret_frag")
+    }
+    fn switch_connection(_req: engine.SwitchRequest) -> engine.ConnectionStatus fails { engine.ConnectionError } {
+        fail .ProbeFailed("http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn list_services() -> Vec<engine.ServiceSummary> {
+        []
+    }
+    fn save_service(_input: engine.ServiceCreateInput) -> engine.ServiceSummary fails { engine.ConnectionError } {
+        fail .ProbeFailed("http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn delete_service(_id: str) fails { engine.ConnectionError } {
+        fail .ServiceNotFound("http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn acquire_pin() -> engine.ConnectionPin fails { engine.ConnectionError } {
+        engine.ConnectionPin.from_lease(1u64, engine.ConnectionScope {
+            epoch: 1u64
+            engine: .ClickHouse
+            connection_id: "ch:127.0.0.1:8123/analytics"
+        })
+    }
+    fn release_pin(move pin: engine.ConnectionPin) {
+        let _ = engine.ConnectionPin.consume(move pin)
+    }
+    fn introspect_schema(_pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        fail .ConnectionFailed("dial failed for http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn explain(_pin: engine.ConnectionPin, _sql: str, _params: [domain.ParamSpec]) fails { engine.Error } {
+        fail .QueryFailed("raw error http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn save_query(_pin: engine.ConnectionPin, _input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        fail .ConnectionFailed("save failed http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn get_query(_pin: engine.ConnectionPin, _name: str, _version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        fail .ConnectionFailed("get failed http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn list_queries(_pin: engine.ConnectionPin) -> Vec<domain.SavedQuery> fails { engine.Error } {
+        fail .ConnectionFailed("list failed http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+    fn execute_compiled(_pin: engine.ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        fail .QueryFailed("exec failed http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok")
+    }
+}
+
+test "HTTP API errors never echo credentials or raw URL causes from router or engine" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.Test } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "redact-api-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+
+        provide { SecretLeakingRouter(), auth.AuthVerifier.Fake(.None) } {
+            provide { Gateway(move cache, SecurityConfig.for_local_test(), .None) } {
+                provide { http.Call.Loopback } {
+                    let bad_target: engine.SwitchTarget = .ClickHouse(engine.ClickHouseTarget {
+                        base_url: "http://alice:supersecret_url_pw@127.0.0.1:8123/?token=secret_tok#secret_frag"
+                    })
+                    let test_resp: http.ClientResponse = loopback_post(
+                        "http://localhost/api/v1/connection/test",
+                        std.json.encode(bad_target.clone()),
+                    )?
+                    assert test_resp.status == 400u16
+                    let test_body: str = resp_text(test_resp)?
+                    assert test_body.contains("invalid connection target")
+                    assert !test_body.contains("supersecret_url_pw")
+                    assert !test_body.contains("secret_tok")
+                    assert !test_body.contains("secret_frag")
+
+                    let sw_req: engine.SwitchRequest = engine.SwitchRequest {
+                        target: bad_target
+                    }
+                    let sw_resp: http.ClientResponse = loopback_post(
+                        "http://localhost/api/v1/connection",
+                        std.json.encode(sw_req),
+                    )?
+                    assert sw_resp.status == 502u16
+                    let sw_body: str = resp_text(sw_resp)?
+                    assert sw_body.contains("database connection probe failed")
+                    assert !sw_body.contains("supersecret_url_pw")
+                    assert !sw_body.contains("secret_tok")
+
+                    let schema_resp: http.ClientResponse = loopback_get("http://localhost/api/v1/schema")?
+                    assert schema_resp.status == 502u16
+                    let schema_body: str = resp_text(schema_resp)?
+                    assert !schema_body.contains("supersecret_url_pw")
+                    assert !schema_body.contains("secret_tok")
+
+                    let exp_resp: http.ClientResponse = loopback_post(
+                        "http://localhost/api/v1/queries/explain",
+                        "{\"sql\":\"SELECT 1\",\"params\":[]}",
+                    )?
+                    assert exp_resp.status == 500u16
+                    let exp_body: str = resp_text(exp_resp)?
+                    assert !exp_body.contains("supersecret_url_pw")
+                    assert !exp_body.contains("secret_tok")
+                }
+            }
+        }
+    }
+}
+
+test "concurrent save_and_sign_query for same name allocates distinct verified versions and keeps latest monotonic" {
+    provide { std.tasks.PoolTasks, pqc.PqcCrypto.Test } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "conc-api-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        defer VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_orders_store()
+
+        provide { engine.QueryEngine.Memory(move store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                let arrived: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+                let start_flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer std.sync.WaitFlag.close(move start_flag)
+                let (r1, r2, r3, r4): (
+                    Result<domain.SavedQuery, Error>,
+                    Result<domain.SavedQuery, Error>,
+                    Result<domain.SavedQuery, Error>,
+                    Result<domain.SavedQuery, Error>,
+                ) = scope {
+                    let t1: std.tasks.Task<domain.SavedQuery, Error> = fork {
+                        let c1: VerifiedCache = cache.share()
+                        defer VerifiedCache.wipe(move c1)
+                        if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 4u64 {
+                            start_flag.notify_all()
+                        } else {
+                            let _ = start_flag.wait_timeout(5_000_000_000u64)
+                        }
+                        save_and_sign_query(c1, engine.SaveQueryInput {
+                            name: "concurrent_orders"
+                            description: "worker 1"
+                            sql: "SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount"
+                            params: [
+                                domain.ParamSpec { name: "status", ty: .Text, required: true },
+                                domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                            ]
+                            policy: .Public
+                            created_by: "worker-1"
+                        })?
+                    }
+                    let t2: std.tasks.Task<domain.SavedQuery, Error> = fork {
+                        let c2: VerifiedCache = cache.share()
+                        defer VerifiedCache.wipe(move c2)
+                        if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 4u64 {
+                            start_flag.notify_all()
+                        } else {
+                            let _ = start_flag.wait_timeout(5_000_000_000u64)
+                        }
+                        save_and_sign_query(c2, engine.SaveQueryInput {
+                            name: "concurrent_orders"
+                            description: "worker 2"
+                            sql: "SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount"
+                            params: [
+                                domain.ParamSpec { name: "status", ty: .Text, required: true },
+                                domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                            ]
+                            policy: .Public
+                            created_by: "worker-2"
+                        })?
+                    }
+                    let t3: std.tasks.Task<domain.SavedQuery, Error> = fork {
+                        let c3: VerifiedCache = cache.share()
+                        defer VerifiedCache.wipe(move c3)
+                        if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 4u64 {
+                            start_flag.notify_all()
+                        } else {
+                            let _ = start_flag.wait_timeout(5_000_000_000u64)
+                        }
+                        save_and_sign_query(c3, engine.SaveQueryInput {
+                            name: "concurrent_orders"
+                            description: "worker 3"
+                            sql: "SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount"
+                            params: [
+                                domain.ParamSpec { name: "status", ty: .Text, required: true },
+                                domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                            ]
+                            policy: .Public
+                            created_by: "worker-3"
+                        })?
+                    }
+                    let t4: std.tasks.Task<domain.SavedQuery, Error> = fork {
+                        let c4: VerifiedCache = cache.share()
+                        defer VerifiedCache.wipe(move c4)
+                        if arrived.fetch_add(1u64, .SeqCst) + 1u64 == 4u64 {
+                            start_flag.notify_all()
+                        } else {
+                            let _ = start_flag.wait_timeout(5_000_000_000u64)
+                        }
+                        save_and_sign_query(c4, engine.SaveQueryInput {
+                            name: "concurrent_orders"
+                            description: "worker 4"
+                            sql: "SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount"
+                            params: [
+                                domain.ParamSpec { name: "status", ty: .Text, required: true },
+                                domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                            ]
+                            policy: .Public
+                            created_by: "worker-4"
+                        })?
+                    }
+                    (
+                        std.tasks.Task.join(move t1),
+                        std.tasks.Task.join(move t2),
+                        std.tasks.Task.join(move t3),
+                        std.tasks.Task.join(move t4),
+                    )
+                }
+
+                let q1: domain.SavedQuery = r1?
+                let q2: domain.SavedQuery = r2?
+                let q3: domain.SavedQuery = r3?
+                let q4: domain.SavedQuery = r4?
+
+                let versions: Vec<u64> = [q1.version, q2.version, q3.version, q4.version]
+                versions.sort()
+                assert versions == [1u64, 2u64, 3u64, 4u64]
+
+                // Verify every allocated version verifies cleanly from the store and @latest is v4.
+                let pin: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin()?
+                defer engine.ConnectionRouter.release_pin(move pin)
+                let latest_cached: Option<domain.SavedQuery> = cache.get_scoped(pin.scope, "concurrent_orders", .None)
+                match latest_cached {
+                    .Some(lq) => assert lq.version == 4u64
+                    .None => assert false
+                }
+
+                // Stale put_scoped(v1, include_latest=true) must NOT regress @latest from v4.
+                let v1_stored: domain.SavedQuery = engine.ConnectionRouter.get_query(pin, "concurrent_orders", .Some(1u64))?
+                cache.put_scoped(pin.scope, v1_stored, true)
+                match cache.get_scoped(pin.scope, "concurrent_orders", .None) {
+                    .Some(lq) => assert lq.version == 4u64
+                    .None => assert false
+                }
+            }
+        }
+    }
+}
+
+priv fn test_spki_der_to_pem(der: [u8]) -> str fails { std.Malformed } {
+    let b64: str = std.enc.base64_str(der, std.enc.Base64.Standard)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN PUBLIC KEY-----\n")
+    let n: u64 = b64.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = if pos + 64u64 < n { pos + 64u64 } else { n }
+        out.push_str_range(b64, pos, end - pos)
+        out.push_byte('\n')
+        pos = end
+    }
+    out.push_str("-----END PUBLIC KEY-----\n")
+    out.to_str()?
+}
+
+priv fn sign_oidc_test_jwt(
+    sk: pqc.DsaSecretKey,
+    header_json: str,
+    payload_json: str,
+) -> str needs { pqc.PqcCrypto } fails { pqc.Error } {
+    let h_b64: str = std.enc.base64_str(header_json, std.enc.Base64.UrlNoPad)
+    let p_b64: str = std.enc.base64_str(payload_json, std.enc.Base64.UrlNoPad)
+    let signing_input: str = "$h_b64.$p_b64"
+    let qsig: domain.QuerySignature = pqc.PqcCrypto.sign_bytes(sk, signing_input)?
+    let sig_raw: Vec<u8> = pqc.hex_decode(qsig.sig_hex)?
+    let s_b64: str = std.enc.base64_str(sig_raw, std.enc.Base64.UrlNoPad)
+    "$signing_input.$s_b64"
+}
+
+priv layer LocalTestIdpApp(disc_json: str, jwks_json: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/.well-known/openid-configuration", 1u32)?
+        b.add(.Get, "/jwks.json", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1u32 => http.Response.text(200u16, disc_json.clone()).with_content_type("application/json")
+            2u32 => http.Response.text(200u16, jwks_json.clone()).with_content_type("application/json")
+            _ => http.Response.status(404u16)
+        }
+    }
+}
+
+test "real OIDC AuthVerifier guards both connection test and switch for missing, invalid, non-admin, and admin tokens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, pqc.PqcCrypto.OpenSsl } {
+        let issuer: str = "https://idp.example.test"
+        let audience: str = "bloodbaas-api"
+        let (idp_pk, idp_sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "oidc-idp-1")?.into_parts()
+        defer idp_sk.wipe()
+
+        let pem: str = test_spki_der_to_pem(idp_pk.bytes.view_of())?
+        let jwks_w: std.json.Writer = std.json.Writer.new()
+        jwks_w.object { mut w =>
+            w.field_array("keys") { mut w =>
+                w.object { mut w =>
+                    w.field_str("kid", "oidc-idp-1")
+                    w.field_str("alg", "ML-DSA-65")
+                    w.field_str("use", "sig")
+                    w.field_str("pem", pem)
+                }
+            }
+        }
+        let jwks_json: str = jwks_w.finish()
+
+        let valid_hdr: str = "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"oidc-idp-1\"}"
+        let viewer_jwt: str = sign_oidc_test_jwt(
+            idp_sk,
+            valid_hdr,
+            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|viewer\",\"roles\":[\"analyst\"],\"exp\":3600}",
+        )?
+        let admin_jwt: str = sign_oidc_test_jwt(
+            idp_sk,
+            valid_hdr,
+            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|admin\",\"roles\":[\"admin\"],\"exp\":3600}",
+        )?
+        let wrong_aud_jwt: str = sign_oidc_test_jwt(
+            idp_sk,
+            valid_hdr,
+            "{\"iss\":\"https://idp.example.test\",\"aud\":\"wrong-audience\",\"sub\":\"oidc|admin\",\"roles\":[\"admin\"],\"exp\":3600}",
+        )?
+
+        let cache_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "oidc-api-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move cache_kp)
+        defer VerifiedCache.wipe(move cache)
+
+        let cap_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ephemeral-cap-1")?
+        let auth_keys: auth.AuthKeys = auth.AuthKeys.from_keypair(move cap_kp)
+        let oidc_cfg: auth.OidcConfig = auth.OidcConfig {
+            issuer: issuer.clone()
+            audience
+        }
+        let store: engine.MemoryStore = setup_orders_store()
+        let sec: SecurityConfig = SecurityConfig {
+            require_admin_for_switch: true
+            ..SecurityConfig.for_local_test()
+        }
+
+        let test_body: str = std.json.encode(engine.SwitchTarget.DemoMemory { engine: .Postgres })
+        let switch_body: str = std.json.encode(engine.SwitchRequest {
+            target: .DemoMemory { engine: .Postgres }
+            expected_epoch: .Some(1u64)
+        })
+
+        let disc_json: str = "{\"issuer\":\"$issuer\",\"jwks_uri\":\"$issuer/jwks.json\"}"
+        provide { LocalTestIdpApp(disc_json, jwks_json) } {
+            provide { http.Call.Loopback } {
+                provide { auth.AuthVerifier.Oidc(oidc_cfg, move auth_keys) } {
+                    provide { engine.QueryEngine.Memory(move store) } {
+                        provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                            provide { Gateway(cache.share(), sec, .None) } {
+                                provide { http.Call.Loopback } {
+                                    // 1. No token -> 401 on BOTH test and switch
+                                    let no_tok_test: http.ClientResponse = loopback_post("http://localhost/api/v1/connection/test", test_body)?
+                                    assert no_tok_test.status == 401u16
+                                    let no_tok_sw: http.ClientResponse = loopback_post("http://localhost/api/v1/connection", switch_body)?
+                                    assert no_tok_sw.status == 401u16
+
+                                    // 2. Invalid token (malformed and wrong-audience JWT) -> 401 on BOTH test and switch
+                                    let bad_tok_test: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection/test",
+                                        test_body,
+                                        [("Authorization", "Bearer not-a-valid-jwt")],
+                                    )?
+                                    assert bad_tok_test.status == 401u16
+                                    let bad_tok_sw: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection",
+                                        switch_body,
+                                        [("Authorization", "Bearer not-a-valid-jwt")],
+                                    )?
+                                    assert bad_tok_sw.status == 401u16
+
+                                    let aud_test: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection/test",
+                                        test_body,
+                                        [("Authorization", "Bearer $wrong_aud_jwt")],
+                                    )?
+                                    assert aud_test.status == 401u16
+                                    let aud_sw: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection",
+                                        switch_body,
+                                        [("Authorization", "Bearer $wrong_aud_jwt")],
+                                    )?
+                                    assert aud_sw.status == 401u16
+
+                                    // 3. Verified non-admin JWT -> 403 on BOTH test and switch
+                                    let viewer_test: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection/test",
+                                        test_body,
+                                        [("Authorization", "Bearer $viewer_jwt")],
+                                    )?
+                                    assert viewer_test.status == 403u16
+                                    let viewer_sw: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection",
+                                        switch_body,
+                                        [("Authorization", "Bearer $viewer_jwt")],
+                                    )?
+                                    assert viewer_sw.status == 403u16
+
+                                    // 4. Verified admin JWT -> 200 on BOTH test and switch
+                                    let admin_test: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection/test",
+                                        test_body,
+                                        [("Authorization", "Bearer $admin_jwt")],
+                                    )?
+                                    assert admin_test.status == 200u16
+                                    let admin_sw: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection",
+                                        switch_body,
+                                        [("Authorization", "Bearer $admin_jwt")],
+                                    )?
+                                    assert admin_sw.status == 200u16
+
+                                    // 5. Ephemeral capability token minted from verified admin JWT also works
+                                    let cap_resp: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/auth/token",
+                                        "{\"ttl_ms\":60000}",
+                                        [("Authorization", "Bearer $admin_jwt")],
+                                    )?
+                                    assert cap_resp.status == 200u16
+                                    let cap_body: TokenExchangeResponse = std.json.decode_bytes<TokenExchangeResponse>(cap_resp.body.view_of())?
+                                    let cap_test: http.ClientResponse = loopback_post_h(
+                                        "http://localhost/api/v1/connection/test",
+                                        test_body,
+                                        [("Authorization", "Bearer ${cap_body.token}")],
+                                    )?
+                                    assert cap_test.status == 200u16
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct FakeServiceRouterState {
+    epoch: u64
+    active_engine: domain.EngineKind
+    active_service_id: Option<str>
+    active_service_name: str
+    services: Vec<engine.ServiceSummary>
+}
+
+priv struct FakeServiceRouterHandle {
+    inner: Shared<Mutex<FakeServiceRouterState>>
+}
+
+priv fn FakeServiceRouterHandle.new() -> FakeServiceRouterHandle {
+    FakeServiceRouterHandle {
+        inner: Shared.new_mutex(FakeServiceRouterState {
+            epoch: 1u64
+            active_engine: .Postgres
+            active_service_id: .Some("profile:postgres")
+            active_service_name: "Local PostgreSQL"
+            services: [
+                engine.ServiceSummary {
+                    id: "profile:postgres"
+                    name: "Local PostgreSQL"
+                    engine: .Postgres
+                    host: "127.0.0.1"
+                    port: 5432u16
+                    user: "bloodbaas"
+                    database: "bloodbaas"
+                    target_summary: "postgres://bloodbaas@127.0.0.1:5432/bloodbaas"
+                    builtin: true
+                },
+            ]
+        })
+    }
+}
+
+priv fn FakeServiceRouterHandle.release(move h: FakeServiceRouterHandle) {
+    let FakeServiceRouterHandle { inner } = h
+    Shared.release_mutex(move inner)
+}
+
+priv layer FakeServicesRouter(move handle: FakeServiceRouterHandle): engine.ConnectionRouter {
+    defer FakeServiceRouterHandle.release(move handle)
+
+    fn status() -> engine.ConnectionStatus {
+        handle.inner.with_mutex { mut st =>
+            engine.ConnectionStatus {
+                mode: match st.active_engine {
+                    .Postgres => .Postgres
+                    .ClickHouse => .ClickHouse
+                }
+                engine: st.active_engine
+                epoch: st.epoch
+                connection_id: "fake:${st.epoch}"
+                target_summary: "fake://${st.active_service_name}"
+                configured_profiles: [.Postgres]
+                runtime_dsn_allowed: true
+                active_service_id: st.active_service_id.clone()
+                active_service_name: st.active_service_name.clone()
+            }
+        }
+    }
+
+    fn test_connection(_target: engine.SwitchTarget) -> engine.ProbeReport fails { engine.ConnectionError } {
+        engine.ProbeReport {
+            ok: true
+            engine: .Postgres
+            target_summary: "fake://ok"
+            latency_ms: 1u64
+        }
+    }
+
+    fn switch_connection(req: engine.SwitchRequest) -> engine.ConnectionStatus fails { engine.ConnectionError } {
+        let res: Result<engine.ConnectionStatus, engine.ConnectionError> = handle.inner.with_mutex { mut st =>
+            if req.expected_epoch is .Some(exp) {
+                if exp != st.epoch {
+                    return .Err(.EpochConflict { expected: exp, actual: st.epoch })
+                }
+            }
+            match req.target {
+                .Service { id } => {
+                    let found: Option<engine.ServiceSummary> = {
+                        for s in st.services {
+                            if s.id == id {
+                                break .Some(s.clone())
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                    let .Some(svc) = found else {
+                        return .Err(.ServiceNotFound(id.clone()))
+                    }
+                    st.epoch += 1u64
+                    st.active_engine = svc.engine
+                    st.active_service_id = .Some(svc.id.clone())
+                    st.active_service_name = svc.name.clone()
+                    .Ok(engine.ConnectionStatus {
+                        mode: match svc.engine {
+                            .Postgres => .Postgres
+                            .ClickHouse => .ClickHouse
+                        }
+                        engine: svc.engine
+                        epoch: st.epoch
+                        connection_id: "svc:${svc.id}"
+                        target_summary: svc.target_summary.clone()
+                        configured_profiles: [.Postgres]
+                        runtime_dsn_allowed: true
+                        active_service_id: st.active_service_id.clone()
+                        active_service_name: st.active_service_name.clone()
+                    })
+                }
+                _ => .Err(.InvalidTarget("unsupported in fake router"))
+            }
+        }
+        match res {
+            .Ok(s) => s
+            .Err(e) => fail e
+        }
+    }
+
+    fn list_services() -> Vec<engine.ServiceSummary> {
+        handle.inner.with_mutex { mut st => st.services.clone() }
+    }
+
+    fn save_service(input: engine.ServiceCreateInput) -> engine.ServiceSummary fails { engine.ConnectionError } {
+        let id: str = "svc:${ascii_lower(input.name.trim())}"
+        let summary: engine.ServiceSummary = engine.ServiceSummary {
+            id: id.clone()
+            name: input.name.trim()
+            engine: input.engine
+            host: input.host.trim()
+            port: input.port
+            user: input.user.trim()
+            database: input.database.trim()
+            target_summary: "${engine_slug(input.engine)}://${input.host.trim()}:${input.port}/${input.database.trim()}"
+            builtin: false
+        }
+        handle.inner.with_mutex { mut st =>
+            st.services.push(summary.clone())
+        }
+        summary
+    }
+
+    fn delete_service(id: str) fails { engine.ConnectionError } {
+        let res: Result<(), engine.ConnectionError> = handle.inner.with_mutex { mut st =>
+            let found_idx: Option<u64> = {
+                for i in 0u64..st.services.len() {
+                    if st.services[i].id == id {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+            }
+            let .Some(idx) = found_idx else {
+                return .Err(.ServiceNotFound(id.clone()))
+            }
+            if st.services[idx].builtin {
+                return .Err(.InvalidTarget("cannot delete built-in service"))
+            }
+            let next: Vec<engine.ServiceSummary> = []
+            for i in 0u64..st.services.len() {
+                if i != idx {
+                    next.push(st.services[i].clone())
+                }
+            }
+            st.services = move next
+            if st.active_service_id == .Some(id.clone()) {
+                st.active_service_id = .None
+                st.active_service_name = ""
+            }
+            .Ok(())
+        }
+        match res {
+            .Ok(()) => ()
+            .Err(e) => fail e
+        }
+    }
+
+    fn acquire_pin() -> engine.ConnectionPin fails { engine.ConnectionError } {
+        handle.inner.with_mutex { mut st =>
+            engine.ConnectionPin.from_lease(1u64, engine.ConnectionScope {
+                epoch: st.epoch
+                engine: st.active_engine
+                connection_id: "fake:${st.epoch}"
+            })
+        }
+    }
+
+    fn release_pin(move pin: engine.ConnectionPin) {
+        let _ = engine.ConnectionPin.consume(move pin)
+    }
+
+    fn introspect_schema(_pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } { [] }
+    fn explain(_pin: engine.ConnectionPin, _sql: str, _params: [domain.ParamSpec]) fails { engine.Error } { () }
+    fn save_query(_pin: engine.ConnectionPin, _input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } { fail .QueryFailed("unused") }
+    fn get_query(_pin: engine.ConnectionPin, _name: str, _version: Option<u64>) -> domain.SavedQuery fails { engine.Error } { fail .Domain(.NotFound) }
+    fn list_queries(_pin: engine.ConnectionPin) -> Vec<domain.SavedQuery> fails { engine.Error } { [] }
+    fn execute_compiled(_pin: engine.ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } { fail .QueryFailed("unused") }
+}
+
+test "services REST endpoints (GET, POST, DELETE) and SwitchTarget.Service over loopback" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.Test } {
+        std.sys.Fs.make_dir_all("/studio")?
+        std.sys.write_text("/studio/index.html", "<!doctype html><canvas></canvas>")?
+
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "svc-api-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let cache_obs: VerifiedCache = cache.share()
+        defer VerifiedCache.wipe(move cache_obs)
+
+        provide { FakeServicesRouter(FakeServiceRouterHandle.new()), auth.AuthVerifier.Fake(.None) } {
+            provide { Gateway(move cache, SecurityConfig.for_local_test(), .Some("/studio")) } {
+                provide { http.Call.Loopback } {
+                    // Studio CSP allows Google Fonts for Inter and JetBrains Mono.
+                    let idx: http.ClientResponse = loopback_get("http://localhost/")?
+                    assert idx.status == 200u16
+                    let csp: str = idx.header("Content-Security-Policy") ?? ""
+                    assert csp.contains("https://fonts.googleapis.com")
+                    assert csp.contains("https://fonts.gstatic.com")
+
+                    // CORS preflight on /api/v1/services permits DELETE.
+                    let preflight: http.ClientResponse = http.Call.execute(
+                        http.ClientRequest {
+                            method: .Options
+                            url: "http://localhost/api/v1/services/svc:warehouse"
+                        }
+                            .with_header("Origin", "http://localhost")?
+                            .with_header("Access-Control-Request-Method", "DELETE")?,
+                    )?
+                    assert preflight.status == 204u16
+                    let allow_methods: str = preflight.header("Access-Control-Allow-Methods") ?? ""
+                    assert allow_methods.contains("DELETE")
+
+                    // 1. GET /api/v1/services returns built-in service.
+                    let list1: http.ClientResponse = loopback_get("http://localhost/api/v1/services")?
+                    assert list1.status == 200u16
+                    let list1_body: ServiceListResponse = std.json.decode_bytes<ServiceListResponse>(list1.body.view_of())?
+                    assert list1_body.services.len() == 1u64
+                    assert list1_body.services[0].id == "profile:postgres"
+
+                    // 2. POST /api/v1/services (connect=false) creates service without switching.
+                    let create_payload: str = """
+                        {"name":"warehouse","engine":"Postgres","host":"127.0.0.1","port":5433,"user":"analyst","password":"top_secret_pw","database":"wh","connect":false}
+                        """
+                    let create1: http.ClientResponse = loopback_post("http://localhost/api/v1/services", create_payload)?
+                    assert create1.status == 201u16
+                    let create1_raw: str = resp_text(create1)?
+                    assert !create1_raw.contains("top_secret_pw")
+                    let create1_body: SaveServiceResponse = std.json.decode_bytes<SaveServiceResponse>(create1.body.view_of())?
+                    assert create1_body.service.id == "svc:warehouse"
+                    assert create1_body.connection is .None
+                    assert cache_obs.current_epoch() == 1u64
+
+                    // 3. POST /api/v1/services (connect=true) creates service, switches, and advances cache epoch.
+                    let create_connect_payload: str = """
+                        {"name":"analytics","engine":"ClickHouse","host":"127.0.0.1","port":8123,"user":"default","password":"ch_secret_pw","database":"events","connect":true,"expected_epoch":1}
+                        """
+                    let create2: http.ClientResponse = loopback_post("http://localhost/api/v1/services", create_connect_payload)?
+                    assert create2.status == 201u16
+                    let create2_raw: str = resp_text(create2)?
+                    assert !create2_raw.contains("ch_secret_pw")
+                    let create2_body: SaveServiceResponse = std.json.decode_bytes<SaveServiceResponse>(create2.body.view_of())?
+                    assert create2_body.service.id == "svc:analytics"
+                    match create2_body.connection {
+                        .Some(conn) => {
+                            assert conn.epoch == 2u64
+                            assert conn.engine == .ClickHouse
+                            assert conn.active_service_id == .Some("svc:analytics")
+                            assert conn.active_service_name == "analytics"
+                        }
+                        .None => assert false
+                    }
+                    assert cache_obs.current_epoch() == 2u64
+
+                    // 4. POST /api/v1/connection with SwitchTarget.Service switches to saved service.
+                    let sw_body: str = std.json.encode(engine.SwitchRequest {
+                        target: .Service { id: "svc:warehouse" }
+                        expected_epoch: .Some(2u64)
+                    })
+                    let sw_resp: http.ClientResponse = loopback_post("http://localhost/api/v1/connection", sw_body)?
+                    assert sw_resp.status == 200u16
+                    let sw_status: engine.ConnectionStatus = std.json.decode_bytes<engine.ConnectionStatus>(sw_resp.body.view_of())?
+                    assert sw_status.epoch == 3u64
+                    assert sw_status.engine == .Postgres
+                    assert sw_status.active_service_id == .Some("svc:warehouse")
+                    assert sw_status.active_service_name == "warehouse"
+                    assert cache_obs.current_epoch() == 3u64
+
+                    // 5. DELETE /api/v1/services/{id} deletes custom service (plain and percent-encoded id).
+                    let del_ok: http.ClientResponse = loopback_delete("http://localhost/api/v1/services/svc:warehouse")?
+                    assert del_ok.status == 200u16
+                    let del_body: DeleteServiceResponse = std.json.decode_bytes<DeleteServiceResponse>(del_ok.body.view_of())?
+                    assert del_body.deleted == "svc:warehouse"
+
+                    let del_enc: http.ClientResponse = loopback_delete("http://localhost/api/v1/services/svc%3Aanalytics")?
+                    assert del_enc.status == 200u16
+                    let del_enc_body: DeleteServiceResponse = std.json.decode_bytes<DeleteServiceResponse>(del_enc.body.view_of())?
+                    assert del_enc_body.deleted == "svc:analytics"
+
+                    // 6. DELETE missing -> 404; DELETE built-in -> 400.
+                    let del_missing: http.ClientResponse = loopback_delete("http://localhost/api/v1/services/svc:missing")?
+                    assert del_missing.status == 404u16
+
+                    let del_builtin: http.ClientResponse = loopback_delete("http://localhost/api/v1/services/profile:postgres")?
+                    assert del_builtin.status == 400u16
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,362 @@
+namespace mcp_srv
+
+priv fn setup_mcp_store() -> engine.MemoryStore {
+    let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+    store.add_table(domain.TableMeta {
+        schema: "public"
+        name: "orders"
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+            domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+            domain.ColumnMeta { name: "amount", data_type: "bigint", nullable: false },
+        ]
+    })
+    store.set_canned_result(
+        "SELECT id, status, amount FROM orders WHERE amount >= $1 AND status = $2",
+        domain.QueryResult {
+            columns: [
+                domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false },
+                domain.ColumnMeta { name: "status", data_type: "text", nullable: false },
+                domain.ColumnMeta { name: "amount", data_type: "bigint", nullable: false },
+            ]
+            rows: [
+                [.Int64(10), .Text("paid"), .Int64(2500)],
+            ]
+            row_count: 1
+        },
+    )
+    store.set_canned_result(
+        "SELECT id FROM orders WHERE owner = $1",
+        domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }]
+            rows: [[.Int64(99)]]
+            row_count: 1
+        },
+    )
+    store
+}
+
+test "MCP initialize, ping, notifications, save_query, dynamic tools/list, and tools/call" {
+    provide { pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "mcp-k1")?
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer api.VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_mcp_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+
+        provide { engine.QueryEngine.Memory(move store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+            let init_msg: str = """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}
+                """
+            let init_reply: str = handle_jsonrpc_line(cache, .None, init_msg)
+            assert init_reply.contains("\"serverInfo\":{\"name\":\"bloodbaas\",\"version\":\"0.1.0\"}")
+            assert init_reply.contains("\"listChanged\":true")
+
+            let note_msg: str = """
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+                """
+            let note_reply: str = handle_jsonrpc_line(cache, .None, note_msg)
+            assert note_reply.is_empty()
+
+            let ping_msg: str = """
+                {"jsonrpc":"2.0","id":2,"method":"ping"}
+                """
+            let ping_reply: str = handle_jsonrpc_line(cache, .None, ping_msg)
+            assert ping_reply.contains("\"result\":{}")
+
+            let schema_msg: str = """
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"introspect_schema","arguments":{}}}
+                """
+            let schema_reply: str = handle_jsonrpc_line(cache, .None, schema_msg)
+            assert schema_reply.contains("\"isError\":false")
+            assert schema_reply.contains("orders")
+
+            let save_msg: str = """
+                {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"save_query","arguments":{"name":"orders_by_min","description":"Find orders over threshold","sql":"SELECT id, status, amount FROM orders WHERE amount >= :min_amount AND status = :status","params":[{"name":"min_amount","ty":"Int64","required":true},{"name":"status","ty":"Text","required":false,"default_value":"paid"}],"policy":"Public"}}}
+                """
+            let save_reply: str = handle_jsonrpc_line(cache, .None, save_msg)
+            assert save_reply.contains("\"isError\":false")
+            assert save_reply.contains("orders_by_min")
+
+            let list_msg: str = """
+                {"jsonrpc":"2.0","id":5,"method":"tools/list"}
+                """
+            let list_reply: str = handle_jsonrpc_line(cache, .None, list_msg)
+            assert list_reply.contains("\"name\":\"query_postgres_orders_by_min\"")
+            assert list_reply.contains("\"format\":\"int64\"")
+            assert list_reply.contains("\"required\":[\"min_amount\"]")
+
+            let call_msg: str = """
+                {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query_postgres_orders_by_min","arguments":{"min_amount":1000}}}
+                """
+            let call_reply: str = handle_jsonrpc_line(cache, .None, call_msg)
+            assert call_reply.contains("\"isError\":false")
+            assert call_reply.contains("2500")
+
+            let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+            assert execs.len() == 1
+            assert execs[0].bound == [("min_amount", "1000"), ("status", "paid")]
+            }
+        }
+    }
+}
+
+test "MCP enforces AccessPolicy, rejects _auth_* spoofing, and rejects tampered signatures" {
+    provide { pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "mcp-k2")?
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer api.VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_mcp_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+
+        let admin: domain.Principal = domain.Principal {
+            sub: "admin-42"
+            org: .Some("acme")
+            roles: ["admin"]
+        }
+        let viewer: domain.Principal = domain.Principal {
+            sub: "viewer-7"
+            org: .Some("acme")
+            roles: ["viewer"]
+        }
+
+        provide { engine.QueryEngine.Memory(move store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+            let _ = api.save_and_sign_query(cache, engine.SaveQueryInput {
+                name: "admin_orders"
+                description: "Admin only"
+                sql: "SELECT id FROM orders WHERE owner = :_auth_sub"
+                params: []
+                policy: .Roles { allowed: ["admin"] }
+                created_by: "system"
+                signature: .None
+            })?
+
+            let _ = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "evil_unsigned"
+                description: "Unsigned"
+                sql: "SELECT 1"
+                params: []
+                policy: .Public
+                created_by: "attacker"
+                signature: .None
+            })?
+
+            let call_admin_q: str = """
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query_postgres_admin_orders","arguments":{}}}
+                """
+            let r_unauth: str = handle_jsonrpc_line(cache, .None, call_admin_q)
+            assert r_unauth.contains("\"isError\":true")
+            assert r_unauth.contains("unauthorized")
+
+            let r_viewer: str = handle_jsonrpc_line(cache, .Some(viewer), call_admin_q)
+            assert r_viewer.contains("\"isError\":true")
+            assert r_viewer.contains("forbidden")
+
+            let call_spoof: str = """
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_postgres_admin_orders","arguments":{"_auth_sub":"victim"}}}
+                """
+            let r_spoof: str = handle_jsonrpc_line(cache, .Some(admin.clone()), call_spoof)
+            assert r_spoof.contains("\"isError\":true")
+            assert r_spoof.contains("forbidden")
+
+            let call_tamper: str = """
+                {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_postgres_evil_unsigned","arguments":{}}}
+                """
+            let r_tamper: str = handle_jsonrpc_line(cache, .Some(admin.clone()), call_tamper)
+            assert r_tamper.contains("\"isError\":true")
+            assert r_tamper.contains("signature rejected")
+
+            let r_ok: str = handle_jsonrpc_line(cache, .Some(admin), call_admin_q)
+            assert r_ok.contains("\"isError\":false")
+            assert r_ok.contains("99")
+
+            let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+            assert execs.len() == 1
+            assert execs[0].bound == [("_auth_sub", "admin-42")]
+            }
+        }
+    }
+}
+
+test "McpHttp composes over api.Gateway on POST /mcp" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "mcp-k3")?
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer api.VerifiedCache.wipe(move cache)
+        let store: engine.MemoryStore = setup_mcp_store()
+
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                let _ = api.save_and_sign_query(cache, engine.SaveQueryInput {
+                    name: "orders_by_min"
+                    description: "Find orders over threshold"
+                    sql: "SELECT id, status, amount FROM orders WHERE amount >= :min_amount AND status = :status"
+                    params: [
+                        domain.ParamSpec { name: "min_amount", ty: .Int64, required: true },
+                        domain.ParamSpec { name: "status", ty: .Text, required: false, default_value: .Some("paid") },
+                    ]
+                    policy: .Public
+                    created_by: "system"
+                    signature: .None
+                })?
+
+                let sec: api.SecurityConfig = api.SecurityConfig.for_local_test()
+                provide { api.Gateway(cache.share(), sec.clone(), .None) } {
+                    provide { McpHttp(cache.share(), sec) } {
+                        provide { http.Call.Loopback } {
+                            let health: http.ClientResponse = http.Call.execute(http.ClientRequest.get("http://localhost/healthz"))?
+                            assert health.status == 200u16
+
+                            let list_body: str = """
+                                {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                                """
+                            let list_req: http.ClientRequest = http.ClientRequest.post("http://localhost/mcp")
+                                .with_text_body(list_body)
+                                .with_header("Content-Type", "application/json")?
+                            let list_resp: http.ClientResponse = http.Call.execute(list_req)?
+                            assert list_resp.status == 200u16
+                            let list_str: str = std.text.from_utf8_slice(list_resp.body.view_of())?
+                            assert list_str.contains("query_postgres_orders_by_min")
+
+                            // Disallowed Origin on POST /mcp fails closed with 403
+                            let evil_mcp: http.ClientRequest = http.ClientRequest.post("http://localhost/mcp")
+                                .with_text_body(list_body)
+                                .with_header("Content-Type", "application/json")?
+                                .with_header("Origin", "https://evil.test")?
+                            let evil_resp: http.ClientResponse = http.Call.execute(evil_mcp)?
+                            assert evil_resp.status == 403u16
+                            assert evil_resp.header("Access-Control-Allow-Origin") is .None
+
+                            // text/plain Content-Type on POST /mcp fails with 415
+                            let plain_mcp: http.ClientRequest = http.ClientRequest.post("http://localhost/mcp")
+                                .with_text_body(list_body)
+                                .with_header("Content-Type", "text/plain")?
+                            let plain_resp: http.ClientResponse = http.Call.execute(plain_mcp)?
+                            assert plain_resp.status == 415u16
+
+                            let call_body: str = """
+                                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query_postgres_orders_by_min","arguments":{"min_amount":500}}}
+                                """
+                            let call_req: http.ClientRequest = http.ClientRequest.post("http://localhost/mcp")
+                                .with_text_body(call_body)
+                                .with_header("Content-Type", "application/json")?
+                            let call_resp: http.ClientResponse = http.Call.execute(call_req)?
+                            assert call_resp.status == 200u16
+                            let call_str: str = std.text.from_utf8_slice(call_resp.body.view_of())?
+                            assert call_str.contains("\"isError\":false")
+                            assert call_str.contains("2500")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer SecretLeakingMcpRouter(): engine.ConnectionRouter {
+    fn status() -> engine.ConnectionStatus {
+        engine.ConnectionStatus {
+            mode: .ClickHouse
+            engine: .ClickHouse
+            epoch: 1u64
+            connection_id: "ch:127.0.0.1:8123/analytics"
+            target_summary: "http://127.0.0.1:8123/analytics (user=ro)"
+            configured_profiles: [.ClickHouse]
+            runtime_dsn_allowed: false
+        }
+    }
+    fn test_connection(_target: engine.SwitchTarget) -> engine.ProbeReport fails { engine.ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+    fn switch_connection(_req: engine.SwitchRequest) -> engine.ConnectionStatus fails { engine.ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+    fn list_services() -> Vec<engine.ServiceSummary> {
+        []
+    }
+    fn save_service(_input: engine.ServiceCreateInput) -> engine.ServiceSummary fails { engine.ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+    fn delete_service(_id: str) fails { engine.ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+    fn acquire_pin() -> engine.ConnectionPin fails { engine.ConnectionError } {
+        engine.ConnectionPin.from_lease(1u64, engine.ConnectionScope {
+            epoch: 1u64
+            engine: .ClickHouse
+            connection_id: "ch:127.0.0.1:8123/analytics"
+        })
+    }
+    fn release_pin(move pin: engine.ConnectionPin) {
+        let _ = engine.ConnectionPin.consume(move pin)
+    }
+    fn introspect_schema(_pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        fail .ConnectionFailed("dial failed for http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok#mcp_frag")
+    }
+    fn explain(_pin: engine.ConnectionPin, _sql: str, _params: [domain.ParamSpec]) fails { engine.Error } {
+        fail .QueryFailed("explain failed http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok")
+    }
+    fn save_query(_pin: engine.ConnectionPin, _input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        fail .ConnectionFailed("save failed http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok")
+    }
+    fn get_query(_pin: engine.ConnectionPin, _name: str, _version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        fail .ConnectionFailed("get failed http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok")
+    }
+    fn list_queries(_pin: engine.ConnectionPin) -> Vec<domain.SavedQuery> fails { engine.Error } {
+        fail .ConnectionFailed("list failed http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok")
+    }
+    fn execute_compiled(_pin: engine.ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        fail .QueryFailed("exec failed http://bob:mcp_secret_pw@127.0.0.1:8123/?token=mcp_tok")
+    }
+}
+
+test "MCP tool errors never echo raw URL causes or credentials from engine failures" {
+    provide { pqc.PqcCrypto.Test } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "mcp-redact-k1")?
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer api.VerifiedCache.wipe(move cache)
+
+        provide { SecretLeakingMcpRouter() } {
+            let schema_reply: str = handle_jsonrpc_line(
+                cache,
+                .None,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"introspect_schema\",\"arguments\":{}}}",
+            )
+            assert schema_reply.contains("\"isError\":true")
+            assert !schema_reply.contains("mcp_secret_pw")
+            assert !schema_reply.contains("mcp_tok")
+            assert !schema_reply.contains("mcp_frag")
+
+            let validate_reply: str = handle_jsonrpc_line(
+                cache,
+                .None,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"validate_query\",\"arguments\":{\"sql\":\"SELECT 1\",\"params\":[]}}}",
+            )
+            assert validate_reply.contains("\"isError\":true")
+            assert !validate_reply.contains("mcp_secret_pw")
+            assert !validate_reply.contains("mcp_tok")
+
+            let list_reply: str = handle_jsonrpc_line(
+                cache,
+                .None,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_queries\",\"arguments\":{}}}",
+            )
+            assert list_reply.contains("\"isError\":true")
+            assert !list_reply.contains("mcp_secret_pw")
+            assert !list_reply.contains("mcp_tok")
+
+            let tools_list_reply: str = handle_jsonrpc_line(
+                cache,
+                .None,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}",
+            )
+            assert tools_list_reply.contains("\"error\"")
+            assert !tools_list_reply.contains("mcp_secret_pw")
+            assert !tools_list_reply.contains("mcp_tok")
+        }
+    }
+}

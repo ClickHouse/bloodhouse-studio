@@ -1,0 +1,378 @@
+namespace pqc
+
+priv fn sample_saved_query(sql: str) -> domain.SavedQuery {
+    domain.SavedQuery {
+        id: "q-001",
+        version: 1,
+        engine: .Postgres,
+        name: "active_users",
+        description: "List active users in tenant org",
+        sql: sql.clone(),
+        params: [
+            domain.ParamSpec { name: "limit", ty: .Int64, required: true, default_value: .None },
+        ],
+        policy: .Roles { allowed: ["analyst", "admin"] },
+        created_by: "oidc|alice",
+        updated_at_ms: 1_766_760_000_000,
+        signature: .None,
+    }
+}
+
+priv fn flip_first_hex_byte(hex: str) -> str fails { Error } {
+    let raw: Vec<u8> = hex_decode(hex)?
+    assert raw.len() > 0
+    raw[0] = raw[0] ^ 0x01u8
+    hex_encode(raw)
+}
+
+priv fn spki_der_to_pem(der: [u8]) -> Vec<u8> {
+    let b64: str = std.enc.base64_str(der, std.enc.Base64.Standard)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("-----BEGIN PUBLIC KEY-----\n")
+    let n: u64 = b64.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end: u64 = if pos + 64 < n { pos + 64 } else { n }
+        out.push_str_range(b64, pos, end - pos)
+        out.push_byte('\n')
+        pos = end
+    }
+    out.push_str("-----END PUBLIC KEY-----\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "openssl mlkem768 envelope roundtrip and tamper rejection" {
+    provide { PqcCrypto.OpenSsl } {
+        let (pk, sk) = PqcCrypto.generate_kem_keypair(.Level3, "kek-l3-01")?.into_parts()
+        defer sk.wipe()
+
+        assert pk.level == .Level3
+        assert pk.key_id == "kek-l3-01"
+        assert sk.level() == .Level3
+        assert sk.key_id() == "kek-l3-01"
+
+        let aad: str = "tenant:acme|secret:pg_primary"
+        let secret_dsn: str = "postgres://bloodbaas:supersecret@db.internal:5432/prod"
+        let env: domain.KeyEnvelope = PqcCrypto.seal_envelope(pk, aad, secret_dsn)?
+        assert env.alg == "ML-KEM-768+AES-256-GCM"
+        assert env.key_id == "kek-l3-01"
+
+        let plain: Vec<u8> = PqcCrypto.open_envelope(sk, aad, env)?
+        assert std.text.from_utf8(plain)? == secret_dsn
+
+        let wrong_aad_err: Error = (try PqcCrypto.open_envelope(sk, "tenant:evil|secret:pg_primary", env)).err() ?? .InvalidKey
+        assert wrong_aad_err == .DecryptFailed
+
+        let bad_ct_env: domain.KeyEnvelope = domain.KeyEnvelope {
+            ciphertext_hex: flip_first_hex_byte(env.ciphertext_hex)?,
+            ..env.clone()
+        }
+        let bad_ct_err: Error = (try PqcCrypto.open_envelope(sk, aad, bad_ct_env)).err() ?? .InvalidKey
+        assert bad_ct_err == .DecryptFailed
+
+        let bad_kem_env: domain.KeyEnvelope = domain.KeyEnvelope {
+            kem_ct_hex: flip_first_hex_byte(env.kem_ct_hex)?,
+            ..env
+        }
+        let bad_kem_err: Error = (try PqcCrypto.open_envelope(sk, aad, bad_kem_env)).err() ?? .InvalidKey
+        assert bad_kem_err == .DecryptFailed
+
+        let empty_env: domain.KeyEnvelope = PqcCrypto.seal_envelope(pk, b"", b"")?
+        let empty_plain: Vec<u8> = PqcCrypto.open_envelope(sk, b"", empty_env)?
+        assert empty_plain.is_empty()
+    }
+}
+
+test "openssl mlkem1024 envelope roundtrip" {
+    provide { PqcCrypto.OpenSsl } {
+        let (pk, sk) = PqcCrypto.generate_kem_keypair(.Level5, "kek-l5-01")?.into_parts()
+        defer sk.wipe()
+
+        let aad: str = "tenant:gov|secret:ch_analytics"
+        let plaintext: str = "clickhouse://analytics.internal:8443/events"
+        let env: domain.KeyEnvelope = PqcCrypto.seal_envelope(pk, aad, plaintext)?
+        assert env.alg == "ML-KEM-1024+AES-256-GCM"
+
+        let opened: Vec<u8> = PqcCrypto.open_envelope(sk, aad, env)?
+        assert std.text.from_utf8(opened)? == plaintext
+    }
+}
+
+test "openssl mldsa65 and mldsa87 saved query signing and tamper rejection" {
+    provide { PqcCrypto.OpenSsl } {
+        let (pk65, sk65) = PqcCrypto.generate_dsa_keypair(.Level3, "sig-l3-01")?.into_parts()
+        defer sk65.wipe()
+
+        let q: domain.SavedQuery = sample_saved_query(r"SELECT id, email FROM users WHERE org = $sys_org LIMIT $limit")
+
+        let missing_err: Error = (try verify_saved_query(pk65, q)).err() ?? .InvalidKey
+        assert missing_err == .SignatureInvalid
+
+        let sig65: domain.QuerySignature = sign_saved_query(sk65, q)?
+        assert sig65.alg == "ML-DSA-65"
+        assert sig65.key_id == "sig-l3-01"
+
+        let signed_q: domain.SavedQuery = domain.SavedQuery { signature: .Some(sig65), ..q.clone() }
+        verify_saved_query(pk65, signed_q)?
+
+        let tampered_q: domain.SavedQuery = domain.SavedQuery {
+            sql: r"SELECT id, password_hash FROM users LIMIT $limit",
+            ..signed_q
+        }
+        let tamper_err: Error = (try verify_saved_query(pk65, tampered_q)).err() ?? .InvalidKey
+        assert tamper_err == .SignatureInvalid
+
+        let (pk87, sk87) = PqcCrypto.generate_dsa_keypair(.Level5, "sig-l5-01")?.into_parts()
+        defer sk87.wipe()
+
+        let sig87: domain.QuerySignature = sign_saved_query(sk87, q)?
+        assert sig87.alg == "ML-DSA-87"
+        let signed_q87: domain.SavedQuery = domain.SavedQuery { signature: .Some(sig87), ..q }
+        verify_saved_query(pk87, signed_q87)?
+
+        let wrong_key_err: Error = (try verify_saved_query(pk65, signed_q87)).err() ?? .InvalidKey
+        assert wrong_key_err == .SignatureInvalid
+    }
+}
+
+test "openssl tls13 hybrid pqc groups accepted" {
+    provide { PqcCrypto.OpenSsl } {
+        assert Level.Level3.tls_groups() == "X25519MLKEM768:SecP256r1MLKEM768"
+        assert Level.Level5.tls_groups() == "SecP384r1MLKEM1024"
+        PqcCrypto.verify_tls_pqc_groups(.Level3)?
+        PqcCrypto.verify_tls_pqc_groups(.Level5)?
+    }
+}
+
+test "openssl verify_jws_pem mldsa65 and ed25519" {
+    provide { PqcCrypto.OpenSsl } {
+        let (pk, sk) = PqcCrypto.generate_dsa_keypair(.Level3, "jws-mldsa-01")?.into_parts()
+        defer sk.wipe()
+
+        let signing_input: str = "eyJhbGciOiJNTC1EU0EtNjUifQ.eyJzdWIiOiJhbGljZSJ9"
+        let sig: domain.QuerySignature = PqcCrypto.sign_bytes(sk, signing_input)?
+        let sig_raw: Vec<u8> = hex_decode(sig.sig_hex)?
+        let pem: Vec<u8> = spki_der_to_pem(pk.bytes)
+
+        PqcCrypto.verify_jws_pem(.MlDsa65, pem, signing_input, sig_raw)?
+
+        let bad_jws_err: Error = (try PqcCrypto.verify_jws_pem(.MlDsa65, pem, "tampered.payload", sig_raw)).err() ?? .InvalidKey
+        assert bad_jws_err == .SignatureInvalid
+
+        let wrong_alg_err: Error = (try PqcCrypto.verify_jws_pem(.Ed25519, pem, signing_input, sig_raw)).err() ?? .SignatureInvalid
+        assert wrong_alg_err == .InvalidKey
+
+        // RFC 8032 Section 7.1 TEST 1 (empty message) with SPKI-wrapped Ed25519 public key.
+        let ed_spki: Vec<u8> = hex_decode(
+            "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        )?
+        let ed_pem: Vec<u8> = spki_der_to_pem(ed_spki)
+        let ed_sig: Vec<u8> = hex_decode(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )?
+        PqcCrypto.verify_jws_pem(.Ed25519, ed_pem, b"", ed_sig)?
+
+        let ed_bad_err: Error = (try PqcCrypto.verify_jws_pem(.Ed25519, ed_pem, b"x", ed_sig)).err() ?? .InvalidKey
+        assert ed_bad_err == .SignatureInvalid
+
+        // ML-DSA-87 JWS PEM verification
+        let (pk87, sk87) = PqcCrypto.generate_dsa_keypair(.Level5, "jws-mldsa87-01")?.into_parts()
+        defer sk87.wipe()
+        let sig87: domain.QuerySignature = PqcCrypto.sign_bytes(sk87, signing_input)?
+        let sig87_raw: Vec<u8> = hex_decode(sig87.sig_hex)?
+        let pem87: Vec<u8> = spki_der_to_pem(pk87.bytes)
+        PqcCrypto.verify_jws_pem(.MlDsa87, pem87, signing_input, sig87_raw)?
+
+        // ES256 (P-256 raw 64-byte R||S JWS signature)
+        let ec_pem: Vec<u8> = hex_decode(
+            "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a30444151634451674145514b7659416b4a43764c6134795437476863735773774f7750394a4f0a71456e35462b78694a3638733170695a62594e792f6f4d3463326b497841774363653061656d65637458765969594f6e6348675a7453382f61773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a"
+        )?
+        let ec_sig: Vec<u8> = hex_decode(
+            "7b4946fcfb4f582b37bfd2dd0dca167b855271707c71000a9f84b979e0ce68ec4053f76fbf0a4953b94a1893bb82c738b9177c80eee434e82a430e7c352c0485"
+        )?
+        PqcCrypto.verify_jws_pem(.Es256, ec_pem, "header.payload", ec_sig)?
+        let ec_bad_err: Error = (try PqcCrypto.verify_jws_pem(.Es256, ec_pem, "header.tampered", ec_sig)).err() ?? .InvalidKey
+        assert ec_bad_err == .SignatureInvalid
+
+        // RS256 (RSA-2048 SHA-256 JWS signature)
+        let rsa_pem: str = """
+            -----BEGIN PUBLIC KEY-----
+            MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzS7+GlTSkTsUu/QFbghD
+            lf/Nsak8hAKRCYOffyjyDFYGcMgTKgCp4EPK49on+/LUopdZxoSQaJx2h4jrkpBH
+            fDvhIsaEVKStcfcVhzbdPYSgZBasyyqeLcBx3ZRpfuF4rlgA52FZfVnD52b6kGKY
+            0Peh/wIdbqsQorOhFp72za5agtAOYOLLoJisl9BJpkizRJCgnf9eimHVw3YPT3D9
+            ikLPiruLq9kIP64HeHgxh4EqXG+6usTePc81Hij+uRGJSqae18s3xIvOMgBn9yc6
+            Q948x0fAwIyOJgc75N746qhV0z1XMlTsE5kDI27KkF1fe7P67npAAeFb9fFNyQBp
+            dwIDAQAB
+            -----END PUBLIC KEY-----
+            """
+        let rsa_sig: Vec<u8> = hex_decode(
+            "acf6abb6e548bfe2a51783a48c97facc52d9592201bb035d5a8e6b82f354e859b09298729fd39b8e9ded4ad8189fd19f1001a39f95df3fd646f18379c59418d342d83e550f7c337322dbe86f74eab96385f4df407c1304de54c7483d39f432142ee79952cb2815fbb15124c4c8cef62ea57bb9737e90cddeda96fc6a942b6abfa89915334fba4bfbd384b7c8b306ed0a62cbe08b44a68fa92e344ce9cb50b73beff4b46df460a2ca4056f21bd75f9f90bb794eebfc1b4be97f3f7e6dc233fc542dbe89e47bd82c1492852bc27a6def5c569a07895288dff7e1eb8c7f1f4bd60ffe6e7454b4bf26d2e576c32f5c772026578e04e36c2f8dcd71e10662bd4436fd"
+        )?
+        PqcCrypto.verify_jws_pem(.Rs256, rsa_pem, "header.payload", rsa_sig)?
+        let rsa_bad_err: Error = (try PqcCrypto.verify_jws_pem(.Rs256, rsa_pem, "header.tampered", rsa_sig)).err() ?? .InvalidKey
+        assert rsa_bad_err == .SignatureInvalid
+    }
+}
+
+test "deterministic test layer envelope and query signature" {
+    provide { PqcCrypto.Test } {
+        let (kpk, ksk) = PqcCrypto.generate_kem_keypair(.Level3, "test-kek")?.into_parts()
+        defer ksk.wipe()
+
+        let aad: str = "tenant:test|secret:dsn"
+        let msg: str = "postgres://local/test"
+        let env1: domain.KeyEnvelope = PqcCrypto.seal_envelope(kpk, aad, msg)?
+        let env2: domain.KeyEnvelope = PqcCrypto.seal_envelope(kpk, aad, msg)?
+        assert env1 == env2
+
+        let plain: Vec<u8> = PqcCrypto.open_envelope(ksk, aad, env1)?
+        assert std.text.from_utf8(plain)? == msg
+
+        let bad_aad_err: Error = (try PqcCrypto.open_envelope(ksk, "wrong-aad", env1)).err() ?? .InvalidKey
+        assert bad_aad_err == .DecryptFailed
+
+        let bad_ct: domain.KeyEnvelope = domain.KeyEnvelope {
+            ciphertext_hex: flip_first_hex_byte(env1.ciphertext_hex)?,
+            ..env1
+        }
+        let bad_ct_err: Error = (try PqcCrypto.open_envelope(ksk, aad, bad_ct)).err() ?? .InvalidKey
+        assert bad_ct_err == .DecryptFailed
+
+        let (dpk, dsk) = PqcCrypto.generate_dsa_keypair(.Level3, "test-dsa")?.into_parts()
+        defer dsk.wipe()
+
+        let q: domain.SavedQuery = sample_saved_query("SELECT 1")
+        let sig: domain.QuerySignature = sign_saved_query(dsk, q)?
+        let signed_q: domain.SavedQuery = domain.SavedQuery { signature: .Some(sig), ..q }
+        verify_saved_query(dpk, signed_q)?
+
+        let tampered_q: domain.SavedQuery = domain.SavedQuery { sql: "SELECT 2", ..signed_q }
+        let tamper_err: Error = (try verify_saved_query(dpk, tampered_q)).err() ?? .InvalidKey
+        assert tamper_err == .SignatureInvalid
+
+        PqcCrypto.verify_tls_pqc_groups(.Level3)?
+        PqcCrypto.verify_tls_pqc_groups(.Level5)?
+    }
+}
+
+test "SharedDsaKeys shares across handles and supports retired verifying keys" {
+    provide { PqcCrypto.OpenSsl } {
+        let q: domain.SavedQuery = sample_saved_query("SELECT 1")
+        let (old_pk, old_signed): (DsaPublicKey, domain.SavedQuery) = {
+            let kp_old: DsaKeypair = PqcCrypto.generate_dsa_keypair(.Level3, "k-old")?
+            defer kp_old.wipe()
+            let pk_copy: DsaPublicKey = kp_old.public_key.clone()
+            let old_sig: domain.QuerySignature = sign_saved_query(kp_old.secret_key, q)?
+            (pk_copy, domain.SavedQuery { signature: .Some(old_sig), ..q.clone() })
+        }
+
+        let kp_new: DsaKeypair = PqcCrypto.generate_dsa_keypair(.Level3, "k-new")?
+        let h1: SharedDsaKeys = SharedDsaKeys.from_keypair(move kp_new, [old_pk])
+        defer SharedDsaKeys.release(move h1)
+        let h2: SharedDsaKeys = h1.share()
+        defer SharedDsaKeys.release(move h2)
+        let h3: SharedDsaKeys = h2.share()
+
+        // Release h3 early: h1 and h2 must continue signing and verifying without premature wipe.
+        SharedDsaKeys.release(move h3)
+        let new_sig: domain.QuerySignature = sign_saved_query_shared(h1, q)?
+        assert new_sig.key_id == "k-new"
+        let new_signed: domain.SavedQuery = domain.SavedQuery { signature: .Some(new_sig.clone()), ..q.clone() }
+
+        verify_saved_query_shared(h2, new_signed)?
+        verify_saved_query_shared(h2, old_signed)?
+
+        // Unknown key_id must fail closed even with valid hex bytes.
+        let unknown_signed: domain.SavedQuery = domain.SavedQuery {
+            signature: .Some(domain.QuerySignature {
+                alg: new_sig.alg
+                key_id: "k-unknown"
+                sig_hex: new_sig.sig_hex
+            })
+            ..q
+        }
+        let unknown_err: Error = (try verify_saved_query_shared(h1, unknown_signed)).err() ?? .InvalidKey
+        assert unknown_err == .SignatureInvalid
+    }
+}
+
+priv fn assert_import_fails(move res: Result<DsaKeypair, Error>, expected: Error) {
+    match move res {
+        .Ok(kp) => {
+            kp.wipe()
+            assert false
+        }
+        .Err(e) => {
+            assert e == expected
+        }
+    }
+}
+
+test "pure DER and ML-KEM sealed DSA keypair export/import rejects tampering and mismatch" {
+    provide { PqcCrypto.OpenSsl } {
+        let raw_kp: DsaKeypair = PqcCrypto.generate_dsa_keypair(.Level3, "provisional")?
+        let derived_id: str = derive_key_id(.Level3, raw_kp.public_key.bytes)
+        assert derived_id.starts_with("mldsa65-")
+        let kp: DsaKeypair = raw_kp.with_key_id(derived_id.clone())
+        defer kp.wipe()
+
+        let q: domain.SavedQuery = sample_saved_query("SELECT id FROM orders")
+        let sig: domain.QuerySignature = sign_saved_query(kp.secret_key, q)?
+        let signed_q: domain.SavedQuery = domain.SavedQuery { signature: .Some(sig), ..q.clone() }
+
+        // Plain DER round-trip
+        let sk_copy: std.crypto.Secret<Vec<u8>> = export_dsa_secret_pkcs8(kp)
+        let imported: DsaKeypair = import_dsa_keypair_der(.Level3, derived_id.clone(), kp.public_key.bytes.clone(), move sk_copy)?
+        defer imported.wipe()
+        verify_saved_query(imported.public_key, signed_q)?
+        let sig2: domain.QuerySignature = sign_saved_query(imported.secret_key, q)?
+        verify_saved_query(kp.public_key, domain.SavedQuery { signature: .Some(sig2), ..q.clone() })?
+
+        // Mismatched PK/SK fails closed with InvalidKey
+        let other_kp: DsaKeypair = PqcCrypto.generate_dsa_keypair(.Level3, "other")?
+        defer other_kp.wipe()
+        let other_sk: std.crypto.Secret<Vec<u8>> = export_dsa_secret_pkcs8(other_kp)
+        let mismatch_res: Result<DsaKeypair, Error> = try import_dsa_keypair_der(
+            .Level3,
+            derived_id.clone(),
+            kp.public_key.bytes.clone(),
+            move other_sk,
+        )
+        assert_import_fails(move mismatch_res, .InvalidKey)
+
+        // Corrupt PKCS#8 fails closed
+        let bad_sk: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new([0x01u8, 0x02u8, 0x03u8])
+        let corrupt_res: Result<DsaKeypair, Error> = try import_dsa_keypair_der(
+            .Level3,
+            derived_id.clone(),
+            kp.public_key.bytes.clone(),
+            move bad_sk,
+        )
+        assert_import_fails(move corrupt_res, .InvalidKey)
+
+        // ML-KEM sealed round-trip
+        let kek: KemKeypair = PqcCrypto.generate_kem_keypair(.Level3, "master-kek")?
+        defer kek.wipe()
+        let sealed_env: domain.KeyEnvelope = export_dsa_secret_sealed(kp, kek.public_key)?
+        let unsealed: DsaKeypair = import_dsa_keypair_sealed(
+            .Level3,
+            derived_id.clone(),
+            kp.public_key.bytes.clone(),
+            kek.secret_key,
+            sealed_env.clone(),
+        )?
+        defer unsealed.wipe()
+        verify_saved_query(unsealed.public_key, signed_q)?
+
+        // Wrong key_id changes AAD and must fail DecryptFailed
+        let wrong_aad_res: Result<DsaKeypair, Error> = try import_dsa_keypair_sealed(
+            .Level3,
+            "mldsa65-wrongid00000000",
+            kp.public_key.bytes.clone(),
+            kek.secret_key,
+            sealed_env,
+        )
+        assert_import_fails(move wrong_aad_res, .DecryptFailed)
+    }
+}

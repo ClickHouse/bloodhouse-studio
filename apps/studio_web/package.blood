@@ -1,0 +1,14 @@
+Package {
+    name: "studio_web"
+    version: "0.1.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["studio_*"]
+    }
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "studio_ui", source: .Path { path: "../studio_ui" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

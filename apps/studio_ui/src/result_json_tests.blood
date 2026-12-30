@@ -1,0 +1,241 @@
+namespace studio_ui
+
+priv fn test_col(name: str, data_type: str) -> domain.ColumnMeta {
+    domain.ColumnMeta { name: name.clone(), data_type: data_type.clone(), nullable: true }
+}
+
+test "rows_json returns empty array for empty results and non-matching filter" {
+    let empty_res: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("id", "Int64")]
+        rows: []
+        row_count: 0u64
+    }
+    assert rows_json(empty_res, "") == "[]"
+    assert rows_json(empty_res, "   ") == "[]"
+    assert rows_json(empty_res, "abc") == "[]"
+
+    let populated: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("city", "String")]
+        rows: [[domain.CellValue.Text("Lisbon")]]
+        row_count: 1u64
+    }
+    assert rows_json(populated, "does-not-match") == "[]"
+}
+
+test "rows_json emits indented readable plain JSON values with full precision" {
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            test_col("name", "String"),
+            test_col("count", "Int64"),
+            test_col("ratio", "Float64"),
+            test_col("active", "Bool"),
+            test_col("note", "Nullable"),
+        ]
+        rows: [
+            [
+                domain.CellValue.Text("Alice"),
+                domain.CellValue.Int64(9223372036854775807i64),
+                domain.CellValue.Float64(3.141592653589793),
+                domain.CellValue.Bool(true),
+                domain.CellValue.Null,
+            ],
+            [
+                domain.CellValue.Text("Bob"),
+                domain.CellValue.Int64(-9223372036854775808i64),
+                domain.CellValue.Float64(0.1),
+                domain.CellValue.Bool(false),
+                domain.CellValue.Text("ok"),
+            ],
+        ]
+        row_count: 2u64
+    }
+
+    let got: str = rows_json(res, "")
+    let expected: str = "[\n  {\n    \"name\": \"Alice\",\n    \"count\": 9223372036854775807,\n    \"ratio\": 3.141592653589793,\n    \"active\": true,\n    \"note\": null\n  },\n  {\n    \"name\": \"Bob\",\n    \"count\": -9223372036854775808,\n    \"ratio\": 0.1,\n    \"active\": false,\n    \"note\": \"ok\"\n  }\n]"
+    assert got == expected
+    assert !got.contains("\"Text\"")
+    assert !got.contains("\"Int64\"")
+    assert !got.contains("\"Float64\"")
+    assert !got.contains("\"Bool\"")
+    assert !got.contains("\"Null\"")
+
+    let parsed: std.json.Value = std.json.Value.parse(got)?
+    assert parsed.is_array()
+    assert parsed.len() == 2u64
+    let r0: std.json.Value = parsed.at(0u64)?
+    assert r0.get("name")?.as_str() == .Some("Alice")
+    assert r0.get("count")?.as_i64() == .Some(9223372036854775807i64)
+    assert r0.get("ratio")?.as_f64() == .Some(3.141592653589793)
+    assert r0.get("active")?.as_bool() == .Some(true)
+    assert r0.get("note")?.is_null()
+
+    let r1: std.json.Value = parsed.at(1u64)?
+    assert r1.get("count")?.as_i64() == .Some(-9223372036854775808i64)
+    assert r1.get("ratio")?.as_f64() == .Some(0.1)
+    assert r1.get("active")?.as_bool() == .Some(false)
+}
+
+test "rows_json escapes special characters in column names and text values" {
+    let tricky_key: str = "k\"\\\n\t"
+    let tricky_val: str = "line1\nline2\r\n\t\"quoted\"\\slash\u{0000}\u{001f} café 🚀"
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [test_col(tricky_key, "String")]
+        rows: [[domain.CellValue.Text(tricky_val.clone())]]
+        row_count: 1u64
+    }
+
+    let got: str = rows_json(res, "")
+    assert got.contains("\\\"\\\\\\n\\t")
+    assert got.contains("\\u0000")
+    assert got.contains("\\u001f")
+
+    let parsed: std.json.Value = std.json.Value.parse(got)?
+    assert parsed.len() == 1u64
+    let row0: std.json.Value = parsed.at(0u64)?
+    assert row0.get(tricky_key)?.as_str() == .Some(tricky_val)
+}
+
+test "rows_json encodes non-finite floats as valid JSON null" {
+    let nan: f64 = 0.0 / 0.0
+    let inf: f64 = 1.0 / 0.0
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("a", "Float64"), test_col("b", "Float64")]
+        rows: [[domain.CellValue.Float64(nan), domain.CellValue.Float64(inf)]]
+        row_count: 1u64
+    }
+
+    let got: str = rows_json(res, "")
+    let parsed: std.json.Value = std.json.Value.parse(got)?
+    let row0: std.json.Value = parsed.at(0u64)?
+    assert row0.get("a")?.is_null()
+    assert row0.get("b")?.is_null()
+}
+
+test "rows_json deduplicates duplicate column names without loss or collision" {
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            test_col("id", "Int64"),
+            test_col("id", "Int64"),
+            test_col("id", "Int64"),
+        ]
+        rows: [[
+            domain.CellValue.Int64(10i64),
+            domain.CellValue.Int64(20i64),
+            domain.CellValue.Int64(30i64),
+        ]]
+        row_count: 1u64
+    }
+
+    let got: str = rows_json(res, "")
+    let expected: str = "[\n  {\n    \"id\": 10,\n    \"id_2\": 20,\n    \"id_3\": 30\n  }\n]"
+    assert got == expected
+
+    // Collision with an existing suffixed column name both before and after duplicates
+    let tricky: domain.QueryResult = domain.QueryResult {
+        columns: [
+            test_col("id", "Int64"),
+            test_col("id_2", "Int64"),
+            test_col("id", "Int64"),
+            test_col("id_2", "Int64"),
+        ]
+        rows: [[
+            domain.CellValue.Int64(1i64),
+            domain.CellValue.Int64(2i64),
+            domain.CellValue.Int64(3i64),
+            domain.CellValue.Int64(4i64),
+        ]]
+        row_count: 1u64
+    }
+
+    let got_tricky: str = rows_json(tricky, "")
+    let expected_tricky: str = "[\n  {\n    \"id\": 1,\n    \"id_2\": 2,\n    \"id_3\": 3,\n    \"id_2_2\": 4\n  }\n]"
+    assert got_tricky == expected_tricky
+
+    let parsed: std.json.Value = std.json.Value.parse(got_tricky)?
+    let row0: std.json.Value = parsed.at(0u64)?
+    assert row0.get("id")?.as_i64() == .Some(1i64)
+    assert row0.get("id_2")?.as_i64() == .Some(2i64)
+    assert row0.get("id_3")?.as_i64() == .Some(3i64)
+    assert row0.get("id_2_2")?.as_i64() == .Some(4i64)
+
+    // Duplicate before existing suffixed column name preserves original id_2
+    let before_existing: domain.QueryResult = domain.QueryResult {
+        columns: [
+            test_col("id", "Int64"),
+            test_col("id", "Int64"),
+            test_col("id_2", "Int64"),
+        ]
+        rows: [[
+            domain.CellValue.Int64(100i64),
+            domain.CellValue.Int64(200i64),
+            domain.CellValue.Int64(300i64),
+        ]]
+        row_count: 1u64
+    }
+    let got_before: str = rows_json(before_existing, "")
+    let expected_before: str = "[\n  {\n    \"id\": 100,\n    \"id_3\": 200,\n    \"id_2\": 300\n  }\n]"
+    assert got_before == expected_before
+}
+
+test "rows_json applies matching_row_indices for nonempty search and treats whitespace filter as empty" {
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("id", "Int64"), test_col("city", "String")]
+        rows: [
+            [domain.CellValue.Int64(1i64), domain.CellValue.Text("New York")],
+            [domain.CellValue.Int64(2i64), domain.CellValue.Text("San Francisco")],
+            [domain.CellValue.Int64(3i64), domain.CellValue.Text("Newark")],
+        ]
+        row_count: 3u64
+    }
+
+    let filtered: str = rows_json(res, "  NEW ")
+    let parsed_filtered: std.json.Value = std.json.Value.parse(filtered)?
+    assert parsed_filtered.len() == 2u64
+    assert parsed_filtered.at(0u64)?.get("city")?.as_str() == .Some("New York")
+    assert parsed_filtered.at(1u64)?.get("city")?.as_str() == .Some("Newark")
+
+    let ws_only: str = rows_json(res, "   \t ")
+    let parsed_all: std.json.Value = std.json.Value.parse(ws_only)?
+    assert parsed_all.len() == 3u64
+}
+
+test "rows_json handles short rows, extra cells, empty objects, and many rows" {
+    let ragged: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("a", "Int64"), test_col("b", "Int64")]
+        rows: [
+            [domain.CellValue.Int64(1i64)],
+            [domain.CellValue.Int64(2i64), domain.CellValue.Int64(3i64), domain.CellValue.Int64(4i64)],
+        ]
+        row_count: 2u64
+    }
+    let parsed_ragged: std.json.Value = std.json.Value.parse(rows_json(ragged, ""))?
+    assert parsed_ragged.len() == 2u64
+    assert parsed_ragged.at(0u64)?.get("a")?.as_i64() == .Some(1i64)
+    assert parsed_ragged.at(0u64)?.get("b")?.is_null()
+    assert parsed_ragged.at(1u64)?.get("column_3")?.as_i64() == .Some(4i64)
+
+    let no_cols: domain.QueryResult = domain.QueryResult {
+        columns: []
+        rows: [[]]
+        row_count: 1u64
+    }
+    assert rows_json(no_cols, "") == "[\n  {}\n]"
+
+    let many_rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity<Vec<domain.CellValue>>(300u64)
+    for i in 0u64..300u64 {
+        many_rows.push([
+            domain.CellValue.Int64(i.to_i64()),
+            domain.CellValue.Text("row-$i"),
+        ])
+    }
+    let big: domain.QueryResult = domain.QueryResult {
+        columns: [test_col("n", "Int64"), test_col("label", "String")]
+        rows: move many_rows
+        row_count: 300u64
+    }
+    let big_json: str = rows_json(big, "")
+    let parsed_big: std.json.Value = std.json.Value.parse(big_json)?
+    assert parsed_big.len() == 300u64
+    assert parsed_big.at(299u64)?.get("n")?.as_i64() == .Some(299i64)
+    assert parsed_big.at(299u64)?.get("label")?.as_str() == .Some("row-299")
+}

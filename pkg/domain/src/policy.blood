@@ -1,0 +1,111 @@
+namespace domain
+
+/// Validates a Saved Query name: non-empty, max 64 chars, ASCII `[a-z][a-z0-9_-]*`.
+pub fn validate_query_name(name: str) fails { Error } {
+    let n: u64 = name.len()
+    if n == 0 || n > 64 {
+        fail .InvalidName
+    }
+    let first: u8 = name.byte(0)
+    if first < 'a' || first > 'z' {
+        fail .InvalidName
+    }
+    for i in 1..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail .InvalidName
+        }
+    }
+}
+
+/// Evaluates whether a caller Principal satisfies the Saved Query AccessPolicy.
+pub fn authorize(policy: AccessPolicy, principal: Option<Principal>) fails { Error } {
+    match policy {
+        .Public => ()
+        .Authenticated => {
+            let .Some(p) = principal else {
+                fail .AccessDenied
+            }
+            if p.sub.is_empty() {
+                fail .AccessDenied
+            }
+        }
+        .Roles { allowed } => {
+            let .Some(p) = principal else {
+                fail .AccessDenied
+            }
+            if p.sub.is_empty() {
+                fail .AccessDenied
+            }
+            for wanted in allowed {
+                for held in p.roles {
+                    if held == wanted {
+                        return
+                    }
+                }
+            }
+            fail .AccessDenied
+        }
+    }
+}
+
+priv fn engine_kind_label(e: EngineKind) -> str {
+    match e {
+        .Postgres => "Postgres"
+        .ClickHouse => "ClickHouse"
+    }
+}
+
+priv fn param_type_label(ty: ParamType) -> str {
+    match ty {
+        .Text => "Text"
+        .Int64 => "Int64"
+        .Float64 => "Float64"
+        .Bool => "Bool"
+        .Timestamp => "Timestamp"
+        .Uuid => "Uuid"
+    }
+}
+
+/// Deterministic canonical JSON payload over engine, name, version, sql, params, policy,
+/// and created_by used for ML-DSA-65 signing and verification.
+pub fn canonical_signing_payload(q: SavedQuery) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("v", 1)
+        w.field_str("engine", engine_kind_label(q.engine))
+        w.field_str("name", q.name)
+        w.field_u64("version", q.version)
+        w.field_str("sql", q.sql)
+        w.field_array("params") { mut w =>
+            for p in q.params {
+                w.object { mut w =>
+                    w.field_str("name", p.name)
+                    w.field_str("ty", param_type_label(p.ty))
+                    w.field_bool("required", p.required)
+                    match p.default_value {
+                        .Some(d) => w.field_str("default_value", d)
+                        .None => w.field_null("default_value")
+                    }
+                }
+            }
+        }
+        w.field_object("policy") { mut w =>
+            match q.policy {
+                .Public => w.field_str("kind", "Public")
+                .Authenticated => w.field_str("kind", "Authenticated")
+                .Roles { allowed } => {
+                    w.field_str("kind", "Roles")
+                    w.field_array("allowed") { mut w =>
+                        for role in allowed {
+                            w.str(role)
+                        }
+                    }
+                }
+            }
+        }
+        w.field_str("created_by", q.created_by)
+    }
+    w.finish()
+}

@@ -1,0 +1,285 @@
+namespace engine
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BackendMode {
+    Memory
+    Postgres
+    ClickHouse
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectionScope {
+    pub epoch: u64
+    pub engine: domain.EngineKind
+    pub connection_id: str
+}
+
+/// Opaque linear per-request lease pinning one immutable backend snapshot.
+/// Linearity guarantees release on every exit path via `ConnectionRouter.release_pin`.
+pub linear struct ConnectionPin {
+    priv lease_id: u64
+    pub scope: ConnectionScope
+}
+
+pub fn ConnectionPin.from_lease(lease_id: u64, scope: ConnectionScope) -> ConnectionPin {
+    ConnectionPin {
+        lease_id
+        scope: scope.clone()
+    }
+}
+
+pub fn ConnectionPin.lease_id(pin: ConnectionPin) -> u64 {
+    pin.lease_id
+}
+
+pub fn ConnectionPin.consume(move pin: ConnectionPin) -> u64 {
+    let ConnectionPin { lease_id, scope: _ } = pin
+    lease_id
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PostgresTarget {
+    pub url: str = ""
+    pub host: str = ""
+    pub port: u16 = 5432u16
+    pub user: str = ""
+    pub password: str = ""
+    pub database: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseTarget {
+    pub base_url: str = ""
+    pub host: str = ""
+    pub port: u16 = 8123u16
+    pub database: str = "default"
+    pub user: str = "default"
+    pub password: str = ""
+    pub timeout_ms: u64 = 10_000u64
+}
+
+/// Public (sanitized, zero-password) summary of a saved Service connection.
+@derive(Eq, Show, std.Json)
+pub struct ServiceSummary {
+    pub id: str
+    pub name: str
+    pub engine: domain.EngineKind
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub database: str
+    pub target_summary: str
+    pub builtin: bool = false
+}
+
+/// Input payload to create/save a named Service connection.
+@derive(Eq, Show, std.Json)
+pub struct ServiceCreateInput {
+    pub name: str
+    pub engine: domain.EngineKind
+    pub host: str
+    pub port: u16
+    pub user: str = ""
+    pub password: str = ""
+    pub database: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SwitchTarget {
+    Profile { engine: domain.EngineKind }
+    Service { id: str }
+    DemoMemory { engine: domain.EngineKind }
+    Postgres(PostgresTarget)
+    ClickHouse(ClickHouseTarget)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SwitchRequest {
+    pub target: SwitchTarget
+    pub expected_epoch: Option<u64> = .None
+}
+
+/// Sanitized connection state returned by GET/POST /api/v1/connection (zero credentials).
+@derive(Eq, Show, std.Json)
+pub struct ConnectionStatus {
+    pub mode: BackendMode
+    pub engine: domain.EngineKind
+    pub epoch: u64
+    pub connection_id: str
+    pub target_summary: str
+    pub configured_profiles: Vec<domain.EngineKind>
+    pub runtime_dsn_allowed: bool
+    pub active_service_id: Option<str> = .None
+    pub active_service_name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbeReport {
+    pub ok: bool
+    pub engine: domain.EngineKind
+    pub target_summary: str
+    pub latency_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum ConnectionError {
+    InvalidTarget(str)
+    ProfileNotConfigured(domain.EngineKind)
+    ServiceNotFound(str)
+    ServiceAlreadyExists(str)
+    RuntimeDsnDisabled
+    EpochConflict { expected: u64, actual: u64 }
+    ProbeFailed(str)
+    BootstrapFailed(str)
+    InvalidPin
+    CounterOverflow(str)
+    Engine(Error)
+}
+
+pub service ConnectionRouter {
+    fn status() -> ConnectionStatus
+    fn test_connection(target: SwitchTarget) -> ProbeReport fails { ConnectionError }
+    fn switch_connection(req: SwitchRequest) -> ConnectionStatus fails { ConnectionError }
+    fn list_services() -> Vec<ServiceSummary>
+    fn save_service(input: ServiceCreateInput) -> ServiceSummary fails { ConnectionError }
+    fn delete_service(id: str) fails { ConnectionError }
+
+    fn acquire_pin() -> ConnectionPin fails { ConnectionError }
+    fn release_pin(move pin: ConnectionPin)
+
+    fn introspect_schema(pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error }
+    fn explain(pin: ConnectionPin, sql: str, params: [domain.ParamSpec]) fails { Error }
+    fn save_query(pin: ConnectionPin, input: SaveQueryInput) -> domain.SavedQuery fails { Error }
+    fn get_query(pin: ConnectionPin, name: str, version: Option<u64>) -> domain.SavedQuery fails { Error }
+    fn list_queries(pin: ConnectionPin) -> Vec<domain.SavedQuery> fails { Error }
+    fn execute_compiled(pin: ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { Error }
+}
+
+/// Static single-engine adapter wrapping any `QueryEngine` layer as a fixed-epoch `ConnectionRouter`.
+pub layer ConnectionRouter.FromQueryEngine(
+    connection_id: str,
+    mode: BackendMode,
+): ConnectionRouter needs { QueryEngine } {
+    fn status() -> ConnectionStatus {
+        let eng: domain.EngineKind = QueryEngine.engine_kind()
+        ConnectionStatus {
+            mode
+            engine: eng
+            epoch: 1u64
+            connection_id: connection_id.clone()
+            target_summary: connection_id.clone()
+            configured_profiles: [eng]
+            runtime_dsn_allowed: false
+        }
+    }
+
+    fn test_connection(target: SwitchTarget) -> ProbeReport fails { ConnectionError } {
+        let eng: domain.EngineKind = QueryEngine.engine_kind()
+        match target {
+            .Profile { engine } => {
+                if engine != eng {
+                    fail .ProfileNotConfigured(engine)
+                }
+                ProbeReport {
+                    ok: true
+                    engine: eng
+                    target_summary: connection_id.clone()
+                    latency_ms: 0u64
+                }
+            }
+            .DemoMemory { engine } => {
+                if engine != eng {
+                    fail .ProfileNotConfigured(engine)
+                }
+                ProbeReport {
+                    ok: true
+                    engine: eng
+                    target_summary: connection_id.clone()
+                    latency_ms: 0u64
+                }
+            }
+            .Service { id } => fail .ServiceNotFound(id.clone())
+            .Postgres(_) | .ClickHouse(_) => fail .RuntimeDsnDisabled
+        }
+    }
+
+    fn switch_connection(req: SwitchRequest) -> ConnectionStatus fails { ConnectionError } {
+        if req.expected_epoch is .Some(exp) {
+            if exp != 1u64 {
+                fail .EpochConflict { expected: exp, actual: 1u64 }
+            }
+        }
+        let eng: domain.EngineKind = QueryEngine.engine_kind()
+        match req.target {
+            .Profile { engine } => {
+                if engine != eng {
+                    fail .ProfileNotConfigured(engine)
+                }
+            }
+            .DemoMemory { engine } => {
+                if engine != eng {
+                    fail .ProfileNotConfigured(engine)
+                }
+            }
+            .Service { id } => fail .ServiceNotFound(id.clone())
+            .Postgres(_) | .ClickHouse(_) => fail .RuntimeDsnDisabled
+        }
+        ConnectionStatus {
+            mode
+            engine: eng
+            epoch: 1u64
+            connection_id: connection_id.clone()
+            target_summary: connection_id.clone()
+            configured_profiles: [eng]
+            runtime_dsn_allowed: false
+        }
+    }
+
+    fn list_services() -> Vec<ServiceSummary> {
+        []
+    }
+
+    fn save_service(_input: ServiceCreateInput) -> ServiceSummary fails { ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+
+    fn delete_service(_id: str) fails { ConnectionError } {
+        fail .RuntimeDsnDisabled
+    }
+
+    fn acquire_pin() -> ConnectionPin fails { ConnectionError } {
+        ConnectionPin.from_lease(1u64, ConnectionScope {
+            epoch: 1u64
+            engine: QueryEngine.engine_kind()
+            connection_id: connection_id.clone()
+        })
+    }
+
+    fn release_pin(move pin: ConnectionPin) {
+        let _ = ConnectionPin.consume(move pin)
+    }
+
+    fn introspect_schema(_pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error } {
+        QueryEngine.introspect_schema()?
+    }
+
+    fn explain(_pin: ConnectionPin, sql: str, params: [domain.ParamSpec]) fails { Error } {
+        QueryEngine.explain(sql, params)?
+    }
+
+    fn save_query(_pin: ConnectionPin, input: SaveQueryInput) -> domain.SavedQuery fails { Error } {
+        QueryEngine.save_query(input)?
+    }
+
+    fn get_query(_pin: ConnectionPin, name: str, version: Option<u64>) -> domain.SavedQuery fails { Error } {
+        QueryEngine.get_query(name, version)?
+    }
+
+    fn list_queries(_pin: ConnectionPin) -> Vec<domain.SavedQuery> fails { Error } {
+        QueryEngine.list_queries()?
+    }
+
+    fn execute_compiled(_pin: ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { Error } {
+        QueryEngine.execute_compiled(compiled, bound)?
+    }
+}

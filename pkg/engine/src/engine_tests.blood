@@ -1,0 +1,162 @@
+namespace engine
+
+priv fn test_secure_map() -> std.SecureMap<str, str> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_eng_k1"))
+}
+
+test "QueryEngine.Memory bootstrap, schema introspection, and explain" {
+    let store: MemoryStore = MemoryStore.new(.Postgres)
+    defer MemoryStore.release(move store)
+
+    store.add_table(domain.TableMeta {
+        schema: "public"
+        name: "users"
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }
+            domain.ColumnMeta { name: "email", data_type: "text", nullable: false }
+        ]
+    })
+
+    let handle: MemoryStore = store.share()
+    provide { QueryEngine.Memory(move handle) } {
+        assert QueryEngine.engine_kind() == .Postgres
+        QueryEngine.bootstrap()?
+
+        let schema: Vec<domain.TableMeta> = QueryEngine.introspect_schema()?
+        assert schema.len() == 1
+        assert schema[0].schema == "public"
+        assert schema[0].name == "users"
+        assert schema[0].columns.len() == 2
+
+        let specs: Vec<domain.ParamSpec> = [domain.ParamSpec { name: "id", ty: .Int64 }]
+        QueryEngine.explain("SELECT * FROM users WHERE id = :id", specs.view_of())?
+
+        let bad: Result<(), Error> = try QueryEngine.explain("SELECT * FROM users WHERE id = :unknown", specs.view_of())
+        assert bad == .Err(.Domain(.InvalidParam))
+    }
+
+    assert store.is_bootstrapped()
+}
+
+test "QueryEngine.Memory save, monotonic versioning, latest/pinned lookup, and listing" {
+    let store: MemoryStore = MemoryStore.new(.Postgres)
+    provide { QueryEngine.Memory(move store) } {
+        let v1: domain.SavedQuery = QueryEngine.save_query(SaveQueryInput {
+            name: "list_users"
+            description: "initial revision"
+            sql: "SELECT id FROM users LIMIT :limit"
+            params: [domain.ParamSpec { name: "limit", ty: .Int64, required: false, default_value: .Some("10") }]
+            policy: .Authenticated
+            created_by: "alice"
+        })?
+        assert v1.version == 1
+        assert v1.engine == .Postgres
+        assert v1.id == "pg:list_users:v1"
+
+        let v2: domain.SavedQuery = QueryEngine.save_query(SaveQueryInput {
+            name: "list_users"
+            description: "second revision"
+            sql: "SELECT id, email FROM users LIMIT :limit"
+            params: [domain.ParamSpec { name: "limit", ty: .Int64, required: false, default_value: .Some("20") }]
+            policy: .Roles { allowed: ["admin"] }
+            created_by: "bob"
+        })?
+        assert v2.version == 2
+        assert v2.id == "pg:list_users:v2"
+        assert v2.updated_at_ms > v1.updated_at_ms
+
+        let other: domain.SavedQuery = QueryEngine.save_query(SaveQueryInput {
+            name: "count_orders"
+            description: "order count"
+            sql: "SELECT count(*) FROM orders"
+            params: []
+            policy: .Public
+            created_by: "alice"
+        })?
+        assert other.version == 1
+
+        // Latest lookup returns v2; pinned lookup returns exact version
+        let latest: domain.SavedQuery = QueryEngine.get_query("list_users", .None)?
+        assert latest.version == 2
+        assert latest.sql == v2.sql
+
+        let pinned: domain.SavedQuery = QueryEngine.get_query("list_users", .Some(1))?
+        assert pinned.version == 1
+        assert pinned.sql == v1.sql
+
+        // Missing query or out-of-range version fails Domain(.NotFound)
+        assert (try QueryEngine.get_query("missing", .None)) == .Err(.Domain(.NotFound))
+        assert (try QueryEngine.get_query("list_users", .Some(0))) == .Err(.Domain(.NotFound))
+        assert (try QueryEngine.get_query("list_users", .Some(3))) == .Err(.Domain(.NotFound))
+
+        // list_queries returns latest revision for each distinct query name
+        let catalog: Vec<domain.SavedQuery> = QueryEngine.list_queries()?
+        assert catalog.len() == 2
+
+        // Invalid name fails validation at the engine boundary
+        let bad_name: Result<domain.SavedQuery, Error> = try QueryEngine.save_query(SaveQueryInput {
+            name: "Bad Name"
+            description: ""
+            sql: "SELECT 1"
+            params: []
+            policy: .Public
+            created_by: "alice"
+        })
+        assert bad_name == .Err(.Domain(.InvalidName))
+    }
+}
+
+test "QueryEngine.Memory compiles, binds, and executes saved ClickHouse query with canned result" {
+    let store: MemoryStore = MemoryStore.new(.ClickHouse)
+    defer MemoryStore.release(move store)
+
+    let expected_compiled: str = "SELECT count() FROM events WHERE tenant = {tenant:String} AND org = {_auth_org:String}"
+    store.set_canned_result(
+        expected_compiled,
+        domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "cnt", data_type: "UInt64", nullable: false }]
+            rows: [[.Int64(42)]]
+            row_count: 1
+        },
+    )
+
+    let handle: MemoryStore = store.share()
+    provide { QueryEngine.Memory(move handle) } {
+        let saved: domain.SavedQuery = QueryEngine.save_query(SaveQueryInput {
+            name: "event_count"
+            description: "events per tenant"
+            sql: "SELECT count() FROM events WHERE tenant = :tenant AND org = :_auth_org"
+            params: [domain.ParamSpec { name: "tenant", ty: .Text }]
+            policy: .Authenticated
+            created_by: "carol"
+        })?
+
+        let principal: domain.Principal = domain.Principal {
+            sub: "user_9"
+            org: .Some("acme_corp")
+        }
+        domain.authorize(saved.policy, .Some(principal.clone()))?
+
+        let compiled: domain.CompiledSql = domain.compile_sql(saved.engine, saved.sql, saved.params.view_of())?
+        let inputs: std.SecureMap<str, str> = test_secure_map()
+        inputs.insert("tenant", "prod")
+        let bound: Vec<(str, str)> = domain.bind_params(
+            saved.params.view_of(),
+            compiled.ordered_params.view_of(),
+            inputs,
+            .Some(principal),
+        )?
+
+        let res: domain.QueryResult = QueryEngine.execute_compiled(compiled, bound.view_of())?
+        assert res.row_count == 1
+        assert res.rows.len() == 1
+        assert res.rows[0][0] == .Int64(42)
+    }
+
+    let execs: Vec<ExecutedRecord> = store.executions()
+    assert execs.len() == 1
+    assert execs[0].sql == expected_compiled
+    assert execs[0].bound.len() == 2
+    assert execs[0].bound[0] == ("tenant", "prod")
+    assert execs[0].bound[1] == ("_auth_org", "acme_corp")
+}

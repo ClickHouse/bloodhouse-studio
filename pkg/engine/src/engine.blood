@@ -1,0 +1,224 @@
+namespace engine
+
+@derive(Eq, Show)
+pub enum Error {
+    Domain(domain.Error)
+    ConnectionFailed(str)
+    QueryFailed(str)
+    BootstrapFailed(str)
+    SignatureError(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SaveQueryInput {
+    pub name: str
+    pub description: str
+    pub sql: str
+    pub params: Vec<domain.ParamSpec>
+    pub policy: domain.AccessPolicy
+    pub created_by: str
+    pub signature: Option<domain.QuerySignature> = .None
+}
+
+pub service QueryEngine {
+    fn engine_kind() -> domain.EngineKind
+    fn bootstrap() fails { Error }
+    fn introspect_schema() -> Vec<domain.TableMeta> fails { Error }
+    fn explain(sql: str, params: [domain.ParamSpec]) fails { Error }
+    fn save_query(input: SaveQueryInput) -> domain.SavedQuery fails { Error }
+    fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { Error }
+    fn list_queries() -> Vec<domain.SavedQuery> fails { Error }
+    fn execute_compiled(compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { Error }
+}
+
+@derive(Eq, Show)
+pub struct ExecutedRecord {
+    pub sql: str
+    pub bound: Vec<(str, str)>
+}
+
+priv struct MemoryState {
+    engine: domain.EngineKind
+    bootstrapped: bool
+    tables: Vec<domain.TableMeta>
+    queries: Map<str, Vec<domain.SavedQuery>>
+    canned_results: Map<str, domain.QueryResult>
+    executions: Vec<ExecutedRecord>
+    next_timestamp_ms: i64
+}
+
+/// Thread-safe in-memory store (linear by its `Shared` field; left without `linear` so
+/// structural `Shareable` holds, matching `sql.pg.Pool`).
+pub struct MemoryStore {
+    priv inner: Shared<Mutex<MemoryState>>
+}
+
+priv fn engine_slug(kind: domain.EngineKind) -> str {
+    match kind {
+        .Postgres => "pg"
+        .ClickHouse => "ch"
+    }
+}
+
+pub fn MemoryStore.new(engine: domain.EngineKind) -> MemoryStore {
+    let state: MemoryState = MemoryState {
+        engine
+        bootstrapped: false
+        tables: []
+        queries: Map.new()
+        canned_results: Map.new()
+        executions: []
+        next_timestamp_ms: 1_700_000_000_000
+    }
+    MemoryStore { inner: Shared.new_mutex(move state) }
+}
+
+pub fn MemoryStore.share(s: MemoryStore) -> MemoryStore {
+    MemoryStore { inner: s.inner.share() }
+}
+
+pub fn MemoryStore.release(move s: MemoryStore) {
+    let MemoryStore { inner } = s
+    Shared.release_mutex(move inner)
+}
+
+pub fn MemoryStore.add_table(s: MemoryStore, move table: domain.TableMeta) {
+    s.inner.with_mutex { mut st =>
+        st.tables.push(move table)
+    }
+}
+
+pub fn MemoryStore.set_canned_result(s: MemoryStore, compiled_sql: str, move result: domain.QueryResult) {
+    s.inner.with_mutex { mut st =>
+        st.canned_results.insert(compiled_sql.clone(), move result)
+    }
+}
+
+pub fn MemoryStore.is_bootstrapped(s: MemoryStore) -> bool {
+    s.inner.with_mutex { mut st => st.bootstrapped }
+}
+
+pub fn MemoryStore.executions(s: MemoryStore) -> Vec<ExecutedRecord> {
+    s.inner.with_mutex { mut st => st.executions.clone() }
+}
+
+pub layer QueryEngine.Memory(move store: MemoryStore): QueryEngine {
+    defer MemoryStore.release(move store)
+
+    fn engine_kind() -> domain.EngineKind {
+        store.inner.with_mutex { mut st => st.engine }
+    }
+
+    fn bootstrap() fails { Error } {
+        store.inner.with_mutex { mut st =>
+            st.bootstrapped = true
+        }
+    }
+
+    fn introspect_schema() -> Vec<domain.TableMeta> fails { Error } {
+        store.inner.with_mutex { mut st => st.tables.clone() }
+    }
+
+    fn explain(sql: str, params: [domain.ParamSpec]) fails { Error } {
+        let kind: domain.EngineKind = store.inner.with_mutex { mut st => st.engine }
+        let _ = try {
+            domain.compile_sql(kind, sql, params)?
+        } catch {
+            e => fail Error.Domain(e)
+        }
+    }
+
+    fn save_query(input: SaveQueryInput) -> domain.SavedQuery fails { Error } {
+        try {
+            domain.validate_query_name(input.name)?
+        } catch {
+            e => fail Error.Domain(e)
+        }
+
+        let kind: domain.EngineKind = store.inner.with_mutex { mut st => st.engine }
+        let _ = try {
+            domain.compile_sql(kind, input.sql, input.params.view_of())?
+        } catch {
+            e => fail Error.Domain(e)
+        }
+
+        store.inner.with_mutex { mut st =>
+            let next_ver: u64 = match st.queries.get_view_str(input.name) {
+                .Some(revs) => revs.len() + 1
+                .None => 1
+            }
+            st.next_timestamp_ms += 1_000
+            let slug: str = engine_slug(st.engine)
+            let id: str = "${slug}:${input.name}:v${next_ver}"
+
+            let saved: domain.SavedQuery = domain.SavedQuery {
+                id
+                version: next_ver
+                engine: st.engine
+                name: input.name.clone()
+                description: input.description.clone()
+                sql: input.sql.clone()
+                params: input.params.clone()
+                policy: input.policy.clone()
+                created_by: input.created_by.clone()
+                updated_at_ms: st.next_timestamp_ms
+                signature: input.signature.clone()
+            }
+            st.queries.push_entry(input.name.clone(), saved.clone())
+            saved
+        }
+    }
+
+    fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { Error } {
+        store.inner.with_mutex { mut st =>
+            let .Some(revs) = st.queries.get_view_str(name) else {
+                fail Error.Domain(.NotFound)
+            }
+            if revs.is_empty() {
+                fail Error.Domain(.NotFound)
+            }
+            match version {
+                .Some(v) => {
+                    if v == 0 || v > revs.len() {
+                        fail Error.Domain(.NotFound)
+                    }
+                    revs[v - 1].clone()
+                }
+                .None => revs[revs.len() - 1].clone()
+            }
+        }
+    }
+
+    fn list_queries() -> Vec<domain.SavedQuery> fails { Error } {
+        store.inner.with_mutex { mut st =>
+            let latest: Vec<domain.SavedQuery> = Vec.with_capacity(st.queries.len())
+            st.queries.for_each { _name, revs =>
+                if !revs.is_empty() {
+                    latest.push(revs[revs.len() - 1].clone())
+                }
+            }
+            latest
+        }
+    }
+
+    fn execute_compiled(compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { Error } {
+        store.inner.with_mutex { mut st =>
+            let owned_bound: Vec<(str, str)> = Vec.with_capacity(bound.len())
+            for pair in bound {
+                owned_bound.push((pair.0.clone(), pair.1.clone()))
+            }
+            st.executions.push(ExecutedRecord {
+                sql: compiled.sql.clone()
+                bound: move owned_bound
+            })
+            match st.canned_results.get_view_str(compiled.sql) {
+                .Some(res) => res.to_owned()
+                .None => domain.QueryResult {
+                    columns: []
+                    rows: []
+                    row_count: 0
+                }
+            }
+        }
+    }
+}

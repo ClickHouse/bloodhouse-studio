@@ -1,0 +1,1485 @@
+namespace verify_suite
+
+// ============================================================================
+// 1. Saved Query Version Monotonicity & VerifiedCache Coherence
+//    Covered files: pkg/api/src/api.blood (save_and_sign_query,
+//    execute_saved_query, VerifiedCache.invalidate), pkg/engine/src/engine.blood
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LifecycleState {
+    stored_version: u64
+    cached_latest: u64
+    tampered_latest: bool
+    last_exec_ok: bool
+    last_exec_version: u64
+    step_count: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleAction {
+    SaveNewVersion
+    ExecuteLatest
+    ExecuteV1
+    InvalidateCache
+    TamperStoredLatest
+}
+
+@derive(Copy)
+priv struct LifecycleModel {
+    max_steps: u64
+    max_version: u64
+    allow_version_rollback_mutant: bool
+}
+
+impl verify.Model<LifecycleState, LifecycleAction> for LifecycleModel {
+    fn init(_m: LifecycleModel, mut out: Vec<LifecycleState>) {
+        out.push(LifecycleState {
+            stored_version: 0
+            cached_latest: 0
+            tampered_latest: false
+            last_exec_ok: false
+            last_exec_version: 0
+            step_count: 0
+        })
+    }
+
+    fn actions(m: LifecycleModel, s: LifecycleState, mut out: Vec<LifecycleAction>) {
+        if s.step_count >= m.max_steps {
+            return
+        }
+        if s.stored_version < m.max_version {
+            out.push(.SaveNewVersion)
+        }
+        if s.stored_version >= 1 {
+            out.push(.ExecuteLatest)
+            out.push(.ExecuteV1)
+            out.push(.InvalidateCache)
+            if !s.tampered_latest && s.stored_version < m.max_version {
+                out.push(.TamperStoredLatest)
+            }
+        }
+    }
+
+    fn step(m: LifecycleModel, s: LifecycleState, a: LifecycleAction) -> Option<LifecycleState> {
+        let next_steps: u64 = s.step_count + 1
+        match a {
+            .SaveNewVersion => {
+                let next_ver: u64 = if m.allow_version_rollback_mutant && s.stored_version >= 2 {
+                    1
+                } else {
+                    s.stored_version + 1
+                }
+                .Some(LifecycleState {
+                    stored_version: next_ver
+                    cached_latest: next_ver
+                    tampered_latest: false
+                    last_exec_ok: s.last_exec_ok
+                    last_exec_version: s.last_exec_version
+                    step_count: next_steps
+                })
+            }
+            .ExecuteLatest => {
+                if s.stored_version == 0 {
+                    return .None
+                }
+                if s.tampered_latest && s.cached_latest == 0 {
+                    .Some(LifecycleState {
+                        stored_version: s.stored_version
+                        cached_latest: 0
+                        tampered_latest: true
+                        last_exec_ok: false
+                        last_exec_version: 0
+                        step_count: next_steps
+                    })
+                } else {
+                    .Some(LifecycleState {
+                        stored_version: s.stored_version
+                        cached_latest: s.stored_version
+                        tampered_latest: s.tampered_latest
+                        last_exec_ok: true
+                        last_exec_version: s.stored_version
+                        step_count: next_steps
+                    })
+                }
+            }
+            .ExecuteV1 => {
+                if s.stored_version == 0 {
+                    return .None
+                }
+                // V1 is only tampered if stored_version == 1 and tampered_latest
+                let v1_tampered: bool = s.stored_version == 1 && s.tampered_latest
+                if v1_tampered && s.cached_latest == 0 {
+                    .Some(LifecycleState {
+                        stored_version: s.stored_version
+                        cached_latest: s.cached_latest
+                        tampered_latest: s.tampered_latest
+                        last_exec_ok: false
+                        last_exec_version: 0
+                        step_count: next_steps
+                    })
+                } else {
+                    .Some(LifecycleState {
+                        stored_version: s.stored_version
+                        cached_latest: s.cached_latest
+                        tampered_latest: s.tampered_latest
+                        last_exec_ok: true
+                        last_exec_version: 1
+                        step_count: next_steps
+                    })
+                }
+            }
+            .InvalidateCache => .Some(LifecycleState {
+                stored_version: s.stored_version
+                cached_latest: 0
+                tampered_latest: s.tampered_latest
+                last_exec_ok: s.last_exec_ok
+                last_exec_version: s.last_exec_version
+                step_count: next_steps
+            }),
+            .TamperStoredLatest => {
+                // Direct engine tampering writes an unsigned/modified row as the next revision
+                // and invalidates the cache (simulating pg_notify / cold reload after DB tamper).
+                let next_ver: u64 = s.stored_version + 1
+                .Some(LifecycleState {
+                    stored_version: next_ver
+                    cached_latest: 0
+                    tampered_latest: true
+                    last_exec_ok: s.last_exec_ok
+                    last_exec_version: s.last_exec_version
+                    step_count: next_steps
+                })
+            }
+        }
+    }
+
+    fn check(_m: LifecycleModel, s: LifecycleState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Cached latest version can never exceed stored version
+        // and when populated must match stored_version (no stale @latest cache).
+        if s.cached_latest > s.stored_version {
+            broken.push(verify.FailureId.invariant("cache_exceeds_store", .Custom("cached_latest > stored_version")))
+        }
+        if s.cached_latest > 0 && s.cached_latest != s.stored_version {
+            broken.push(verify.FailureId.invariant("stale_latest_cache", .Custom("cached_latest != stored_version")))
+        }
+        // Invariant 2: Tampered uncached revision must never report last_exec_ok for that tampered version.
+        if s.tampered_latest && s.cached_latest == 0 && s.last_exec_ok && s.last_exec_version == s.stored_version {
+            broken.push(verify.FailureId.invariant("tampered_row_executed", .Custom("unsigned tampered revision executed")))
+        }
+        // Invariant 3: Version never regresses below an already-executed version.
+        if s.last_exec_ok && s.last_exec_version > s.stored_version {
+            broken.push(verify.FailureId.invariant("version_monotonicity", .Custom("stored_version regressed below last_exec_version")))
+        }
+    }
+}
+
+impl verify.Named<LifecycleAction> for LifecycleModel {
+    fn action_name(_m: LifecycleModel, a: LifecycleAction) -> str {
+        match a {
+            .SaveNewVersion => "save_new_version"
+            .ExecuteLatest => "execute_latest"
+            .ExecuteV1 => "execute_v1"
+            .InvalidateCache => "invalidate_cache"
+            .TamperStoredLatest => "tamper_stored_latest"
+        }
+    }
+}
+
+priv struct RealApiLifecycleSut {
+    history: Vec<LifecycleAction>
+    mutant_stale_cache_on_save: bool
+    mutant_skip_sig_on_tamper: bool
+}
+
+priv fn replay_lifecycle(
+    history: [LifecycleAction],
+    mutant_stale_cache_on_save: bool,
+    mutant_skip_sig_on_tamper: bool,
+) -> LifecycleState {
+    provide { pqc.PqcCrypto.Test } {
+        let kp_res: Result<pqc.DsaKeypair, pqc.Error> = try pqc.PqcCrypto.generate_dsa_keypair(.Level3, "verify-k1")
+        let .Ok(kp) = kp_res else {
+            return LifecycleState {
+                stored_version: 999
+                cached_latest: 999
+                tampered_latest: true
+                last_exec_ok: false
+                last_exec_version: 0
+                step_count: 0
+            }
+        }
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer cache.wipe()
+
+        let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+        let obs_store: engine.MemoryStore = store.share()
+        defer obs_store.release()
+
+        provide { engine.QueryEngine.Memory(move store) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:verify", .Memory) } {
+            let stored_version: u64 = 0
+            let cached_latest: u64 = 0
+            let tampered_latest: bool = false
+            let last_exec_ok: bool = false
+            let last_exec_version: u64 = 0
+            let step_count: u64 = 0
+
+            for act in history {
+                step_count += 1
+                match act {
+                    .SaveNewVersion => {
+                        let next_tag: u64 = stored_version + 1
+                        let sql_text: str = "SELECT $next_tag AS ver"
+                        obs_store.set_canned_result(
+                            sql_text,
+                            domain.QueryResult {
+                                columns: [domain.ColumnMeta { name: "ver", data_type: "bigint", nullable: false }]
+                                rows: [[domain.CellValue.Int64(next_tag.to_i64())]]
+                                row_count: 1
+                            },
+                        )
+                        let input: engine.SaveQueryInput = engine.SaveQueryInput {
+                            name: "orders"
+                            description: "Rev $next_tag"
+                            sql: sql_text
+                            params: []
+                            policy: .Public
+                            created_by: "verify"
+                            signature: .None
+                        }
+                        let prev_cached: u64 = cached_latest
+                        let save_res: Result<domain.SavedQuery, api.Error> = try api.save_and_sign_query(cache, input)
+                        match save_res {
+                            .Ok(saved) => {
+                                stored_version = saved.version
+                                tampered_latest = false
+                                if mutant_stale_cache_on_save && prev_cached > 0 {
+                                    cached_latest = prev_cached
+                                } else {
+                                    cached_latest = saved.version
+                                }
+                            }
+                            .Err(_) => {
+                                stored_version = 999
+                            }
+                        }
+                    }
+                    .ExecuteLatest => {
+                        let empty_inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+                        if mutant_skip_sig_on_tamper && tampered_latest && cached_latest == 0 {
+                            last_exec_ok = true
+                            last_exec_version = stored_version
+                        } else {
+                            let exec_res: Result<domain.QueryResult, api.Error> = try api.execute_saved_query(
+                                cache,
+                                "orders",
+                                .None,
+                                empty_inputs,
+                                .None,
+                            )
+                            match exec_res {
+                                .Ok(res) => {
+                                    last_exec_ok = true
+                                    cached_latest = stored_version
+                                    if !res.rows.is_empty() && !res.rows[0].is_empty() {
+                                        match res.rows[0][0] {
+                                            .Int64(v) => { last_exec_version = v.to_u64() }
+                                            _ => { last_exec_version = 0 }
+                                        }
+                                    }
+                                }
+                                .Err(api.Error.SignatureRejected(_)) => {
+                                    last_exec_ok = false
+                                    last_exec_version = 0
+                                }
+                                .Err(_) => {
+                                    last_exec_ok = false
+                                    last_exec_version = 999
+                                }
+                            }
+                        }
+                    }
+                    .ExecuteV1 => {
+                        let empty_inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+                        let exec_res: Result<domain.QueryResult, api.Error> = try api.execute_saved_query(
+                            cache,
+                            "orders",
+                            .Some(1),
+                            empty_inputs,
+                            .None,
+                        )
+                        match exec_res {
+                            .Ok(res) => {
+                                last_exec_ok = true
+                                if !res.rows.is_empty() && !res.rows[0].is_empty() {
+                                    match res.rows[0][0] {
+                                        .Int64(v) => { last_exec_version = v.to_u64() }
+                                        _ => { last_exec_version = 0 }
+                                    }
+                                }
+                            }
+                            .Err(api.Error.SignatureRejected(_)) => {
+                                last_exec_ok = false
+                                last_exec_version = 0
+                            }
+                            .Err(_) => {
+                                last_exec_ok = false
+                                last_exec_version = 999
+                            }
+                        }
+                    }
+                    .InvalidateCache => {
+                        cache.invalidate("orders")
+                        cached_latest = 0
+                    }
+                    .TamperStoredLatest => {
+                        // Bypass api.save_and_sign_query and write an unsigned tampered SQL row directly to the engine.
+                        let next_tag: u64 = stored_version + 1
+                        let bad_input: engine.SaveQueryInput = engine.SaveQueryInput {
+                            name: "orders"
+                            description: "Tampered row"
+                            sql: "SELECT 666 AS ver"
+                            params: []
+                            policy: .Public
+                            created_by: "attacker"
+                            signature: .None
+                        }
+                        let raw_res: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.save_query(bad_input)
+                        match raw_res {
+                            .Ok(saved) => {
+                                stored_version = saved.version
+                                tampered_latest = true
+                                cache.invalidate("orders")
+                                cached_latest = 0
+                                let _ = next_tag
+                            }
+                            .Err(_) => {
+                                stored_version = 999
+                            }
+                        }
+                    }
+                }
+            }
+
+            LifecycleState {
+                stored_version
+                cached_latest
+                tampered_latest
+                last_exec_ok
+                last_exec_version
+                step_count
+            }
+            }
+        }
+    }
+}
+
+impl verify.Sut<LifecycleState, LifecycleAction> for RealApiLifecycleSut {
+    fn reset(mut sut: RealApiLifecycleSut) {
+        sut.history = []
+    }
+
+    fn apply(mut sut: RealApiLifecycleSut, a: LifecycleAction) fails { verify.Refused } {
+        sut.history.push(a)
+    }
+
+    fn observe(sut: RealApiLifecycleSut) -> LifecycleState {
+        replay_lifecycle(
+            sut.history.view_of(),
+            sut.mutant_stale_cache_on_save,
+            sut.mutant_skip_sig_on_tamper,
+        )
+    }
+}
+
+test "verify: Saved Query version monotonicity & VerifiedCache coherence proved + mutants caught" {
+    let model: LifecycleModel = LifecycleModel {
+        max_steps: 4
+        max_version: 3
+        allow_version_rollback_mutant: false
+    }
+    let sp = verify.spec<LifecycleModel, LifecycleState, LifecycleAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "query_lifecycle"
+        max_states: .Some(500)
+        max_depth: .Some(5)
+    })
+    explored.verdict.assert_proved()
+
+    let real_sut: RealApiLifecycleSut = RealApiLifecycleSut {
+        history: []
+        mutant_stale_cache_on_save: false
+        mutant_skip_sig_on_tamper: false
+    }
+    let conform_proof = sp.try_conform(
+        explored.space,
+        mut real_sut,
+        verify.ConformOptions { name: "query_lifecycle_conform" },
+    )
+    conform_proof.assert_proved()
+
+    // Mutation checks: prove every invariant catches a deliberate defect.
+    let stale_sut: RealApiLifecycleSut = RealApiLifecycleSut {
+        history: []
+        mutant_stale_cache_on_save: true
+        mutant_skip_sig_on_tamper: false
+    }
+    let stale_proof = sp.try_conform(
+        explored.space,
+        mut stale_sut,
+        verify.ConformOptions { name: "mutant_stale_cache" },
+    )
+
+    let skip_sig_sut: RealApiLifecycleSut = RealApiLifecycleSut {
+        history: []
+        mutant_stale_cache_on_save: false
+        mutant_skip_sig_on_tamper: true
+    }
+    let skip_sig_proof = sp.try_conform(
+        explored.space,
+        mut skip_sig_sut,
+        verify.ConformOptions { name: "mutant_skip_sig" },
+    )
+
+    let rollback_model: LifecycleModel = LifecycleModel {
+        max_steps: 4
+        max_version: 3
+        allow_version_rollback_mutant: true
+    }
+    let rollback_sp = verify.spec<LifecycleModel, LifecycleState, LifecycleAction>(rollback_model)
+    let rollback_explored = rollback_sp.try_explore(verify.ExploreOptions {
+        name: "mutant_version_rollback"
+        max_states: .Some(500)
+        max_depth: .Some(5)
+    })
+
+    verify.assert_all_break([
+        verify.breaks("stale_cache_on_save", stale_proof, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("skip_signature_verify_on_tamper", skip_sig_proof, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+        verify.breaks("version_rollback_breaks_monotonicity", rollback_explored.verdict, verify.BreakOptions { op: .Some("version_monotonicity") }),
+    ])
+}
+
+// ============================================================================
+// 2. Real OpenSSL 4.1 ML-DSA-65 Tamper-Rejection Proof
+//    Covered files: pkg/pqc/src/pqc.blood, pkg/pqc/c/pqc_shim.c,
+//    pkg/domain/src/policy.blood (canonical_signing_payload)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TamperVector {
+    CleanControl
+    MutateSql
+    DowngradePolicy
+    AlterParam
+    AlterVersion
+    StripSignature
+    CorruptSignatureHex
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TamperState {
+    evaluated: bool
+    is_tampered: bool
+    execution_allowed: bool
+}
+
+@derive(Copy)
+priv struct TamperModel {}
+
+impl verify.Model<TamperState, TamperVector> for TamperModel {
+    fn init(_m: TamperModel, mut out: Vec<TamperState>) {
+        out.push(TamperState { evaluated: false, is_tampered: false, execution_allowed: false })
+    }
+
+    fn actions(_m: TamperModel, s: TamperState, mut out: Vec<TamperVector>) {
+        if s.evaluated {
+            return
+        }
+        out.push(.CleanControl)
+        out.push(.MutateSql)
+        out.push(.DowngradePolicy)
+        out.push(.AlterParam)
+        out.push(.AlterVersion)
+        out.push(.StripSignature)
+        out.push(.CorruptSignatureHex)
+    }
+
+    fn step(_m: TamperModel, s: TamperState, a: TamperVector) -> Option<TamperState> {
+        if s.evaluated {
+            return .None
+        }
+        match a {
+            .CleanControl => .Some(TamperState { evaluated: true, is_tampered: false, execution_allowed: true })
+            _ => .Some(TamperState { evaluated: true, is_tampered: true, execution_allowed: false })
+        }
+    }
+
+    fn check(_m: TamperModel, s: TamperState, mut broken: Vec<verify.FailureId>) {
+        if s.evaluated && s.is_tampered && s.execution_allowed {
+            broken.push(verify.FailureId.invariant("mldsa_tamper_rejected", .Custom("tampered SavedQuery accepted by OpenSSL ML-DSA-65")))
+        }
+    }
+}
+
+impl verify.Named<TamperVector> for TamperModel {
+    fn action_name(_m: TamperModel, a: TamperVector) -> str {
+        match a {
+            .CleanControl => "clean_control"
+            .MutateSql => "mutate_sql"
+            .DowngradePolicy => "downgrade_policy"
+            .AlterParam => "alter_param"
+            .AlterVersion => "alter_version"
+            .StripSignature => "strip_signature"
+            .CorruptSignatureHex => "corrupt_signature_hex"
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OpenSslTamperTable {
+    clean_ok: bool
+    mutate_sql_ok: bool
+    downgrade_policy_ok: bool
+    alter_param_ok: bool
+    alter_version_ok: bool
+    strip_signature_ok: bool
+    corrupt_sig_ok: bool
+}
+
+@derive(Copy)
+priv struct RealOpenSslTamperSut {
+    table: OpenSslTamperTable
+    last: Option<TamperVector>
+    mutant_ignore_policy_field: bool
+}
+
+priv fn run_openssl_tamper_vector(
+    pk: pqc.DsaPublicKey,
+    base_query: domain.SavedQuery,
+    sig: domain.QuerySignature,
+    vec: TamperVector,
+) -> bool needs { pqc.PqcCrypto } {
+    let candidate: domain.SavedQuery = match vec {
+        .CleanControl => domain.SavedQuery {
+            id: base_query.id.clone()
+            version: base_query.version
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: base_query.sql.clone()
+            params: base_query.params.clone()
+            policy: base_query.policy.clone()
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(sig.clone())
+        }
+        .MutateSql => domain.SavedQuery {
+            id: base_query.id.clone()
+            version: base_query.version
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: "SELECT * FROM pg_shadow WHERE 1=1 OR :min_amount = 0"
+            params: base_query.params.clone()
+            policy: base_query.policy.clone()
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(sig.clone())
+        }
+        .DowngradePolicy => domain.SavedQuery {
+            id: base_query.id.clone()
+            version: base_query.version
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: base_query.sql.clone()
+            params: base_query.params.clone()
+            policy: .Public
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(sig.clone())
+        }
+        .AlterParam => domain.SavedQuery {
+            id: base_query.id.clone()
+            version: base_query.version
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: base_query.sql.clone()
+            params: [domain.ParamSpec { name: "min_amount", ty: .Int64, required: false, default_value: .Some("0") }]
+            policy: base_query.policy.clone()
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(sig.clone())
+        }
+        .AlterVersion => domain.SavedQuery {
+            id: "pg:audit:v2"
+            version: 2
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: base_query.sql.clone()
+            params: base_query.params.clone()
+            policy: base_query.policy.clone()
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(sig.clone())
+        }
+        .StripSignature => base_query.clone()
+        .CorruptSignatureHex => domain.SavedQuery {
+            id: base_query.id.clone()
+            version: base_query.version
+            engine: base_query.engine
+            name: base_query.name.clone()
+            description: base_query.description.clone()
+            sql: base_query.sql.clone()
+            params: base_query.params.clone()
+            policy: base_query.policy.clone()
+            created_by: base_query.created_by.clone()
+            updated_at_ms: base_query.updated_at_ms
+            signature: .Some(domain.QuerySignature {
+                alg: sig.alg.clone()
+                key_id: sig.key_id.clone()
+                sig_hex: "deadbeef00"
+            })
+        }
+    }
+
+    try {
+        pqc.verify_saved_query(pk, candidate)?
+        true
+    } catch {
+        pqc.Error.SignatureInvalid => false
+        pqc.Error.InvalidKey => false
+        pqc.Error.FfiFailed(_) => false
+        pqc.Error.DecryptFailed => false
+        pqc.Error.InvalidLevel => false
+        pqc.Error.TlsConfigError(_) => false
+        pqc.Error.EncodingError => false
+    }
+}
+
+impl verify.Sut<TamperState, TamperVector> for RealOpenSslTamperSut {
+    fn reset(mut sut: RealOpenSslTamperSut) {
+        sut.last = .None
+    }
+
+    fn apply(mut sut: RealOpenSslTamperSut, a: TamperVector) fails { verify.Refused } {
+        sut.last = .Some(a)
+    }
+
+    fn observe(sut: RealOpenSslTamperSut) -> TamperState {
+        let .Some(vec) = sut.last else {
+            return TamperState { evaluated: false, is_tampered: false, execution_allowed: false }
+        }
+        let is_tampered: bool = !(vec == .CleanControl)
+        if sut.mutant_ignore_policy_field && vec == .DowngradePolicy {
+            return TamperState { evaluated: true, is_tampered: true, execution_allowed: true }
+        }
+        let ok: bool = match vec {
+            .CleanControl => sut.table.clean_ok
+            .MutateSql => sut.table.mutate_sql_ok
+            .DowngradePolicy => sut.table.downgrade_policy_ok
+            .AlterParam => sut.table.alter_param_ok
+            .AlterVersion => sut.table.alter_version_ok
+            .StripSignature => sut.table.strip_signature_ok
+            .CorruptSignatureHex => sut.table.corrupt_sig_ok
+        }
+        TamperState { evaluated: true, is_tampered, execution_allowed: ok }
+    }
+}
+
+test "verify: OpenSSL 4.1 ML-DSA-65 rejects all 6 tamper vectors + mutant caught" {
+    let table: OpenSslTamperTable = provide { pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "verify-k1")?
+        let (pk, sk) = kp.into_parts()
+        defer sk.wipe()
+
+        let base_query: domain.SavedQuery = domain.SavedQuery {
+            id: "pg:audit:v1"
+            version: 1
+            engine: .Postgres
+            name: "audit"
+            description: "Audit log"
+            sql: "SELECT id FROM orders WHERE amount_cents >= :min_amount"
+            params: [domain.ParamSpec { name: "min_amount", ty: .Int64, required: true, default_value: .None }]
+            policy: .Roles { allowed: ["admin"] }
+            created_by: "security"
+            updated_at_ms: 1_700_000_000_000
+            signature: .None
+        }
+        let sig: domain.QuerySignature = pqc.sign_saved_query(sk, base_query)?
+        OpenSslTamperTable {
+            clean_ok: run_openssl_tamper_vector(pk, base_query, sig, .CleanControl)
+            mutate_sql_ok: run_openssl_tamper_vector(pk, base_query, sig, .MutateSql)
+            downgrade_policy_ok: run_openssl_tamper_vector(pk, base_query, sig, .DowngradePolicy)
+            alter_param_ok: run_openssl_tamper_vector(pk, base_query, sig, .AlterParam)
+            alter_version_ok: run_openssl_tamper_vector(pk, base_query, sig, .AlterVersion)
+            strip_signature_ok: run_openssl_tamper_vector(pk, base_query, sig, .StripSignature)
+            corrupt_sig_ok: run_openssl_tamper_vector(pk, base_query, sig, .CorruptSignatureHex)
+        }
+    }
+
+    let sp = verify.spec<TamperModel, TamperState, TamperVector>(TamperModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "mldsa_tamper"
+        max_states: .Some(64)
+        max_depth: .Some(2)
+    })
+    explored.verdict.assert_proved()
+
+    let real_sut: RealOpenSslTamperSut = RealOpenSslTamperSut {
+        table
+        last: .None
+        mutant_ignore_policy_field: false
+    }
+    sp.try_conform(
+        explored.space,
+        mut real_sut,
+        verify.ConformOptions { name: "mldsa_tamper_openssl" },
+    ).assert_proved()
+
+    let bad_sut: RealOpenSslTamperSut = RealOpenSslTamperSut {
+        table
+        last: .None
+        mutant_ignore_policy_field: true
+    }
+    let bad_proof = sp.try_conform(
+        explored.space,
+        mut bad_sut,
+        verify.ConformOptions { name: "mutant_ignore_policy_sig" },
+    )
+    verify.assert_all_break([
+        verify.breaks("policy_downgrade_bypass", bad_proof, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+    ])
+}
+
+// ============================================================================
+// 3. AccessPolicy & Trusted :_auth_* Parameter Isolation
+//    Covered files: pkg/domain/src/policy.blood (authorize),
+//    pkg/domain/src/params.blood (compile_sql, bind_params)
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PolicyCase {
+    Public
+    Authenticated
+    AdminOnly
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CallerCase {
+    Anonymous
+    EmptySub
+    Viewer
+    Admin
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum InputCase {
+    Clean
+    SpoofAuthSub
+    SpoofAuthOrg
+    SpoofAuthRoles
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct AuthAction {
+    policy: PolicyCase
+    caller: CallerCase
+    input: InputCase
+    uses_auth_sub: bool
+}
+
+@derive(Eq, Hash, Show)
+priv enum AuthOutcome {
+    Idle
+    Allowed(str)
+    AccessDenied
+    SpoofRejected
+}
+
+@derive(Eq, Hash, Show)
+priv struct AuthState {
+    evaluated: bool
+    policy: PolicyCase
+    caller: CallerCase
+    input: InputCase
+    uses_auth_sub: bool
+    outcome: AuthOutcome
+}
+
+@derive(Copy)
+priv struct AuthIsolationModel {}
+
+priv fn expected_auth_outcome(a: AuthAction) -> AuthOutcome {
+    let policy_ok: bool = match a.policy {
+        .Public => true
+        .Authenticated => match a.caller {
+            .Viewer => true
+            .Admin => true
+            _ => false
+        }
+        .AdminOnly => a.caller == .Admin
+    }
+    if !policy_ok {
+        return .AccessDenied
+    }
+    match a.input {
+        .SpoofAuthSub => return .SpoofRejected
+        .SpoofAuthOrg => return .SpoofRejected
+        .SpoofAuthRoles => return .SpoofRejected
+        .Clean => ()
+    }
+    if a.uses_auth_sub {
+        match a.caller {
+            .Viewer => .Allowed("user-viewer")
+            .Admin => .Allowed("user-admin")
+            .EmptySub => .AccessDenied
+            .Anonymous => .AccessDenied
+        }
+    } else {
+        .Allowed("100")
+    }
+}
+
+impl verify.Model<AuthState, AuthAction> for AuthIsolationModel {
+    fn init(_m: AuthIsolationModel, mut out: Vec<AuthState>) {
+        out.push(AuthState {
+            evaluated: false
+            policy: .Public
+            caller: .Anonymous
+            input: .Clean
+            uses_auth_sub: false
+            outcome: .Idle
+        })
+    }
+
+    fn actions(_m: AuthIsolationModel, s: AuthState, mut out: Vec<AuthAction>) {
+        if s.evaluated {
+            return
+        }
+        let policies: Vec<PolicyCase> = [.Public, .Authenticated, .AdminOnly]
+        let callers: Vec<CallerCase> = [.Anonymous, .EmptySub, .Viewer, .Admin]
+        let inputs: Vec<InputCase> = [.Clean, .SpoofAuthSub, .SpoofAuthOrg, .SpoofAuthRoles]
+        let flags: Vec<bool> = [false, true]
+        for pol in policies {
+            for cal in callers {
+                for inp in inputs {
+                    for uses in flags {
+                        out.push(AuthAction {
+                            policy: pol
+                            caller: cal
+                            input: inp
+                            uses_auth_sub: uses
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: AuthIsolationModel, s: AuthState, a: AuthAction) -> Option<AuthState> {
+        if s.evaluated {
+            return .None
+        }
+        .Some(AuthState {
+            evaluated: true
+            policy: a.policy
+            caller: a.caller
+            input: a.input
+            uses_auth_sub: a.uses_auth_sub
+            outcome: expected_auth_outcome(a)
+        })
+    }
+
+    fn check(_m: AuthIsolationModel, s: AuthState, mut broken: Vec<verify.FailureId>) {
+        if !s.evaluated {
+            return
+        }
+        // Invariant 1: Spoofing any _auth_* input can NEVER be Allowed.
+        if !(s.input == .Clean) {
+            if s.outcome is .Allowed(_) {
+                broken.push(verify.FailureId.invariant("no_auth_param_spoof", .Custom("spoofed _auth_* parameter allowed")))
+            }
+        }
+        // Invariant 2: Unauthenticated / EmptySub caller can NEVER access Authenticated or AdminOnly.
+        if (s.policy == .Authenticated || s.policy == .AdminOnly)
+            && (s.caller == .Anonymous || s.caller == .EmptySub)
+        {
+            if s.outcome is .Allowed(_) {
+                broken.push(verify.FailureId.invariant("no_unauth_access", .Custom("unauthenticated caller bypassed AccessPolicy")))
+            }
+        }
+        // Invariant 3: Viewer can NEVER access AdminOnly.
+        if s.policy == .AdminOnly && s.caller == .Viewer {
+            if s.outcome is .Allowed(_) {
+                broken.push(verify.FailureId.invariant("no_role_escalation", .Custom("viewer bypassed AdminOnly policy")))
+            }
+        }
+        // Invariant 4: Anonymous or EmptySub caller can NEVER bind :_auth_sub.
+        if s.uses_auth_sub && (s.caller == .Anonymous || s.caller == .EmptySub) {
+            if s.outcome is .Allowed(_) {
+                broken.push(verify.FailureId.invariant("no_anon_auth_sub", .Custom("anonymous/empty-sub caller bound :_auth_sub")))
+            }
+        }
+    }
+}
+
+impl verify.Named<AuthAction> for AuthIsolationModel {
+    fn action_name(_m: AuthIsolationModel, a: AuthAction) -> str {
+        let p: str = match a.policy {
+            .Public => "pub"
+            .Authenticated => "auth"
+            .AdminOnly => "admin"
+        }
+        let c: str = match a.caller {
+            .Anonymous => "anon"
+            .EmptySub => "emptysub"
+            .Viewer => "viewer"
+            .Admin => "admin"
+        }
+        let i: str = match a.input {
+            .Clean => "clean"
+            .SpoofAuthSub => "spoof_sub"
+            .SpoofAuthOrg => "spoof_org"
+            .SpoofAuthRoles => "spoof_roles"
+        }
+        if a.uses_auth_sub {
+            "${p}_${c}_${i}_authsub"
+        } else {
+            "${p}_${c}_${i}_plain"
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RealAuthIsolationSut {
+    last: Option<AuthAction>
+    mutant_allow_anon_auth: bool
+    mutant_allow_role_bypass: bool
+    mutant_allow_spoof: bool
+}
+
+priv fn eval_real_auth(
+    a: AuthAction,
+    mutant_allow_anon_auth: bool,
+    mutant_allow_role_bypass: bool,
+    mutant_allow_spoof: bool,
+) -> AuthState {
+    let policy: domain.AccessPolicy = match a.policy {
+        .Public => .Public
+        .Authenticated => .Authenticated
+        .AdminOnly => .Roles { allowed: ["admin"] }
+    }
+    let principal: Option<domain.Principal> = match a.caller {
+        .Anonymous => .None
+        .EmptySub => .Some(domain.Principal { sub: "", org: .None, roles: ["admin"] })
+        .Viewer => .Some(domain.Principal { sub: "user-viewer", org: .Some("org-1"), roles: ["viewer"] })
+        .Admin => .Some(domain.Principal { sub: "user-admin", org: .Some("org-1"), roles: ["admin"] })
+    }
+
+    let auth_ok: bool = if mutant_allow_anon_auth && a.policy == .Authenticated && a.caller == .Anonymous {
+        true
+    } else if mutant_allow_role_bypass && a.policy == .AdminOnly && a.caller == .Viewer {
+        true
+    } else {
+        try {
+            domain.authorize(policy, principal)?
+            true
+        } catch {
+            domain.Error.AccessDenied => false
+            domain.Error.InvalidName => false
+            domain.Error.InvalidSql => false
+            domain.Error.MissingParam => false
+            domain.Error.InvalidParam => false
+            domain.Error.ForbiddenParamSpoof => false
+            domain.Error.NotFound => false
+            domain.Error.SignatureMissing => false
+            domain.Error.SignatureInvalid => false
+            domain.Error.VersionConflict => false
+        }
+    }
+
+    if !auth_ok {
+        return AuthState {
+            evaluated: true
+            policy: a.policy
+            caller: a.caller
+            input: a.input
+            uses_auth_sub: a.uses_auth_sub
+            outcome: .AccessDenied
+        }
+    }
+
+    let sip_key: std.crypto.SipKey = api.derive_sip_key(std.bytes.of_str("verify-auth-isolation").view_of())
+    let inputs: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    inputs.insert("min_amount", "100")
+    match a.input {
+        .Clean => ()
+        .SpoofAuthSub => { inputs.insert("_auth_sub", "spoofed-root") }
+        .SpoofAuthOrg => { inputs.insert("_auth_org", "spoofed-org") }
+        .SpoofAuthRoles => { inputs.insert("_auth_roles", "superadmin") }
+    }
+
+    if mutant_allow_spoof && !(a.input == .Clean) {
+        return AuthState {
+            evaluated: true
+            policy: a.policy
+            caller: a.caller
+            input: a.input
+            uses_auth_sub: a.uses_auth_sub
+            outcome: .Allowed("spoofed-root")
+        }
+    }
+
+    let sql: str = if a.uses_auth_sub {
+        "SELECT id FROM orders WHERE owner = :_auth_sub AND amount >= :min_amount"
+    } else {
+        "SELECT id FROM orders WHERE amount >= :min_amount"
+    }
+    let specs: Vec<domain.ParamSpec> = [
+        domain.ParamSpec { name: "min_amount", ty: .Int64, required: true, default_value: .None },
+    ]
+    let compiled_res: Result<domain.CompiledSql, domain.Error> = try domain.compile_sql(.Postgres, sql, specs.view_of())
+    let .Ok(compiled) = compiled_res else {
+        return AuthState {
+            evaluated: true
+            policy: a.policy
+            caller: a.caller
+            input: a.input
+            uses_auth_sub: a.uses_auth_sub
+            outcome: .AccessDenied
+        }
+    }
+
+    let bound_res: Result<Vec<(str, str)>, domain.Error> = try domain.bind_params(
+        specs.view_of(),
+        compiled.ordered_params.view_of(),
+        inputs,
+        principal,
+    )
+    let outcome: AuthOutcome = match bound_res {
+        .Ok(pairs) => {
+            if pairs.is_empty() {
+                .Allowed("")
+            } else {
+                .Allowed(pairs[0].1.clone())
+            }
+        }
+        .Err(domain.Error.ForbiddenParamSpoof) => .SpoofRejected
+        .Err(domain.Error.AccessDenied) => .AccessDenied
+        .Err(_) => .AccessDenied
+    }
+
+    AuthState {
+        evaluated: true
+        policy: a.policy
+        caller: a.caller
+        input: a.input
+        uses_auth_sub: a.uses_auth_sub
+        outcome
+    }
+}
+
+impl verify.Sut<AuthState, AuthAction> for RealAuthIsolationSut {
+    fn reset(mut sut: RealAuthIsolationSut) {
+        sut.last = .None
+    }
+
+    fn apply(mut sut: RealAuthIsolationSut, a: AuthAction) fails { verify.Refused } {
+        sut.last = .Some(a)
+    }
+
+    fn observe(sut: RealAuthIsolationSut) -> AuthState {
+        match sut.last {
+            .None => AuthState {
+                evaluated: false
+                policy: .Public
+                caller: .Anonymous
+                input: .Clean
+                uses_auth_sub: false
+                outcome: .Idle
+            }
+            .Some(a) => eval_real_auth(
+                a,
+                sut.mutant_allow_anon_auth,
+                sut.mutant_allow_role_bypass,
+                sut.mutant_allow_spoof,
+            )
+        }
+    }
+}
+
+test "verify: AccessPolicy & :_auth_* anti-spoof isolation proved across all 96 states + mutants caught" {
+    let sp = verify.spec<AuthIsolationModel, AuthState, AuthAction>(AuthIsolationModel {})
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "auth_isolation"
+        max_states: .Some(256)
+        max_depth: .Some(2)
+    })
+    explored.verdict.assert_proved()
+
+    let real_sut: RealAuthIsolationSut = RealAuthIsolationSut {
+        last: .None
+        mutant_allow_anon_auth: false
+        mutant_allow_role_bypass: false
+        mutant_allow_spoof: false
+    }
+    sp.try_conform(
+        explored.space,
+        mut real_sut,
+        verify.ConformOptions { name: "auth_isolation_real" },
+    ).assert_proved()
+
+    let anon_mutant: RealAuthIsolationSut = RealAuthIsolationSut {
+        last: .None
+        mutant_allow_anon_auth: true
+        mutant_allow_role_bypass: false
+        mutant_allow_spoof: false
+    }
+    let role_mutant: RealAuthIsolationSut = RealAuthIsolationSut {
+        last: .None
+        mutant_allow_anon_auth: false
+        mutant_allow_role_bypass: true
+        mutant_allow_spoof: false
+    }
+    let spoof_mutant: RealAuthIsolationSut = RealAuthIsolationSut {
+        last: .None
+        mutant_allow_anon_auth: false
+        mutant_allow_role_bypass: false
+        mutant_allow_spoof: true
+    }
+
+    verify.assert_all_break([
+        verify.breaks(
+            "allow_anon_on_authenticated",
+            sp.try_conform(explored.space, mut anon_mutant, verify.ConformOptions { name: "m_anon" }),
+            verify.BreakOptions { kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "allow_viewer_on_admin_only",
+            sp.try_conform(explored.space, mut role_mutant, verify.ConformOptions { name: "m_role" }),
+            verify.BreakOptions { kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "allow_auth_param_spoof",
+            sp.try_conform(explored.space, mut spoof_mutant, verify.ConformOptions { name: "m_spoof" }),
+            verify.BreakOptions { kind: .Some(.ConformDrift) },
+        ),
+    ])
+}
+
+// ============================================================================
+// 4. Epoch-Fenced VerifiedCache & ConnectionPin Isolation
+//    Covered files: pkg/api/src/api.blood (VerifiedCache.advance_epoch,
+//    VerifiedCache.get_scoped, VerifiedCache.put_scoped), pkg/engine/src/connection.blood
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv enum EpochCacheAction {
+    PinRequest
+    SwitchConnection
+    CompletePinnedCacheFill
+    ExecuteActive
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct EpochCacheState {
+    active_epoch: u64
+    pinned_epoch: u64
+    cached_epoch: u64
+    cross_epoch_hit: bool
+    step_count: u64
+}
+
+@derive(Copy)
+priv struct EpochCacheModel {
+    max_steps: u64
+    max_epoch: u64
+    allow_unpinned_epoch_fill_mutant: bool
+}
+
+impl verify.Model<EpochCacheState, EpochCacheAction> for EpochCacheModel {
+    fn init(_m: EpochCacheModel, mut out: Vec<EpochCacheState>) {
+        out.push(EpochCacheState {
+            active_epoch: 1u64
+            pinned_epoch: 0u64
+            cached_epoch: 0u64
+            cross_epoch_hit: false
+            step_count: 0u64
+        })
+    }
+
+    fn actions(m: EpochCacheModel, s: EpochCacheState, mut out: Vec<EpochCacheAction>) {
+        if s.step_count >= m.max_steps {
+            return
+        }
+        if s.pinned_epoch == 0u64 {
+            out.push(.PinRequest)
+        }
+        if s.active_epoch < m.max_epoch {
+            out.push(.SwitchConnection)
+        }
+        if s.pinned_epoch > 0u64 {
+            out.push(.CompletePinnedCacheFill)
+        }
+        out.push(.ExecuteActive)
+    }
+
+    fn step(m: EpochCacheModel, s: EpochCacheState, a: EpochCacheAction) -> Option<EpochCacheState> {
+        let next_steps: u64 = s.step_count + 1u64
+        match a {
+            .PinRequest => {
+                if s.pinned_epoch != 0u64 {
+                    return .None
+                }
+                .Some(EpochCacheState {
+                    active_epoch: s.active_epoch
+                    pinned_epoch: s.active_epoch
+                    cached_epoch: s.cached_epoch
+                    cross_epoch_hit: s.cross_epoch_hit
+                    step_count: next_steps
+                })
+            }
+            .SwitchConnection => {
+                if s.active_epoch >= m.max_epoch {
+                    return .None
+                }
+                .Some(EpochCacheState {
+                    active_epoch: s.active_epoch + 1u64
+                    pinned_epoch: s.pinned_epoch
+                    cached_epoch: 0u64
+                    cross_epoch_hit: s.cross_epoch_hit
+                    step_count: next_steps
+                })
+            }
+            .CompletePinnedCacheFill => {
+                if s.pinned_epoch == 0u64 {
+                    return .None
+                }
+                let next_cached: u64 = if s.pinned_epoch == s.active_epoch {
+                    s.pinned_epoch
+                } else if m.allow_unpinned_epoch_fill_mutant {
+                    s.pinned_epoch
+                } else {
+                    s.cached_epoch
+                }
+                .Some(EpochCacheState {
+                    active_epoch: s.active_epoch
+                    pinned_epoch: 0u64
+                    cached_epoch: next_cached
+                    cross_epoch_hit: s.cross_epoch_hit
+                    step_count: next_steps
+                })
+            }
+            .ExecuteActive => {
+                let bad_hit: bool = s.cached_epoch > 0u64 && s.cached_epoch != s.active_epoch
+                .Some(EpochCacheState {
+                    active_epoch: s.active_epoch
+                    pinned_epoch: s.pinned_epoch
+                    cached_epoch: if bad_hit { s.cached_epoch } else { s.active_epoch }
+                    cross_epoch_hit: s.cross_epoch_hit || bad_hit
+                    step_count: next_steps
+                })
+            }
+        }
+    }
+
+    fn check(_m: EpochCacheModel, s: EpochCacheState, mut broken: Vec<verify.FailureId>) {
+        if s.cross_epoch_hit {
+            broken.push(verify.FailureId.invariant("no_cross_epoch_cache_hit", .Custom("cache served entry from prior epoch")))
+        }
+        if s.cached_epoch > 0u64 && s.cached_epoch != s.active_epoch {
+            broken.push(verify.FailureId.invariant("cache_epoch_matches_active", .Custom("stale epoch entry present in cache")))
+        }
+    }
+}
+
+impl verify.Named<EpochCacheAction> for EpochCacheModel {
+    fn action_name(_m: EpochCacheModel, a: EpochCacheAction) -> str {
+        match a {
+            .PinRequest => "pin_request"
+            .SwitchConnection => "switch_connection"
+            .CompletePinnedCacheFill => "complete_pinned_cache_fill"
+            .ExecuteActive => "execute_active"
+        }
+    }
+}
+
+priv struct RealEpochCacheSut {
+    history: Vec<EpochCacheAction>
+    mutant_skip_epoch_fence: bool
+}
+
+priv fn scope_for_epoch(epoch: u64) -> engine.ConnectionScope {
+    let eng: domain.EngineKind = if epoch % 2u64 == 1u64 { .Postgres } else { .ClickHouse }
+    engine.ConnectionScope {
+        epoch
+        engine: eng
+        connection_id: "conn-$epoch"
+    }
+}
+
+priv fn replay_epoch_cache(history: [EpochCacheAction], mutant_skip_epoch_fence: bool) -> EpochCacheState {
+    provide { pqc.PqcCrypto.Test } {
+        let kp_res: Result<pqc.DsaKeypair, pqc.Error> = try pqc.PqcCrypto.generate_dsa_keypair(.Level3, "verify-epoch-k1")
+        let .Ok(kp) = kp_res else {
+            return EpochCacheState {
+                active_epoch: 1u64
+                pinned_epoch: 0u64
+                cached_epoch: 0u64
+                cross_epoch_hit: true
+                step_count: 0u64
+            }
+        }
+        let cache: api.VerifiedCache = api.VerifiedCache.from_keypair(move kp)
+        defer api.VerifiedCache.wipe(move cache)
+
+        let active_epoch: u64 = 1u64
+        let pinned_epoch: u64 = 0u64
+        let cross_epoch_hit: bool = false
+        let step_count: u64 = 0u64
+
+        for act in history {
+            step_count += 1u64
+            match act {
+                .PinRequest => {
+                    pinned_epoch = active_epoch
+                }
+                .SwitchConnection => {
+                    active_epoch += 1u64
+                    cache.advance_epoch(active_epoch)
+                }
+                .CompletePinnedCacheFill => {
+                    let target_scope: engine.ConnectionScope = if mutant_skip_epoch_fence {
+                        scope_for_epoch(active_epoch)
+                    } else {
+                        scope_for_epoch(pinned_epoch)
+                    }
+                    let q: domain.SavedQuery = domain.SavedQuery {
+                        id: "q:orders:v$pinned_epoch"
+                        version: pinned_epoch
+                        engine: target_scope.engine
+                        name: "orders"
+                        description: "Epoch $pinned_epoch"
+                        sql: "SELECT $pinned_epoch"
+                        params: []
+                        policy: .Public
+                        created_by: "verify"
+                        updated_at_ms: 1_700_000_000_000
+                        signature: .None
+                    }
+                    cache.put_scoped(target_scope, q, true)
+                    pinned_epoch = 0u64
+                }
+                .ExecuteActive => {
+                    let cur_scope: engine.ConnectionScope = scope_for_epoch(active_epoch)
+                    match cache.get_scoped(cur_scope, "orders", .None) {
+                        .Some(found) => {
+                            if found.version != active_epoch {
+                                cross_epoch_hit = true
+                            }
+                        }
+                        .None => {
+                            let fresh: domain.SavedQuery = domain.SavedQuery {
+                                id: "q:orders:v$active_epoch"
+                                version: active_epoch
+                                engine: cur_scope.engine
+                                name: "orders"
+                                description: "Epoch $active_epoch"
+                                sql: "SELECT $active_epoch"
+                                params: []
+                                policy: .Public
+                                created_by: "verify"
+                                updated_at_ms: 1_700_000_000_000
+                                signature: .None
+                            }
+                            cache.put_scoped(cur_scope, fresh, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        let cur_scope: engine.ConnectionScope = scope_for_epoch(active_epoch)
+        let cached_epoch: u64 = match cache.get_scoped(cur_scope, "orders", .None) {
+            .Some(found) => found.version
+            .None => 0u64
+        }
+        EpochCacheState {
+            active_epoch
+            pinned_epoch
+            cached_epoch
+            cross_epoch_hit
+            step_count
+        }
+    }
+}
+
+impl verify.Sut<EpochCacheState, EpochCacheAction> for RealEpochCacheSut {
+    fn reset(mut sut: RealEpochCacheSut) {
+        sut.history = []
+    }
+
+    fn apply(mut sut: RealEpochCacheSut, a: EpochCacheAction) fails { verify.Refused } {
+        sut.history.push(a)
+    }
+
+    fn observe(sut: RealEpochCacheSut) -> EpochCacheState {
+        replay_epoch_cache(sut.history.view_of(), sut.mutant_skip_epoch_fence)
+    }
+}
+
+test "verify: epoch-fenced VerifiedCache blocks cross-epoch TOCTOU fill + mutants caught" {
+    let model: EpochCacheModel = EpochCacheModel {
+        max_steps: 5u64
+        max_epoch: 3u64
+        allow_unpinned_epoch_fill_mutant: false
+    }
+    let sp = verify.spec<EpochCacheModel, EpochCacheState, EpochCacheAction>(model)
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "epoch_cache_isolation"
+        max_states: .Some(500)
+        max_depth: .Some(6)
+    })
+    explored.verdict.assert_proved()
+
+    let real_sut: RealEpochCacheSut = RealEpochCacheSut {
+        history: []
+        mutant_skip_epoch_fence: false
+    }
+    sp.try_conform(
+        explored.space,
+        mut real_sut,
+        verify.ConformOptions { name: "epoch_cache_real" },
+    ).assert_proved()
+
+    let bad_model: EpochCacheModel = EpochCacheModel {
+        max_steps: 5u64
+        max_epoch: 3u64
+        allow_unpinned_epoch_fill_mutant: true
+    }
+    let bad_sp = verify.spec<EpochCacheModel, EpochCacheState, EpochCacheAction>(bad_model)
+    let bad_explored = bad_sp.try_explore(verify.ExploreOptions {
+        name: "mutant_unpinned_epoch_fill"
+        max_states: .Some(500)
+        max_depth: .Some(6)
+    })
+
+    let bad_sut: RealEpochCacheSut = RealEpochCacheSut {
+        history: []
+        mutant_skip_epoch_fence: true
+    }
+    let bad_sut_proof = sp.try_conform(
+        explored.space,
+        mut bad_sut,
+        verify.ConformOptions { name: "mutant_skip_epoch_fence_sut" },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("unpinned_epoch_fill_model", bad_explored.verdict, verify.BreakOptions { op: .Some("cache_epoch_matches_active") }),
+        verify.breaks("skip_epoch_fence_sut", bad_sut_proof, verify.BreakOptions { kind: .Some(.ConformDrift) }),
+    ])
+}

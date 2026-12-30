@@ -1,0 +1,23 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    entry: "server.main"
+    src: "src"
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "engine", source: .Path { path: "../../pkg/engine" } }
+        Dep { name: "pqc", source: .Path { path: "../../pkg/pqc" }, allow_ffi: true }
+        Dep { name: "auth", source: .Path { path: "../../pkg/auth" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "engine_pg", source: .Path { path: "../../pkg/engine_pg" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "engine_ch", source: .Path { path: "../../pkg/engine_ch" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "engine_router", source: .Path { path: "../../pkg/engine_router" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "api", source: .Path { path: "../../pkg/api" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp_srv", source: .Path { path: "../../pkg/mcp_srv" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

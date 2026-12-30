@@ -1,0 +1,17 @@
+namespace studio_web
+
+@export("studio_editor_tokens")
+pub fn studio_editor_tokens(raw: [u8], mut out: [u8]) -> u32 {
+    let tokens: Vec<studio_ui.EditorToken> = studio_ui.editor_tokens(std.text.from_utf8_lossy(raw))
+    let data: Vec<u8> = std.bytes.of_str(std.json.encode<Vec<studio_ui.EditorToken>>(tokens))
+    if data.len() > out.len() { return 0u32 }
+    for i in 0u64..data.len() { out[i] = data[i] }
+    data.len().to_u32()
+}
+
+test "native editor tokens preserve unicode, whitespace and blank lines" {
+    let sql: str = "SELECT 'é', :name\n\n  -- example\n"
+    let rebuilt: str = ""
+    for tok in studio_ui.editor_tokens(sql) { rebuilt = "${rebuilt}${tok.text}" }
+    assert rebuilt == sql
+}

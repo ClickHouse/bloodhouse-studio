@@ -1,0 +1,114 @@
+namespace domain
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum EngineKind {
+    Postgres
+    ClickHouse
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ParamType {
+    Text
+    Int64
+    Float64
+    Bool
+    Timestamp
+    Uuid
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParamSpec {
+    pub name: str
+    pub ty: ParamType
+    pub required: bool = true
+    pub default_value: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AccessPolicy {
+    Public
+    Authenticated
+    Roles { allowed: Vec<str> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub sub: str
+    pub org: Option<str> = .None
+    pub roles: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QuerySignature {
+    pub alg: str
+    pub key_id: str
+    pub sig_hex: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeyEnvelope {
+    pub alg: str
+    pub key_id: str
+    pub kem_ct_hex: str
+    pub nonce_hex: str
+    pub ciphertext_hex: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedQuery {
+    pub id: str
+    pub version: u64
+    pub engine: EngineKind
+    pub name: str
+    pub description: str
+    pub sql: str
+    pub params: Vec<ParamSpec>
+    pub policy: AccessPolicy
+    pub created_by: str
+    pub updated_at_ms: i64
+    pub signature: Option<QuerySignature> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnMeta {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TableMeta {
+    pub schema: str
+    pub name: str
+    pub columns: Vec<ColumnMeta>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CellValue {
+    Null
+    Text(str)
+    Int64(i64)
+    Float64(f64)
+    Bool(bool)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>
+    pub rows: Vec<Vec<CellValue>>
+    pub row_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidName
+    InvalidParam
+    MissingParam
+    ForbiddenParamSpoof
+    AccessDenied
+    InvalidSql
+    NotFound
+    SignatureMissing
+    SignatureInvalid
+    VersionConflict
+}

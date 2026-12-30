@@ -1,0 +1,355 @@
+namespace engine_pg
+
+priv fn test_secure_map() -> std.SecureMap<str, str> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_pg_tk1"))
+}
+
+priv fn seed_sample_tables() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY,
+            org TEXT NOT NULL,
+            email TEXT NOT NULL,
+            score REAL NOT NULL
+        );
+        INSERT INTO users (id, org, email, score) VALUES
+            (1, 'acme', 'alice@acme.io', 95.5),
+            (2, 'acme', 'bob@acme.io', 82.0),
+            (3, 'globex', 'carol@globex.io', 99.0);
+        """)?
+}
+
+test "postgres DDL constants, invalidation payload, and URL config parsing" {
+    assert NOTIFY_CHANNEL == "bloodbaas_query_invalidated"
+    assert PG_BOOTSTRAP_SQL.contains("CREATE SCHEMA IF NOT EXISTS _bloodbaas")
+    assert PG_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries")
+    assert PG_BOOTSTRAP_SQL.contains("PRIMARY KEY (name, version)")
+    assert SQLITE_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodbaas_saved_queries")
+
+    let payload: str = invalidation_payload("active_users", 3)
+    assert payload == "{\"engine\":\"postgres\",\"name\":\"active_users\",\"version\":3}"
+
+    let cfg: sql.pg.PoolConfig = parse_pg_config("postgres://bloodbaas:s3cret@db.internal:5433/prod?sslmode=require&application_name=bloodbaas")?
+    assert cfg.pg.host == "db.internal"
+    assert cfg.pg.port == 5433u16
+    assert cfg.pg.user == "bloodbaas"
+    assert cfg.pg.database == "prod"
+    assert cfg.pg.application_name == "bloodbaas"
+
+    let bad_scheme: Result<sql.pg.PoolConfig, engine.Error> = try parse_pg_config("mysql://user:pass@localhost/db")
+    assert bad_scheme is .Err(.ConnectionFailed(_))
+
+    let bad_empty: Result<sql.pg.PoolConfig, engine.Error> = try parse_pg_config("")
+    assert bad_empty is .Err(.ConnectionFailed(_))
+}
+
+test "idempotent bootstrap, save_query ML-DSA-65 signing, versioning, introspection, and execution" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, pqc.PqcCrypto.OpenSsl } {
+        seed_sample_tables()?
+
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "pg-mldsa65-01")?
+        let keys: KeyRing = KeyRing.from_keypair(move kp)
+
+        provide { Postgres(move keys, .SqliteTest) } {
+            assert engine.QueryEngine.engine_kind() == .Postgres
+
+            // Bootstrap must be idempotent across repeated invocations
+            engine.QueryEngine.bootstrap()?
+            engine.QueryEngine.bootstrap()?
+
+            // Schema introspection returns live tables/columns and excludes internal catalog table
+            let tables: Vec<domain.TableMeta> = engine.QueryEngine.introspect_schema()?
+            assert tables.len() == 1
+            assert tables[0].name == "users"
+            assert tables[0].columns.len() == 4
+            assert tables[0].columns[0].name == "id"
+            assert tables[0].columns[1].name == "org"
+            assert !tables[0].columns[1].nullable
+
+            // EXPLAIN accepts valid parameterized SQL and rejects bad SQL / missing table / multi-statement
+            let specs: Vec<domain.ParamSpec> = [
+                domain.ParamSpec { name: "min_score", ty: .Float64, required: false, default_value: .Some("80.0") },
+            ]
+            engine.QueryEngine.explain(
+                "SELECT id, email, score FROM users WHERE org = :_auth_org AND score >= :min_score ORDER BY id ASC",
+                specs.view_of(),
+            )?
+
+            let missing_table: Result<(), engine.Error> = try engine.QueryEngine.explain(
+                "SELECT * FROM nonexistent_table",
+                [],
+            )
+            assert missing_table is .Err(.QueryFailed(_))
+
+            let multi_stmt: Result<(), engine.Error> = try engine.QueryEngine.explain(
+                "SELECT 1; DROP TABLE users",
+                [],
+            )
+            assert multi_stmt == .Err(.Domain(.InvalidSql))
+
+            // Save v1: signs with real OpenSSL 4.1 ML-DSA-65 and persists in SQL catalog
+            let v1: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "org_users"
+                description: "Users in caller org above score threshold"
+                sql: "SELECT id, email, score FROM users WHERE org = :_auth_org AND score >= :min_score ORDER BY id ASC"
+                params: specs.clone()
+                policy: .Authenticated
+                created_by: "oidc|alice"
+            })?
+            assert v1.version == 1
+            assert v1.id == "pg:org_users:v1"
+            assert v1.engine == .Postgres
+            assert v1.updated_at_ms > 0
+            let .Some(sig1) = v1.signature else {
+                assert false
+                return
+            }
+            assert sig1.alg == "ML-DSA-65"
+            assert sig1.key_id == "pg-mldsa65-01"
+            assert !sig1.sig_hex.is_empty()
+
+            // Save v2: increments version monotonically
+            let v2: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "org_users"
+                description: "Users in caller org (v2)"
+                sql: "SELECT id, email FROM users WHERE org = :_auth_org AND (email = :email OR :email = '*') ORDER BY id ASC"
+                params: [domain.ParamSpec { name: "email", ty: .Text, required: false, default_value: .Some("*") }]
+                policy: .Roles { allowed: ["analyst", "admin"] }
+                created_by: "oidc|bob"
+            })?
+            assert v2.version == 2
+            assert v2.id == "pg:org_users:v2"
+
+            // Save second distinct query
+            let q_count: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "user_count"
+                description: "Total user count"
+                sql: "SELECT COUNT(*) AS total FROM users"
+                params: []
+                policy: .Public
+                created_by: "oidc|alice"
+            })?
+            assert q_count.version == 1
+
+            // get_query returns verified pinned v1 and latest v2
+            let got_v1: domain.SavedQuery = engine.QueryEngine.get_query("org_users", .Some(1))?
+            assert got_v1 == v1
+            let got_latest: domain.SavedQuery = engine.QueryEngine.get_query("org_users", .None)?
+            assert got_latest == v2
+            assert (try engine.QueryEngine.get_query("missing", .None)) == .Err(.Domain(.NotFound))
+            assert (try engine.QueryEngine.get_query("org_users", .Some(0))) == .Err(.Domain(.NotFound))
+
+            // list_queries returns latest verified revision per query name
+            let listed: Vec<domain.SavedQuery> = engine.QueryEngine.list_queries()?
+            assert listed.len() == 2
+            assert listed[0].name == "org_users"
+            assert listed[0].version == 2
+            assert listed[1].name == "user_count"
+            assert listed[1].version == 1
+
+            // Execute compiled v1 with bound parameters (including repeated/trusted _auth_org)
+            let compiled_v1: domain.CompiledSql = domain.compile_sql(.Postgres, got_v1.sql, got_v1.params.view_of())?
+            let inputs: std.SecureMap<str, str> = test_secure_map()
+            inputs.insert("min_score", "90.0")
+            let principal: domain.Principal = domain.Principal {
+                sub: "user-1"
+                org: .Some("acme")
+                roles: ["analyst"]
+            }
+            let bound_v1: Vec<(str, str)> = domain.bind_params(
+                got_v1.params.view_of(),
+                compiled_v1.ordered_params.view_of(),
+                inputs,
+                .Some(principal.clone()),
+            )?
+            let res_v1: domain.QueryResult = engine.QueryEngine.execute_compiled(compiled_v1, bound_v1.view_of())?
+            assert res_v1.row_count == 1
+            assert res_v1.columns.len() == 3
+            assert res_v1.columns[0].name == "id"
+            assert res_v1.columns[1].name == "email"
+            assert res_v1.columns[2].name == "score"
+            assert res_v1.rows[0][0] == .Int64(1)
+            assert res_v1.rows[0][1] == .Text("alice@acme.io")
+            assert res_v1.rows[0][2] == .Float64(95.5)
+
+            // Execute compiled v2 with repeated placeholder ($2 used twice)
+            let compiled_v2: domain.CompiledSql = domain.compile_sql(.Postgres, got_latest.sql, got_latest.params.view_of())?
+            let inputs_v2: std.SecureMap<str, str> = test_secure_map()
+            let bound_v2: Vec<(str, str)> = domain.bind_params(
+                got_latest.params.view_of(),
+                compiled_v2.ordered_params.view_of(),
+                inputs_v2,
+                .Some(principal.clone()),
+            )?
+            // SQL injection payload in bound parameter is treated strictly as literal data
+            let sqli_inputs: std.SecureMap<str, str> = test_secure_map()
+            sqli_inputs.insert("email", "' OR '1'='1")
+            let sqli_bound: Vec<(str, str)> = domain.bind_params(
+                got_latest.params.view_of(),
+                compiled_v2.ordered_params.view_of(),
+                sqli_inputs,
+                .Some(principal),
+            )?
+            let sqli_res: domain.QueryResult = engine.QueryEngine.execute_compiled(compiled_v2, sqli_bound.view_of())?
+            assert sqli_res.row_count == 0
+
+            // Mismatched bound parameter count or names fail closed
+            let bad_bound_count: Result<domain.QueryResult, engine.Error> = try engine.QueryEngine.execute_compiled(compiled_v2, [])
+            assert bad_bound_count == .Err(.Domain(.InvalidParam))
+            let bad_bound_name: Result<domain.QueryResult, engine.Error> = try engine.QueryEngine.execute_compiled(
+                compiled_v2,
+                [("_auth_org", "acme"), ("wrong_name", "*")],
+            )
+            assert bad_bound_name == .Err(.Domain(.InvalidParam))
+
+            let res_v2: domain.QueryResult = engine.QueryEngine.execute_compiled(
+                compiled_v2,
+                bound_v2.view_of(),
+            )?
+            assert res_v2.row_count == 2
+            assert res_v2.rows[0][1] == .Text("alice@acme.io")
+            assert res_v2.rows[1][1] == .Text("bob@acme.io")
+        }
+    }
+}
+
+test "direct DB SQL tampering fails closed on get_query and list_queries" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, pqc.PqcCrypto.OpenSsl } {
+        seed_sample_tables()?
+
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "pg-tamper-key")?
+        let keys: KeyRing = KeyRing.from_keypair(move kp)
+
+        provide { Postgres(move keys, .SqliteTest) } {
+            engine.QueryEngine.bootstrap()?
+
+            let saved: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "safe_lookup"
+                description: "Signed query"
+                sql: "SELECT id, email FROM users WHERE org = :_auth_org"
+                params: []
+                policy: .Authenticated
+                created_by: "oidc|alice"
+            })?
+            assert saved.version == 1
+
+            // Sanity check: untampered read passes verification
+            let verified: domain.SavedQuery = engine.QueryEngine.get_query("safe_lookup", .None)?
+            assert verified.sql == saved.sql
+
+            // Direct DB-side tampering bypassing BloodBaas API
+            let changed: i64 = sql.exec(
+                "UPDATE _bloodbaas_saved_queries SET sql_text = ?1 WHERE name = ?2",
+                [sql.text("SELECT 999"), sql.text("safe_lookup")],
+            )?
+            assert changed == 1
+
+            // Both get_query and list_queries MUST fail closed with SignatureError
+            let get_err: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("safe_lookup", .None)
+            assert get_err is .Err(.SignatureError(_))
+
+            let list_err: Result<Vec<domain.SavedQuery>, engine.Error> = try engine.QueryEngine.list_queries()
+            assert list_err is .Err(.SignatureError(_))
+
+            // Restore sql_text, then tamper policy_json (escalating Authenticated -> Public)
+            let _ = sql.exec(
+                "UPDATE _bloodbaas_saved_queries SET sql_text = ?1, policy_json = ?2 WHERE name = ?3",
+                [sql.text(saved.sql), sql.text(std.json.encode(domain.AccessPolicy.Public)), sql.text("safe_lookup")],
+            )?
+            let policy_tamper_err: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("safe_lookup", .None)
+            assert policy_tamper_err is .Err(.SignatureError(_))
+
+            // Restore policy_json, then strip sig_hex -> missing signature fails closed
+            let _ = sql.exec(
+                "UPDATE _bloodbaas_saved_queries SET policy_json = ?1, sig_hex = '' WHERE name = ?2",
+                [sql.text(std.json.encode(saved.policy)), sql.text("safe_lookup")],
+            )?
+            let missing_sig_err: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("safe_lookup", .None)
+            assert missing_sig_err is .Err(.SignatureError(_))
+        }
+    }
+}
+
+test "postgres dialect issues pg_notify and information_schema SQL via sql.Recorder" {
+    provide { pqc.PqcCrypto.Test } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "rec-key")?
+        let keys: KeyRing = KeyRing.from_keypair(move kp)
+
+        provide { sql.Recorder(.Postgres), Postgres(move keys, .Postgres) } {
+            sql.RecorderCtrl.push_script_ok()
+            engine.QueryEngine.bootstrap()?
+
+            sql.RecorderCtrl.push_rows(sql.Rows {
+                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable"]
+                items: [
+                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("id"), sql.text("bigint"), sql.text("NO")] },
+                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("total"), sql.text("numeric"), sql.text("YES")] },
+                ]
+            })
+            let tables: Vec<domain.TableMeta> = engine.QueryEngine.introspect_schema()?
+            assert tables.len() == 1
+            assert tables[0].schema == "public"
+            assert tables[0].name == "orders"
+            assert tables[0].columns.len() == 2
+            assert !tables[0].columns[0].nullable
+            assert tables[0].columns[1].nullable
+
+            // Queue responses for save_query:
+            // 1) EXPLAIN query
+            // 2) BEGIN transaction
+            // 3) SELECT COALESCE(MAX(version), 0) + 1
+            // 4) SELECT db_now_ms
+            // 5) INSERT INTO _bloodbaas.saved_queries
+            // 6) COMMIT transaction
+            // 7) SELECT pg_notify($1, $2)
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["QUERY PLAN"], items: [] })
+            sql.RecorderCtrl.push_begin(1)
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["next_ver"], items: [sql.Record { vals: [sql.int(1)] }] })
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["now_ms"], items: [sql.Record { vals: [sql.int(1_766_760_000_000)] }] })
+            sql.RecorderCtrl.push_exec(1)
+            sql.RecorderCtrl.push_commit_ok()
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["pg_notify"], items: [] })
+
+            let saved: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                name: "recent_orders"
+                description: "Recent orders by org"
+                sql: "SELECT id, total FROM orders WHERE org = :_auth_org LIMIT :limit"
+                params: [domain.ParamSpec { name: "limit", ty: .Int64, required: true, default_value: .None }]
+                policy: .Authenticated
+                created_by: "oidc|alice"
+            })?
+            assert saved.version == 1
+            assert saved.id == "pg:recent_orders:v1"
+
+            let calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+            assert calls.len() == 9
+            assert calls[0] == .ExecScript { sql: PG_BOOTSTRAP_SQL }
+            let last_call: sql.RecordedCall = calls[8].clone()
+            assert last_call == .Query {
+                sql: "SELECT pg_notify($1, $2)"
+                params: [sql.text(NOTIFY_CHANNEL), sql.text(invalidation_payload("recent_orders", 1))]
+            }
+
+            // Verify native Postgres $1/$2 execution passes compiled SQL verbatim with bound params
+            sql.RecorderCtrl.push_rows(sql.Rows {
+                columns: ["id", "total"]
+                items: [sql.Record { vals: [sql.int(7), sql.real(42.5)] }]
+            })
+            let compiled: domain.CompiledSql = domain.compile_sql(.Postgres, saved.sql, saved.params.view_of())?
+            assert compiled.sql == "SELECT id, total FROM orders WHERE org = $1 LIMIT $2"
+            let res: domain.QueryResult = engine.QueryEngine.execute_compiled(
+                compiled,
+                [("_auth_org", "acme"), ("limit", "5")],
+            )?
+            assert res.row_count == 1
+            assert res.rows[0][0] == .Int64(7)
+            assert res.rows[0][1] == .Float64(42.5)
+            let all_calls: Vec<sql.RecordedCall> = sql.RecorderCtrl.calls()
+            assert all_calls.len() == 10
+            assert all_calls[9] == .Query {
+                sql: "SELECT id, total FROM orders WHERE org = $1 LIMIT $2"
+                params: [sql.text("acme"), sql.text("5")]
+            }
+        }
+    }
+}

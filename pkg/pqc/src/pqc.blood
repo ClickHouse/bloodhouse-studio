@@ -1,0 +1,942 @@
+namespace pqc
+
+priv const KEM_PK_BUF_CAP: u64 = 4096
+priv const KEM_SK_BUF_CAP: u64 = 4096
+priv const KEM_CT_BUF_CAP: u64 = 2048
+priv const KEM_SS_BUF_CAP: u64 = 64
+priv const DSA_PK_BUF_CAP: u64 = 4096
+priv const DSA_SK_BUF_CAP: u64 = 8192
+priv const DSA_SIG_BUF_CAP: u64 = 8192
+priv const AEAD_KEY_LEN: u64 = 32
+priv const AEAD_NONCE_LEN: u64 = 12
+priv const AEAD_TAG_LEN: u64 = 16
+
+@derive(Eq, Show)
+pub enum Error {
+    FfiFailed(str)
+    InvalidKey
+    DecryptFailed
+    SignatureInvalid
+    InvalidLevel
+    TlsConfigError(str)
+    EncodingError
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Level {
+    Level3
+    Level5
+}
+
+pub fn Level.kem_alg_name(l: Level) -> str {
+    match l {
+        .Level3 => "ML-KEM-768"
+        .Level5 => "ML-KEM-1024"
+    }
+}
+
+pub fn Level.dsa_alg_name(l: Level) -> str {
+    match l {
+        .Level3 => "ML-DSA-65"
+        .Level5 => "ML-DSA-87"
+    }
+}
+
+pub fn Level.tls_groups(l: Level) -> str {
+    match l {
+        .Level3 => "X25519MLKEM768:SecP256r1MLKEM768"
+        .Level5 => "SecP384r1MLKEM1024"
+    }
+}
+
+priv fn envelope_alg_name(l: Level) -> str {
+    "${l.kem_alg_name()}+AES-256-GCM"
+}
+
+priv fn kem_level_code(l: Level) -> i32 {
+    match l {
+        .Level3 => 768
+        .Level5 => 1024
+    }
+}
+
+priv fn dsa_level_code(l: Level) -> i32 {
+    match l {
+        .Level3 => 65
+        .Level5 => 87
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JwsAlg {
+    Rs256
+    Es256
+    Ed25519
+    MlDsa65
+    MlDsa87
+}
+
+priv fn jws_alg_code(alg: JwsAlg) -> i32 {
+    match alg {
+        .Rs256 => 1
+        .Es256 => 2
+        .Ed25519 => 3
+        .MlDsa65 => 4
+        .MlDsa87 => 5
+    }
+}
+
+priv fn jws_alg_label(alg: JwsAlg) -> str {
+    match alg {
+        .Rs256 => "RS256"
+        .Es256 => "ES256"
+        .Ed25519 => "Ed25519"
+        .MlDsa65 => "ML-DSA-65"
+        .MlDsa87 => "ML-DSA-87"
+    }
+}
+
+@derive(Eq, Show)
+pub struct KemPublicKey {
+    pub level: Level
+    pub key_id: str
+    pub bytes: Vec<u8>
+}
+
+pub linear struct KemSecretKey {
+    priv level: Level
+    priv key_id: str
+    priv secret: std.crypto.Secret<Vec<u8>>
+}
+
+pub fn KemSecretKey.level(k: KemSecretKey) -> Level {
+    k.level
+}
+
+pub fn KemSecretKey.key_id(k: KemSecretKey) -> str {
+    k.key_id.clone()
+}
+
+pub fn KemSecretKey.wipe(move k: KemSecretKey) {
+    let KemSecretKey { level: _, key_id: _, secret } = k
+    secret.wipe()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DsaPublicKey {
+    pub level: Level
+    pub key_id: str
+    pub bytes: Vec<u8>
+}
+
+pub linear struct DsaSecretKey {
+    priv level: Level
+    priv key_id: str
+    priv secret: std.crypto.Secret<Vec<u8>>
+}
+
+pub fn DsaSecretKey.level(k: DsaSecretKey) -> Level {
+    k.level
+}
+
+pub fn DsaSecretKey.key_id(k: DsaSecretKey) -> str {
+    k.key_id.clone()
+}
+
+pub fn DsaSecretKey.wipe(move k: DsaSecretKey) {
+    let DsaSecretKey { level: _, key_id: _, secret } = k
+    secret.wipe()
+}
+
+pub linear struct KemKeypair {
+    pub public_key: KemPublicKey
+    pub secret_key: KemSecretKey
+}
+
+pub fn KemKeypair.into_parts(move kp: KemKeypair) -> (KemPublicKey, KemSecretKey) {
+    let KemKeypair { public_key, secret_key } = kp
+    (public_key, secret_key)
+}
+
+pub fn KemKeypair.wipe(move kp: KemKeypair) {
+    let KemKeypair { public_key: _, secret_key } = kp
+    secret_key.wipe()
+}
+
+pub linear struct DsaKeypair {
+    pub public_key: DsaPublicKey
+    pub secret_key: DsaSecretKey
+}
+
+pub fn DsaKeypair.from_parts(public_key: DsaPublicKey, move secret_key: DsaSecretKey) -> DsaKeypair {
+    DsaKeypair {
+        public_key: public_key.clone()
+        secret_key
+    }
+}
+
+pub fn DsaKeypair.into_parts(move kp: DsaKeypair) -> (DsaPublicKey, DsaSecretKey) {
+    let DsaKeypair { public_key, secret_key } = kp
+    (public_key, secret_key)
+}
+
+pub fn DsaKeypair.wipe(move kp: DsaKeypair) {
+    let DsaKeypair { public_key: _, secret_key } = kp
+    secret_key.wipe()
+}
+
+pub fn DsaKeypair.with_key_id(move kp: DsaKeypair, new_key_id: str) -> DsaKeypair {
+    let DsaKeypair { public_key, secret_key } = kp
+    let DsaSecretKey { level, key_id: _, secret } = secret_key
+    DsaKeypair {
+        public_key: DsaPublicKey {
+            level: public_key.level
+            key_id: new_key_id.clone()
+            bytes: public_key.bytes
+        }
+        secret_key: DsaSecretKey {
+            level
+            key_id: new_key_id.clone()
+            secret
+        }
+    }
+}
+
+priv const KEYPAIR_SELFCHECK_MSG: str = "bloodbaas-keypair-selfcheck-v1"
+
+pub fn derive_key_id(level: Level, pk_der: [u8]) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-key-id-v1")
+    h.update(level.dsa_alg_name())
+    h.update(b"\x00")
+    h.update(pk_der)
+    let digest: [u8; 32] = h.finish()
+    let short_bytes: [u8; 8] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+    ]
+    let prefix: str = match level {
+        .Level3 => "mldsa65-"
+        .Level5 => "mldsa87-"
+    }
+    "${prefix}${hex_encode(short_bytes)}"
+}
+
+pub fn derive_kem_key_id(level: Level, pk_der: [u8]) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-kem-key-id-v1")
+    h.update(level.kem_alg_name())
+    h.update(b"\x00")
+    h.update(pk_der)
+    let digest: [u8; 32] = h.finish()
+    let short_bytes: [u8; 8] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+    ]
+    let prefix: str = match level {
+        .Level3 => "mlkem768-"
+        .Level5 => "mlkem1024-"
+    }
+    "${prefix}${hex_encode(short_bytes)}"
+}
+
+pub fn dsa_key_envelope_aad(level: Level, key_id: str) -> str {
+    "bloodbaas:dsa-key:v1:${key_id}:${level.dsa_alg_name()}"
+}
+
+pub fn export_dsa_secret_pkcs8(kp: DsaKeypair) -> std.crypto.Secret<Vec<u8>> {
+    let src: [u8] = kp.secret_key.secret.expose_bytes()
+    let copy: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        copy.push(src[i])
+    }
+    std.crypto.Secret.new(move copy)
+}
+
+pub fn export_dsa_secret_sealed(
+    kp: DsaKeypair,
+    kek: KemPublicKey,
+) -> domain.KeyEnvelope needs { PqcCrypto } fails { Error } {
+    let aad: str = dsa_key_envelope_aad(kp.public_key.level, kp.public_key.key_id)
+    PqcCrypto.seal_envelope(kek, aad, kp.secret_key.secret.expose_bytes())?
+}
+
+pub fn import_dsa_keypair_der(
+    level: Level,
+    key_id: str,
+    pk_der: Vec<u8>,
+    move sk_der: std.crypto.Secret<Vec<u8>>,
+) -> DsaKeypair needs { PqcCrypto } fails { Error } {
+    if pk_der.is_empty() || sk_der.expose_bytes().is_empty() {
+        sk_der.wipe()
+        fail .InvalidKey
+    }
+    let kp: DsaKeypair = DsaKeypair {
+        public_key: DsaPublicKey { level, key_id: key_id.clone(), bytes: pk_der.clone() }
+        secret_key: DsaSecretKey { level, key_id: key_id.clone(), secret: sk_der }
+    }
+    errdefer kp.wipe()
+
+    let sig: domain.QuerySignature = try {
+        PqcCrypto.sign_bytes(kp.secret_key, KEYPAIR_SELFCHECK_MSG)?
+    } catch {
+        Error.InvalidKey | Error.FfiFailed(_) | Error.InvalidLevel => fail .InvalidKey
+        _ => ?
+    }
+    try {
+        PqcCrypto.verify_bytes(kp.public_key, KEYPAIR_SELFCHECK_MSG, sig)?
+    } catch {
+        Error.SignatureInvalid | Error.InvalidKey | Error.FfiFailed(_) | Error.InvalidLevel => fail .InvalidKey
+        _ => ?
+    }
+    kp
+}
+
+pub fn import_dsa_keypair_sealed(
+    level: Level,
+    key_id: str,
+    pk_der: Vec<u8>,
+    kek_sk: KemSecretKey,
+    env: domain.KeyEnvelope,
+) -> DsaKeypair needs { PqcCrypto } fails { Error } {
+    let aad: str = dsa_key_envelope_aad(level, key_id)
+    let plain: Vec<u8> = PqcCrypto.open_envelope(kek_sk, aad, env)?
+    let sk_secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move plain)
+    import_dsa_keypair_der(level, key_id, pk_der, move sk_secret)?
+}
+
+pub fn export_kem_secret_pkcs8(kp: KemKeypair) -> std.crypto.Secret<Vec<u8>> {
+    let src: [u8] = kp.secret_key.secret.expose_bytes()
+    let copy: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        copy.push(src[i])
+    }
+    std.crypto.Secret.new(move copy)
+}
+
+pub fn import_kem_keypair_der(
+    level: Level,
+    key_id: str,
+    pk_der: Vec<u8>,
+    move sk_der: std.crypto.Secret<Vec<u8>>,
+) -> KemKeypair needs { PqcCrypto } fails { Error } {
+    if pk_der.is_empty() || sk_der.expose_bytes().is_empty() {
+        sk_der.wipe()
+        fail .InvalidKey
+    }
+    let kp: KemKeypair = KemKeypair {
+        public_key: KemPublicKey { level, key_id: key_id.clone(), bytes: pk_der.clone() }
+        secret_key: KemSecretKey { level, key_id: key_id.clone(), secret: sk_der }
+    }
+    errdefer kp.wipe()
+
+    let env: domain.KeyEnvelope = try {
+        PqcCrypto.seal_envelope(kp.public_key, KEYPAIR_SELFCHECK_MSG, KEYPAIR_SELFCHECK_MSG)?
+    } catch {
+        Error.InvalidKey | Error.FfiFailed(_) | Error.InvalidLevel => fail .InvalidKey
+        _ => ?
+    }
+    let opened: Vec<u8> = try {
+        PqcCrypto.open_envelope(kp.secret_key, KEYPAIR_SELFCHECK_MSG, env)?
+    } catch {
+        Error.DecryptFailed | Error.InvalidKey | Error.FfiFailed(_) | Error.InvalidLevel => fail .InvalidKey
+        _ => ?
+    }
+    if !std.crypto.ct_eq(opened, std.bytes.of_str(KEYPAIR_SELFCHECK_MSG)) {
+        fail .InvalidKey
+    }
+    kp
+}
+
+priv linear struct DsaKeyRingState {
+    active: DsaKeypair
+    retired_verifying: Vec<DsaPublicKey>
+}
+
+/// Thread-safe shared ML-DSA key ring (linear by its `Shared` field; left without `linear` so
+/// structural `Shareable` holds, matching `sql.pg.Pool` and `engine.MemoryStore`).
+/// Must be released with `SharedDsaKeys.release` so the active keypair is wiped on last drop.
+pub struct SharedDsaKeys {
+    priv inner: Shared<Mutex<DsaKeyRingState>>
+}
+
+pub fn SharedDsaKeys.from_keypair(
+    move kp: DsaKeypair,
+    retired: Vec<DsaPublicKey> = [],
+) -> SharedDsaKeys {
+    let state: DsaKeyRingState = DsaKeyRingState {
+        active: kp
+        retired_verifying: retired.clone()
+    }
+    SharedDsaKeys { inner: Shared.new_mutex(move state) }
+}
+
+pub fn SharedDsaKeys.share(k: SharedDsaKeys) -> SharedDsaKeys {
+    SharedDsaKeys { inner: k.inner.share() }
+}
+
+pub fn SharedDsaKeys.release(move k: SharedDsaKeys) {
+    let SharedDsaKeys { inner } = k
+    Shared.release_mutex_with(move inner) { move st =>
+        let DsaKeyRingState { active, retired_verifying: _ } = st
+        active.wipe()
+    }
+}
+
+pub fn SharedDsaKeys.active_public_key(k: SharedDsaKeys) -> DsaPublicKey {
+    k.inner.with_mutex { mut st => st.active.public_key.clone() }
+}
+
+pub fn SharedDsaKeys.retired_public_keys(k: SharedDsaKeys) -> Vec<DsaPublicKey> {
+    k.inner.with_mutex { mut st => st.retired_verifying.clone() }
+}
+
+pub fn SharedDsaKeys.sign_bytes(
+    k: SharedDsaKeys,
+    message: [u8],
+) -> domain.QuerySignature needs { PqcCrypto } fails { Error } {
+    let res: Result<domain.QuerySignature, Error> = k.inner.with_mutex { mut st =>
+        try PqcCrypto.sign_bytes(st.active.secret_key, message)
+    }
+    match res {
+        .Ok(sig) => sig
+        .Err(e) => fail e
+    }
+}
+
+pub fn SharedDsaKeys.verify_bytes(
+    k: SharedDsaKeys,
+    message: [u8],
+    sig: domain.QuerySignature,
+) needs { PqcCrypto } fails { Error } {
+    let matched_pk: Option<DsaPublicKey> = k.inner.with_mutex { mut st =>
+        if st.active.public_key.key_id == sig.key_id {
+            .Some(st.active.public_key.clone())
+        } else {
+            for r in st.retired_verifying {
+                if r.key_id == sig.key_id {
+                    break .Some(r.clone())
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(pk) = matched_pk else {
+        fail .SignatureInvalid
+    }
+    PqcCrypto.verify_bytes(pk, message, sig)?
+}
+
+pub fn sign_saved_query_shared(
+    keys: SharedDsaKeys,
+    q: domain.SavedQuery,
+) -> domain.QuerySignature needs { PqcCrypto } fails { Error } {
+    let payload: str = domain.canonical_signing_payload(q)
+    keys.sign_bytes(payload)?
+}
+
+pub fn verify_saved_query_shared(
+    keys: SharedDsaKeys,
+    q: domain.SavedQuery,
+) needs { PqcCrypto } fails { Error } {
+    let .Some(sig) = q.signature else {
+        fail .SignatureInvalid
+    }
+    let payload: str = domain.canonical_signing_payload(q)
+    keys.verify_bytes(payload, sig)?
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+pub fn hex_decode(s: str) -> Vec<u8> fails { Error } {
+    try { std.enc.hex_decode_vec(s)? } catch {
+        std.Malformed { .. } => fail .EncodingError
+    }
+}
+
+pub service PqcCrypto {
+    fn generate_kem_keypair(level: Level, key_id: str) -> KemKeypair fails { Error }
+    fn generate_dsa_keypair(level: Level, key_id: str) -> DsaKeypair fails { Error }
+    fn seal_envelope(pk: KemPublicKey, aad: [u8], plaintext: [u8]) -> domain.KeyEnvelope fails { Error }
+    fn open_envelope(sk: KemSecretKey, aad: [u8], envelope: domain.KeyEnvelope) -> Vec<u8> fails { Error }
+    fn sign_bytes(sk: DsaSecretKey, message: [u8]) -> domain.QuerySignature fails { Error }
+    fn verify_bytes(pk: DsaPublicKey, message: [u8], sig: domain.QuerySignature) fails { Error }
+    fn verify_jws_pem(alg: JwsAlg, pem_pub: [u8], signing_input: [u8], sig: [u8]) fails { Error }
+    fn verify_tls_pqc_groups(level: Level) fails { Error }
+}
+
+pub fn sign_saved_query(sk: DsaSecretKey, q: domain.SavedQuery) -> domain.QuerySignature needs { PqcCrypto } fails { Error } {
+    let payload: str = domain.canonical_signing_payload(q)
+    PqcCrypto.sign_bytes(sk, payload)?
+}
+
+pub fn verify_saved_query(pk: DsaPublicKey, q: domain.SavedQuery) needs { PqcCrypto } fails { Error } {
+    let .Some(sig) = q.signature else {
+        fail .SignatureInvalid
+    }
+    let payload: str = domain.canonical_signing_payload(q)
+    PqcCrypto.verify_bytes(pk, payload, sig)?
+}
+
+priv shareable extern service OpenSslPqc {
+    fn mlkem_keygen(
+        level: i32,
+        mut pk: [u8],
+        mut pk_len: std.ffi.CSize,
+        mut sk: [u8],
+        mut sk_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_mlkem_keygen"
+
+    fn mlkem_encaps(
+        level: i32,
+        pk: [u8],
+        mut ct: [u8],
+        mut ct_len: std.ffi.CSize,
+        mut ss: [u8],
+        mut ss_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_mlkem_encaps"
+
+    fn mlkem_decaps(
+        level: i32,
+        sk: [u8],
+        ct: [u8],
+        mut ss: [u8],
+        mut ss_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_mlkem_decaps"
+
+    fn aead_seal(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        plain: [u8],
+        mut out: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_aead_seal"
+
+    fn aead_open(
+        key: [u8],
+        nonce: [u8],
+        aad: [u8],
+        sealed: [u8],
+        mut plain: [u8],
+        mut plain_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_aead_open"
+
+    fn mldsa_keygen(
+        level: i32,
+        mut pk: [u8],
+        mut pk_len: std.ffi.CSize,
+        mut sk: [u8],
+        mut sk_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_mldsa_keygen"
+
+    fn mldsa_sign(
+        level: i32,
+        sk: [u8],
+        msg: [u8],
+        mut sig: [u8],
+        mut sig_len: std.ffi.CSize,
+    ) -> i32 = "bb_pqc_mldsa_sign"
+
+    fn mldsa_verify(
+        level: i32,
+        pk: [u8],
+        msg: [u8],
+        sig: [u8],
+    ) -> i32 = "bb_pqc_mldsa_verify"
+
+    fn random_bytes(mut out: [u8]) -> i32 = "bb_pqc_random_bytes"
+
+    fn tls_verify_groups(groups: [u8]) -> i32 = "bb_pqc_tls_verify_groups"
+
+    fn verify_jws_pem(
+        alg_id: i32,
+        pem: [u8],
+        msg: [u8],
+        sig: [u8],
+    ) -> i32 = "bb_pqc_verify_jws_pem"
+}
+
+priv fn map_ffi_rc(rc: i32, op: str) fails { Error } {
+    if rc == 0 {
+        return
+    }
+    if rc == -2 {
+        fail .InvalidLevel
+    }
+    if rc == -4 {
+        fail .InvalidKey
+    }
+    fail .FfiFailed("$op failed (rc=$rc)")
+}
+
+priv fn wipe_vec_on_exit(mut buf: Vec<u8>) {
+    std.crypto.Wipe.wipe_in_place(mut buf)
+}
+
+pub layer PqcCrypto.OpenSsl: PqcCrypto needs { OpenSslPqc } {
+    fn generate_kem_keypair(level: Level, key_id: str) -> KemKeypair fails { Error } {
+        let pk_buf: Vec<u8> = Vec.filled(KEM_PK_BUF_CAP, 0u8)
+        let sk_buf: Vec<u8> = Vec.filled(KEM_SK_BUF_CAP, 0u8)
+        let pk_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let sk_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let rc: i32 = OpenSslPqc.mlkem_keygen(
+            kem_level_code(level),
+            mut pk_buf.items.slice_mut(0, KEM_PK_BUF_CAP),
+            mut pk_len,
+            mut sk_buf.items.slice_mut(0, KEM_SK_BUF_CAP),
+            mut sk_len,
+        )
+        if rc != 0 {
+            wipe_vec_on_exit(mut sk_buf)
+            map_ffi_rc(rc, "mlkem_keygen")?
+        }
+        pk_buf.truncate(pk_len.to_u64())
+        sk_buf.truncate(sk_len.to_u64())
+        let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_buf)
+        KemKeypair {
+            public_key: KemPublicKey { level, key_id: key_id.clone(), bytes: pk_buf },
+            secret_key: KemSecretKey { level, key_id: key_id.clone(), secret },
+        }
+    }
+
+    fn generate_dsa_keypair(level: Level, key_id: str) -> DsaKeypair fails { Error } {
+        let pk_buf: Vec<u8> = Vec.filled(DSA_PK_BUF_CAP, 0u8)
+        let sk_buf: Vec<u8> = Vec.filled(DSA_SK_BUF_CAP, 0u8)
+        let pk_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let sk_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let rc: i32 = OpenSslPqc.mldsa_keygen(
+            dsa_level_code(level),
+            mut pk_buf.items.slice_mut(0, DSA_PK_BUF_CAP),
+            mut pk_len,
+            mut sk_buf.items.slice_mut(0, DSA_SK_BUF_CAP),
+            mut sk_len,
+        )
+        if rc != 0 {
+            wipe_vec_on_exit(mut sk_buf)
+            map_ffi_rc(rc, "mldsa_keygen")?
+        }
+        pk_buf.truncate(pk_len.to_u64())
+        sk_buf.truncate(sk_len.to_u64())
+        let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_buf)
+        DsaKeypair {
+            public_key: DsaPublicKey { level, key_id: key_id.clone(), bytes: pk_buf },
+            secret_key: DsaSecretKey { level, key_id: key_id.clone(), secret },
+        }
+    }
+
+    fn seal_envelope(pk: KemPublicKey, aad: [u8], plaintext: [u8]) -> domain.KeyEnvelope fails { Error } {
+        let ct_buf: Vec<u8> = Vec.filled(KEM_CT_BUF_CAP, 0u8)
+        let ss_buf: Vec<u8> = Vec.filled(KEM_SS_BUF_CAP, 0u8)
+        defer wipe_vec_on_exit(mut ss_buf)
+
+        let ct_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let ss_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let kem_rc: i32 = OpenSslPqc.mlkem_encaps(
+            kem_level_code(pk.level),
+            pk.bytes,
+            mut ct_buf.items.slice_mut(0, KEM_CT_BUF_CAP),
+            mut ct_len,
+            mut ss_buf.items.slice_mut(0, KEM_SS_BUF_CAP),
+            mut ss_len,
+        )
+        map_ffi_rc(kem_rc, "mlkem_encaps")?
+        let ss_actual: u64 = ss_len.to_u64()
+        if ss_actual != AEAD_KEY_LEN {
+            fail .FfiFailed("unexpected ML-KEM shared secret length")
+        }
+        ct_buf.truncate(ct_len.to_u64())
+
+        let nonce: Vec<u8> = Vec.filled(AEAD_NONCE_LEN, 0u8)
+        let rng_rc: i32 = OpenSslPqc.random_bytes(mut nonce.items.slice_mut(0, AEAD_NONCE_LEN))
+        map_ffi_rc(rng_rc, "random_bytes")?
+
+        let out_cap: u64 = plaintext.len() + AEAD_TAG_LEN
+        let sealed: Vec<u8> = Vec.filled(out_cap, 0u8)
+        let out_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let aead_rc: i32 = OpenSslPqc.aead_seal(
+            ss_buf.view_of()[0..AEAD_KEY_LEN],
+            nonce,
+            aad,
+            plaintext,
+            mut sealed.items.slice_mut(0, out_cap),
+            mut out_len,
+        )
+        map_ffi_rc(aead_rc, "aead_seal")?
+        sealed.truncate(out_len.to_u64())
+
+        domain.KeyEnvelope {
+            alg: envelope_alg_name(pk.level),
+            key_id: pk.key_id.clone(),
+            kem_ct_hex: hex_encode(ct_buf),
+            nonce_hex: hex_encode(nonce),
+            ciphertext_hex: hex_encode(sealed),
+        }
+    }
+
+    fn open_envelope(sk: KemSecretKey, aad: [u8], envelope: domain.KeyEnvelope) -> Vec<u8> fails { Error } {
+        if envelope.alg != envelope_alg_name(sk.level) {
+            fail .DecryptFailed
+        }
+        let kem_ct: Vec<u8> = hex_decode(envelope.kem_ct_hex)?
+        let nonce: Vec<u8> = hex_decode(envelope.nonce_hex)?
+        let sealed: Vec<u8> = hex_decode(envelope.ciphertext_hex)?
+        if nonce.len() != AEAD_NONCE_LEN || sealed.len() < AEAD_TAG_LEN {
+            fail .DecryptFailed
+        }
+
+        let ss_buf: Vec<u8> = Vec.filled(KEM_SS_BUF_CAP, 0u8)
+        defer wipe_vec_on_exit(mut ss_buf)
+
+        let ss_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let decaps_rc: i32 = OpenSslPqc.mlkem_decaps(
+            kem_level_code(sk.level),
+            sk.secret.expose_bytes(),
+            kem_ct,
+            mut ss_buf.items.slice_mut(0, KEM_SS_BUF_CAP),
+            mut ss_len,
+        )
+        if decaps_rc == -4 {
+            fail .InvalidKey
+        }
+        if decaps_rc != 0 || ss_len.to_u64() != AEAD_KEY_LEN {
+            fail .DecryptFailed
+        }
+
+        let plain_cap: u64 = sealed.len() - AEAD_TAG_LEN
+        let plain: Vec<u8> = Vec.filled(plain_cap, 0u8)
+        let plain_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let open_rc: i32 = OpenSslPqc.aead_open(
+            ss_buf.view_of()[0..AEAD_KEY_LEN],
+            nonce,
+            aad,
+            sealed,
+            mut plain.items.slice_mut(0, plain_cap),
+            mut plain_len,
+        )
+        if open_rc != 0 {
+            wipe_vec_on_exit(mut plain)
+            fail .DecryptFailed
+        }
+        plain.truncate(plain_len.to_u64())
+        plain
+    }
+
+    fn sign_bytes(sk: DsaSecretKey, message: [u8]) -> domain.QuerySignature fails { Error } {
+        let sig_buf: Vec<u8> = Vec.filled(DSA_SIG_BUF_CAP, 0u8)
+        let sig_len: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+        let rc: i32 = OpenSslPqc.mldsa_sign(
+            dsa_level_code(sk.level),
+            sk.secret.expose_bytes(),
+            message,
+            mut sig_buf.items.slice_mut(0, DSA_SIG_BUF_CAP),
+            mut sig_len,
+        )
+        map_ffi_rc(rc, "mldsa_sign")?
+        sig_buf.truncate(sig_len.to_u64())
+        domain.QuerySignature {
+            alg: sk.level.dsa_alg_name(),
+            key_id: sk.key_id.clone(),
+            sig_hex: hex_encode(sig_buf),
+        }
+    }
+
+    fn verify_bytes(pk: DsaPublicKey, message: [u8], sig: domain.QuerySignature) fails { Error } {
+        if sig.alg != pk.level.dsa_alg_name() {
+            fail .SignatureInvalid
+        }
+        let sig_bytes: Vec<u8> = try { hex_decode(sig.sig_hex)? } catch {
+            Error.EncodingError => fail .SignatureInvalid
+            _ => ?
+        }
+        let rc: i32 = OpenSslPqc.mldsa_verify(
+            dsa_level_code(pk.level),
+            pk.bytes,
+            message,
+            sig_bytes,
+        )
+        if rc == 1 {
+            return
+        }
+        if rc == -4 {
+            fail .InvalidKey
+        }
+        fail .SignatureInvalid
+    }
+
+    fn verify_jws_pem(alg: JwsAlg, pem_pub: [u8], signing_input: [u8], sig: [u8]) fails { Error } {
+        let rc: i32 = OpenSslPqc.verify_jws_pem(
+            jws_alg_code(alg),
+            pem_pub,
+            signing_input,
+            sig,
+        )
+        if rc == 1 {
+            return
+        }
+        if rc == -4 {
+            fail .InvalidKey
+        }
+        fail .SignatureInvalid
+    }
+
+    fn verify_tls_pqc_groups(level: Level) fails { Error } {
+        let groups: str = level.tls_groups()
+        let ok: i32 = OpenSslPqc.tls_verify_groups(groups)
+        if ok != 1 {
+            fail .TlsConfigError("OpenSSL rejected TLS 1.3 PQC groups: $groups")
+        }
+    }
+}
+
+priv fn blake3_hash_parts(context: str, p0: [u8], p1: [u8], p2: [u8]) -> [u8; 32] {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key(context)
+    h.update(p0)
+    h.update(b"\x00")
+    h.update(p1)
+    h.update(b"\x00")
+    h.update(p2)
+    h.finish()
+}
+
+priv fn array32_to_vec(a: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        out.push(a[i])
+    }
+    out
+}
+
+pub layer PqcCrypto.Test: PqcCrypto {
+    fn generate_kem_keypair(level: Level, key_id: str) -> KemKeypair fails { Error } {
+        let sk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-sk-v1", level.kem_alg_name(), key_id, b"")
+        let pk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-pk-v1", level.kem_alg_name(), sk_arr, b"")
+        let sk_vec: Vec<u8> = array32_to_vec(sk_arr)
+        std.crypto.Wipe.wipe_in_place(mut sk_arr)
+        let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_vec)
+        KemKeypair {
+            public_key: KemPublicKey { level, key_id: key_id.clone(), bytes: array32_to_vec(pk_arr) },
+            secret_key: KemSecretKey { level, key_id: key_id.clone(), secret },
+        }
+    }
+
+    fn generate_dsa_keypair(level: Level, key_id: str) -> DsaKeypair fails { Error } {
+        let sk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sk-v1", level.dsa_alg_name(), key_id, b"")
+        let pk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-pk-v1", level.dsa_alg_name(), sk_arr, b"")
+        let sk_vec: Vec<u8> = array32_to_vec(sk_arr)
+        std.crypto.Wipe.wipe_in_place(mut sk_arr)
+        let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_vec)
+        DsaKeypair {
+            public_key: DsaPublicKey { level, key_id: key_id.clone(), bytes: array32_to_vec(pk_arr) },
+            secret_key: DsaSecretKey { level, key_id: key_id.clone(), secret },
+        }
+    }
+
+    fn seal_envelope(pk: KemPublicKey, aad: [u8], plaintext: [u8]) -> domain.KeyEnvelope fails { Error } {
+        if pk.bytes.len() != 32 {
+            fail .InvalidKey
+        }
+        let kem_ct: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ct-v1", pk.bytes, aad, plaintext)
+        let ss: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ss-v1", pk.level.kem_alg_name(), pk.bytes, kem_ct)
+        let nonce_full: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-nonce-v1", ss, aad, kem_ct)
+        let nonce: Vec<u8> = Vec.with_capacity(AEAD_NONCE_LEN)
+        for i in 0..AEAD_NONCE_LEN {
+            nonce.push(nonce_full[i])
+        }
+
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plaintext.len() + AEAD_TAG_LEN)
+        try {
+            std.crypto.aes_gcm_seal(ss, nonce, aad, plaintext, mut out)?
+        } catch {
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => {
+                std.crypto.Wipe.wipe_in_place(mut ss)
+                fail .FfiFailed("test aead_seal failed")
+            }
+        }
+        std.crypto.Wipe.wipe_in_place(mut ss)
+
+        domain.KeyEnvelope {
+            alg: envelope_alg_name(pk.level),
+            key_id: pk.key_id.clone(),
+            kem_ct_hex: hex_encode(kem_ct),
+            nonce_hex: hex_encode(nonce),
+            ciphertext_hex: hex_encode(out),
+        }
+    }
+
+    fn open_envelope(sk: KemSecretKey, aad: [u8], envelope: domain.KeyEnvelope) -> Vec<u8> fails { Error } {
+        if envelope.alg != envelope_alg_name(sk.level) {
+            fail .DecryptFailed
+        }
+        let kem_ct: Vec<u8> = hex_decode(envelope.kem_ct_hex)?
+        let nonce: Vec<u8> = hex_decode(envelope.nonce_hex)?
+        let sealed: Vec<u8> = hex_decode(envelope.ciphertext_hex)?
+        if kem_ct.len() != 32 || nonce.len() != AEAD_NONCE_LEN || sealed.len() < AEAD_TAG_LEN {
+            fail .DecryptFailed
+        }
+        let derived_pk: [u8; 32] = blake3_hash_parts(
+            "bloodbaas-test-kem-pk-v1",
+            sk.level.kem_alg_name(),
+            sk.secret.expose_bytes(),
+            b"",
+        )
+        let ss: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ss-v1", sk.level.kem_alg_name(), derived_pk, kem_ct)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
+        try {
+            std.crypto.aes_gcm_open(ss, nonce, aad, sealed, mut out)?
+        } catch {
+            std.crypto.AeadError.BadTag
+            | std.crypto.AeadError.InvalidKeyLength
+            | std.crypto.AeadError.InvalidNonceLength
+            | std.crypto.AeadError.InputTooLong => {
+                std.crypto.Wipe.wipe_in_place(mut ss)
+                fail .DecryptFailed
+            }
+        }
+        std.crypto.Wipe.wipe_in_place(mut ss)
+        std.bytes.Bytes.into_vec(move out)
+    }
+
+    fn sign_bytes(sk: DsaSecretKey, message: [u8]) -> domain.QuerySignature fails { Error } {
+        let derived_pk: [u8; 32] = blake3_hash_parts(
+            "bloodbaas-test-dsa-pk-v1",
+            sk.level.dsa_alg_name(),
+            sk.secret.expose_bytes(),
+            b"",
+        )
+        let sig: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sig-v1", sk.level.dsa_alg_name(), derived_pk, message)
+        domain.QuerySignature {
+            alg: sk.level.dsa_alg_name(),
+            key_id: sk.key_id.clone(),
+            sig_hex: hex_encode(sig),
+        }
+    }
+
+    fn verify_bytes(pk: DsaPublicKey, message: [u8], sig: domain.QuerySignature) fails { Error } {
+        if sig.alg != pk.level.dsa_alg_name() {
+            fail .SignatureInvalid
+        }
+        let got: Vec<u8> = try { hex_decode(sig.sig_hex)? } catch {
+            Error.EncodingError => fail .SignatureInvalid
+            _ => ?
+        }
+        let expected: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sig-v1", pk.level.dsa_alg_name(), pk.bytes, message)
+        if !std.crypto.ct_eq(got, expected) {
+            fail .SignatureInvalid
+        }
+    }
+
+    fn verify_jws_pem(alg: JwsAlg, pem_pub: [u8], signing_input: [u8], sig: [u8]) fails { Error } {
+        let expected: [u8; 32] = blake3_hash_parts("bloodbaas-test-jws-v1", jws_alg_label(alg), pem_pub, signing_input)
+        if !std.crypto.ct_eq(sig, expected) {
+            fail .SignatureInvalid
+        }
+    }
+
+    fn verify_tls_pqc_groups(_level: Level) fails { Error } {
+    }
+}

@@ -1,0 +1,519 @@
+namespace studio_web
+
+priv struct StudioSession {
+    surface: ui.web.Surface<studio_ui.Msg>
+    app: studio_ui.StudioApp
+}
+
+pub fn create_session(width: f32, height: f32) -> u64 {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.set_viewport(width, height)
+    let sess: StudioSession = StudioSession {
+        surface: ui.web.Surface.open_with_capacity<studio_ui.Msg>(4096u64, width, height, false)
+        app
+    }
+    std.hot.box_new<StudioSession>(move sess)
+}
+
+pub fn destroy_session(handle: u64) -> u32 {
+    if std.hot.try_box_drop<StudioSession>(handle) { 1u32 } else { 0u32 }
+}
+
+pub fn step_session(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header_out: [u32],
+) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    if kind == ui.engine.EV_RESIZE {
+        sess.app.set_viewport(a.to_f32() / 16.0, b.to_f32() / 16.0)
+        sess.surface.win.invalidate()
+    }
+    let hdr: ui.web.FrameHeader = sess.surface.step(mut sess.app, now_ns, kind, mods, a, b)
+    let ok: u32 = ui.web.write_header(hdr, mut header_out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn copy_session_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let n: u32 = sess.surface.copy_quads(mut out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n
+}
+
+pub fn copy_session_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let n: u32 = sess.surface.copy_clips(mut out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n
+}
+
+pub fn copy_session_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let n: u32 = sess.surface.copy_runs(mut out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n
+}
+
+pub fn copy_session_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let n: u32 = sess.surface.copy_text(mut out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n
+}
+
+pub fn ingest_connection_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_connection_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_status_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_status_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_services_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_services_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn set_exec_ms_session(handle: u64, ms: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    sess.app.set_exec_ms(ms)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+@derive(std.Json)
+priv struct DialogState {
+    open: bool
+    busy: bool
+    testing: bool
+    can_dismiss: bool
+    engine: str
+    service_name: str
+    save_as_service: bool
+    host: str
+    port: str
+    user: str
+    database: str
+    status: str
+    error: bool
+    test_status: str
+    test_ok: Option<bool>
+    custom_allowed: bool
+    active_service_id: Option<str>
+    services: Vec<studio_ui.ServiceInfo>
+}
+
+pub fn dialog_state_bytes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let app: StudioSession = move sess
+    let state: DialogState = DialogState {
+        open: app.app.connection_open
+        busy: app.app.connecting
+        testing: app.app.testing
+        can_dismiss: app.app.can_dismiss_connection()
+        engine: if app.app.draft_engine == .Postgres { "postgres" } else { "clickhouse" }
+        service_name: app.app.connection_fields[5].clone()
+        save_as_service: app.app.save_as_service
+        host: app.app.connection_fields[0].clone()
+        port: app.app.connection_fields[1].clone()
+        user: app.app.connection_fields[2].clone()
+        database: app.app.connection_fields[4].clone()
+        status: app.app.dialog_status.clone()
+        error: app.app.dialog_is_error
+        test_status: app.app.test_status.clone()
+        test_ok: app.app.test_ok
+        custom_allowed: app.app.runtime_dsn_allowed
+        active_service_id: app.app.active_service_id.clone()
+        services: app.app.services.clone()
+    }
+    let raw: Vec<u8> = std.bytes.of_str(std.json.encode<DialogState>(state))
+    let n: u64 = raw.len()
+    let written: u32 = if n <= out.len() {
+        for i in 0u64..n { out[i] = raw[i] }
+        n.to_u32()
+    } else { 0u32 }
+    std.hot.box_put<StudioSession>(handle, move app)
+    written
+}
+
+pub fn dialog_command_session(handle: u64, command: u32, arg: u32, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    if command == 1u32 {
+        sess.app.open_connection()
+    } else if command == 2u32 {
+        sess.app.dismiss_connection()
+    } else if command == 3u32 {
+        sess.app.set_connection_field(arg.to_u64(), std.text.from_utf8_lossy(raw))
+    } else if command == 4u32 {
+        sess.app.set_connection_engine(if arg == 0u32 { domain.EngineKind.Postgres } else { domain.EngineKind.ClickHouse })
+    } else if command == 5u32 {
+        sess.app.set_save_as_service(arg != 0u32)
+    } else if command == 6u32 {
+        sess.app.submit_connection()
+    } else if command == 7u32 {
+        sess.app.reject_connection(std.text.from_utf8_lossy(raw))
+    } else if command == 8u32 {
+        sess.app.connect_to_service(std.text.from_utf8_lossy(raw))
+    } else if command == 9u32 {
+        sess.app.delete_service(std.text.from_utf8_lossy(raw))
+    } else if command == 10u32 {
+        sess.app.test_draft_connection()
+    } else if command == 11u32 {
+        sess.app.apply_test_result(arg != 0u32, std.text.from_utf8_lossy(raw))
+    } else {
+        std.hot.box_put<StudioSession>(handle, move sess)
+        return 0u32
+    }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+pub fn ingest_queries_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_queries_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_schema_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_schema_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_result_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_result_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_saved_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    let ok: u32 = if sess.app.apply_saved_query_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn set_sql_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    sess.app.set_sql(text)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+pub fn set_error_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    sess.app.set_error(text)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+pub fn insert_text_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let text: str = std.text.from_utf8_lossy(raw)
+    sess.app.insert_text(text)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+pub fn key_event_session(handle: u64, code: u32, mods: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    sess.app.handle_key(code, mods)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    1u32
+}
+
+pub fn focus_state_session(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let state: u32 = sess.app.focus_state_code()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    state
+}
+
+pub fn cursor_code_session(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let hovered: ui.Id = sess.surface.win.hovered()
+    let code: u32 = if hovered.is_none() {
+        0u32
+    } else {
+        match ui.engine.Decl.find(sess.surface.win.slab.v.decl, hovered) {
+            .Some(ix) => {
+                let k: ui.engine.Kind = sess.surface.win.slab.v.decl.kind[ix.to_u64()]
+                if k is ui.engine.Kind.Button {
+                    1u32
+                } else if k is ui.engine.Kind.Row { align: _ } {
+                    2u32
+                } else if k is ui.engine.Kind.Col { align: _ } {
+                    2u32
+                } else {
+                    0u32
+                }
+            }
+            .None => 0u32
+        }
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    code
+}
+
+pub fn poll_action_bytes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let written: u32 = match sess.app.take_pending_action_json() {
+        .Some(json) => {
+            let bytes: Vec<u8> = std.bytes.of_str(json)
+            let n: u64 = bytes.len()
+            if n <= out.len() {
+                for i in 0u64..n {
+                    out[i] = bytes[i]
+                }
+                n.to_u32()
+            } else {
+                0u32
+            }
+        }
+        .None => 0u32
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    written
+}
+
+@export("studio_init")
+pub fn studio_init(width: f32, height: f32) -> u64 {
+    create_session(width, height)
+}
+
+@export("studio_destroy")
+pub fn studio_destroy(handle: u64) -> u32 {
+    destroy_session(handle)
+}
+
+@export("studio_header_words")
+pub fn studio_header_words() -> u32 {
+    ui.web.HEADER_WORDS.to_u32()
+}
+
+@export("studio_quad_stride")
+pub fn studio_quad_stride() -> u32 {
+    std.mem.size_of<ui.engine.QuadInst>().to_u32()
+}
+
+@export("studio_run_stride")
+pub fn studio_run_stride() -> u32 {
+    std.mem.size_of<ui.engine.TextRun>().to_u32()
+}
+
+@export("studio_clip_stride")
+pub fn studio_clip_stride() -> u32 {
+    std.mem.size_of<ui.engine.ClipRect>().to_u32()
+}
+
+@export("studio_step")
+pub fn studio_step(
+    handle: u64,
+    now_ns: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    mut header_out: [u32],
+) -> u32 {
+    step_session(handle, now_ns, kind, mods, a, b, mut header_out)
+}
+
+@export("studio_copy_quads")
+pub fn studio_copy_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    copy_session_quads(handle, mut out)
+}
+
+@export("studio_copy_clips")
+pub fn studio_copy_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    copy_session_clips(handle, mut out)
+}
+
+@export("studio_copy_runs")
+pub fn studio_copy_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    copy_session_runs(handle, mut out)
+}
+
+@export("studio_copy_text")
+pub fn studio_copy_text(handle: u64, mut out: [u8]) -> u32 {
+    copy_session_text(handle, mut out)
+}
+
+@export("studio_ingest_connection")
+pub fn studio_ingest_connection(handle: u64, raw: [u8]) -> u32 {
+    ingest_connection_bytes(handle, raw)
+}
+
+@export("studio_ingest_status")
+pub fn studio_ingest_status(handle: u64, raw: [u8]) -> u32 {
+    ingest_status_bytes(handle, raw)
+}
+
+@export("studio_ingest_services")
+pub fn studio_ingest_services(handle: u64, raw: [u8]) -> u32 {
+    ingest_services_bytes(handle, raw)
+}
+
+@export("studio_set_exec_ms")
+pub fn studio_set_exec_ms(handle: u64, ms: u64) -> u32 {
+    set_exec_ms_session(handle, ms)
+}
+
+@export("studio_dialog_state")
+pub fn studio_dialog_state(handle: u64, mut out: [u8]) -> u32 {
+    dialog_state_bytes(handle, mut out)
+}
+
+@export("studio_dialog_command")
+pub fn studio_dialog_command(handle: u64, command: u32, arg: u32, raw: [u8]) -> u32 {
+    dialog_command_session(handle, command, arg, raw)
+}
+
+@export("studio_ingest_queries")
+pub fn studio_ingest_queries(handle: u64, raw: [u8]) -> u32 {
+    ingest_queries_bytes(handle, raw)
+}
+
+@export("studio_ingest_schema")
+pub fn studio_ingest_schema(handle: u64, raw: [u8]) -> u32 {
+    ingest_schema_bytes(handle, raw)
+}
+
+@export("studio_ingest_result")
+pub fn studio_ingest_result(handle: u64, raw: [u8]) -> u32 {
+    ingest_result_bytes(handle, raw)
+}
+
+@export("studio_ingest_saved")
+pub fn studio_ingest_saved(handle: u64, raw: [u8]) -> u32 {
+    ingest_saved_bytes(handle, raw)
+}
+
+@export("studio_set_sql")
+pub fn studio_set_sql(handle: u64, raw: [u8]) -> u32 {
+    set_sql_bytes(handle, raw)
+}
+
+@export("studio_set_error")
+pub fn studio_set_error(handle: u64, raw: [u8]) -> u32 {
+    set_error_bytes(handle, raw)
+}
+
+@export("studio_poll_action")
+pub fn studio_poll_action(handle: u64, mut out: [u8]) -> u32 {
+    poll_action_bytes(handle, mut out)
+}
+
+@export("studio_insert_text")
+pub fn studio_insert_text(handle: u64, raw: [u8]) -> u32 {
+    insert_text_bytes(handle, raw)
+}
+
+@export("studio_key_event")
+pub fn studio_key_event(handle: u64, code: u32, mods: u32) -> u32 {
+    key_event_session(handle, code, mods)
+}
+
+@export("studio_set_mac_shortcuts")
+pub fn studio_set_mac_shortcuts(handle: u64, enabled: u32) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    sess.app.mac_shortcuts = enabled != 0u32
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+@export("studio_focus_state")
+pub fn studio_focus_state(handle: u64) -> u32 {
+    focus_state_session(handle)
+}
+
+@export("studio_cursor_code")
+pub fn studio_cursor_code(handle: u64) -> u32 {
+    cursor_code_session(handle)
+}
+
+@export("studio_edit_fields")
+pub fn studio_edit_fields(handle: u64, mut out: [u8]) -> u32 {
+    edit_fields_bytes(handle, mut out)
+}
+
+@export("studio_edit_value")
+pub fn studio_edit_value(handle: u64, kind: u32, index: u32, caret: u32, raw: [u8]) -> u32 {
+    edit_value_session(handle, kind, index, caret, raw)
+}
+
+@export("studio_edit_focus")
+pub fn studio_edit_focus(handle: u64, kind: u32, index: u32, caret: u32) -> u32 {
+    edit_focus_session(handle, kind, index, caret)
+}

@@ -1,0 +1,503 @@
+namespace studio_ui
+
+priv fn drain_all_actions(mut app: StudioApp) -> Vec<str> {
+    let out: Vec<str> = []
+    while true {
+        match app.take_pending_action_json() {
+            .Some(raw) => out.push(move raw),
+            .None => break,
+        }
+    }
+    out
+}
+
+test "StudioApp does not auto-open Connect dialog on connected startup and queues status + services load" {
+    let app: StudioApp = StudioApp.seeded()
+    assert !app.connection_open
+    assert app.save_as_service
+    assert app.draft_engine == .Postgres
+    assert app.connection_fields.len() == 6u64
+    assert app.connection_fields[0] == "127.0.0.1"
+    assert app.connection_fields[1] == "5432"
+
+    let actions: Vec<str> = drain_all_actions(mut app)
+    assert actions.len() == 2u64
+    assert actions[0].contains("\"kind\":\"load_status\"")
+    assert actions[1].contains("\"kind\":\"load_services\"")
+
+    // Successful startup status when already connected must NOT auto-open the connection dialog
+    let connected_status: str = "{\"mode\":\"ClickHouse\",\"engine\":\"ClickHouse\",\"epoch\":1,\"connection_id\":\"ch-1\",\"target_summary\":\"127.0.0.1:8123/default\",\"configured_profiles\":[\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:clickhouse\",\"active_service_name\":\"default\"}"
+    assert app.apply_status_json(connected_status)
+    assert !app.connection_open
+    assert app.connection_state == "Connected"
+
+    // Failed startup while Loading opens the connection dialog for recovery
+    let failed_app: StudioApp = StudioApp.seeded()
+    failed_app.set_error("Could not reach BloodBaas server.")
+    assert failed_app.connection_state == "Unavailable"
+    assert failed_app.connection_open
+}
+
+test "switching draft engine updates default port, user, and database cleanly" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_connection_engine(.ClickHouse)
+    assert app.draft_engine == .ClickHouse
+    assert app.connection_fields[1] == "8123"
+    assert app.connection_fields[2] == "default"
+    assert app.connection_fields[4] == "default"
+
+    app.set_connection_engine(.Postgres)
+    assert app.draft_engine == .Postgres
+    assert app.connection_fields[1] == "5432"
+    assert app.connection_fields[2] == "postgres"
+    assert app.connection_fields[4] == "postgres"
+}
+
+test "each connection owns an independent ConnectionWorkspace with isolated schema, queries, and tabs" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+
+    // 1. Connect to Postgres service
+    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":1,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}"
+    assert app.apply_connection_json(pg_status)
+    assert !app.connection_open
+    assert app.workspaces.len() == 1u64
+    assert app.active_workspace_view().label == "Local Postgres"
+    assert app.active_workspace_view().engine == .Postgres
+
+    // Load PG schema & saved query, edit Tab 1, add Tab 2
+    let pg_schema: str = "{\"engine\":\"postgres\",\"tables\":[{\"schema\":\"public\",\"name\":\"orders\",\"columns\":[{\"name\":\"id\",\"data_type\":\"bigint\",\"nullable\":false}]}]}"
+    assert app.apply_schema_json(pg_schema)
+    let pg_queries: str = "{\"queries\":[{\"id\":\"pg:q1:v1\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"pg_orders\",\"description\":\"PG orders\",\"sql\":\"SELECT * FROM orders\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"studio\",\"updated_at_ms\":1}]}"
+    assert app.apply_queries_json(pg_queries)
+    app.set_sql("SELECT * FROM orders WHERE id = 1")
+    app.dispatch(Msg.NewTab)
+    app.set_sql("SELECT count(*) FROM orders")
+    assert app.active_workspace_view().tabs.len() == 2u64
+    assert app.active_workspace_view().tables.len() == 1u64
+    assert app.active_workspace_view().queries.len() == 1u64
+
+    // 2. Switch to ClickHouse service — creates independent workspace without losing PG tabs
+    let _ = drain_all_actions(mut app)
+    let ch_status: str = "{\"mode\":\"ClickHouse\",\"engine\":\"ClickHouse\",\"epoch\":2,\"connection_id\":\"conn-ch\",\"target_summary\":\"127.0.0.1:8123/default\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:clickhouse\",\"active_service_name\":\"Local ClickHouse\"}"
+    assert app.apply_connection_json(ch_status)
+    assert app.workspaces.len() == 2u64
+    assert app.active_workspace_view().label == "Local ClickHouse"
+    assert app.active_workspace_view().engine == .ClickHouse
+    assert app.active_workspace_view().tabs.len() == 1u64
+    assert app.active_tab_view().sql.contains("system.tables")
+    assert app.active_workspace_view().tables.is_empty()
+
+    let ch_schema: str = "{\"engine\":\"clickhouse\",\"tables\":[{\"schema\":\"default\",\"name\":\"events\",\"columns\":[{\"name\":\"ts\",\"data_type\":\"DateTime\",\"nullable\":false}]}]}"
+    assert app.apply_schema_json(ch_schema)
+    app.set_sql("SELECT count() FROM default.events")
+
+    // 3. Switch back to Postgres — PG tabs, SQL, schema, and saved queries are all preserved!
+    assert app.apply_connection_json(pg_status)
+    assert app.workspaces.len() == 2u64
+    let pg_ws: ConnectionWorkspace = app.active_workspace_view()
+    assert pg_ws.label == "Local Postgres"
+    assert pg_ws.tabs.len() == 2u64
+    assert pg_ws.tabs[0].sql == "SELECT * FROM orders WHERE id = 1"
+    assert pg_ws.tabs[1].sql == "SELECT count(*) FROM orders"
+    assert pg_ws.tables.len() == 1u64
+    assert pg_ws.tables[0].name == "orders"
+    assert pg_ws.queries.len() == 1u64
+
+    // 4. Switch back to ClickHouse — CH tab SQL & schema preserved too!
+    assert app.apply_connection_json(ch_status)
+    let ch_ws: ConnectionWorkspace = app.active_workspace_view()
+    assert ch_ws.tabs.len() == 1u64
+    assert ch_ws.tabs[0].sql == "SELECT count() FROM default.events"
+    assert ch_ws.tables[0].name == "events"
+}
+
+test "creating, switching, and closing tabs per connection works cleanly" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+
+    assert app.active_workspace_view().tabs.len() == 1u64
+    app.dispatch(Msg.NewTab)
+    assert app.active_workspace_view().tabs.len() == 2u64
+    assert app.active_workspace_view().active_tab_idx == 1u64
+    app.set_sql("SELECT 2")
+
+    app.handle_key(KEY_NEW_QUERY_SHORTCUT, 5u32)
+    assert app.active_workspace_view().tabs.len() == 3u64
+    assert app.active_tab_view().sql.is_empty()
+    assert app.focus == .SqlEditor
+    app.set_sql("SELECT 3")
+
+    app.dispatch(Msg.SelectTab(1u64))
+    assert app.active_tab_view().sql == "SELECT 2"
+
+    app.dispatch(Msg.CloseTab(1u64))
+    assert app.active_workspace_view().tabs.len() == 2u64
+
+    // Closing down to the last tab replaces with a fresh blank tab
+    app.dispatch(Msg.CloseTab(0u64))
+    assert app.active_workspace_view().tabs.len() == 1u64
+    app.dispatch(Msg.CloseTab(0u64))
+    assert app.active_workspace_view().tabs.len() == 1u64
+    assert app.active_tab_view().sql.is_empty()
+}
+
+test "running unsaved queries emits run_sql and running unmodified saved queries emits run" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+    assert app.apply_connection_json("{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":5,\"connection_id\":\"pg-1\",\"target_summary\":\"127.0.0.1:5432/app\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true}")
+    let _ = drain_all_actions(mut app)
+
+    // Unsaved query -> run_sql
+    app.set_sql("SELECT id FROM orders WHERE amount >= :min_amount")
+    assert app.active_tab_view().params.len() == 1u64
+    assert app.active_tab_view().params[0].name == "min_amount"
+    app.dispatch(Msg.RunQuery)
+    let .Some(run_unsaved) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert run_unsaved.contains("\"kind\":\"run_sql\"")
+    assert run_unsaved.contains("\"expected_epoch\":5")
+    assert run_unsaved.contains("\"connection_id\":\"pg-1\"")
+    assert run_unsaved.contains("\"min_amount\"")
+
+    // Save query -> save action -> ingest saved -> unmodified Run emits run
+    app.dispatch(Msg.SaveQuery)
+    let .Some(save_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert save_act.contains("\"kind\":\"save\"")
+    assert save_act.contains("\"name\":\"query_1\"")
+
+    let saved_json: str = "{\"id\":\"pg:query_1:v1\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"query_1\",\"description\":\"\",\"sql\":\"SELECT id FROM orders WHERE amount >= :min_amount\",\"params\":[{\"name\":\"min_amount\",\"ty\":\"Int64\",\"required\":false,\"default_value\":\"100\"}],\"policy\":\"Public\",\"created_by\":\"studio\",\"updated_at_ms\":1,\"signature\":{\"alg\":\"ML-DSA-65\",\"key_id\":\"k1\",\"sig_hex\":\"aa\"}}"
+    assert app.apply_saved_query_json(saved_json)
+    assert !app.active_tab_view().dirty
+    assert app.active_tab_view().saved_query_name == .Some("query_1")
+
+    app.dispatch(Msg.RunQuery)
+    let .Some(run_saved) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert run_saved.contains("\"kind\":\"run\"")
+    assert run_saved.contains("\"name\":\"query_1\"")
+}
+
+test "multi-column (20 cols) and multi-row (120 rows) grid pages cleanly and renders without overflow" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+
+    let cols: Vec<domain.ColumnMeta> = []
+    for ci in 0u64..20u64 {
+        cols.push(domain.ColumnMeta {
+            name: "column_long_header_name_$ci"
+            data_type: "String"
+            nullable: false
+        })
+    }
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for ri in 0u64..120u64 {
+        let row: Vec<domain.CellValue> = []
+        for ci in 0u64..20u64 {
+            if ci == 0u64 {
+                row.push(domain.CellValue.Int64(ri.to_i64()))
+            } else if ci == 1u64 {
+                row.push(domain.CellValue.Bool(ri % 2u64 == 0u64))
+            } else if ci == 2u64 {
+                row.push(domain.CellValue.Null)
+            } else {
+                row.push(domain.CellValue.Text("very_long_cell_value_that_must_truncate_cleanly_at_row_${ri}_col_${ci}"))
+            }
+        }
+        rows.push(move row)
+    }
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: move cols
+        rows: move rows
+        row_count: 120u64
+    }
+    app.set_exec_ms(14u64)
+    assert app.apply_result_json(std.json.encode(res))
+    assert app.active_tab_view().exec_ms == .Some(14u64)
+    assert app.active_tab_view().status_text.contains("120 rows")
+    assert app.active_tab_view().status_text.contains("20 cols")
+    assert app.active_tab_view().status_text.contains("14 ms")
+
+    // Column windowing
+    assert app.active_tab_view().col_offset == 0u64
+    app.dispatch(Msg.NextCols)
+    let after_next_col: u64 = app.active_tab_view().col_offset
+    assert after_next_col > 0u64
+    app.dispatch(Msg.PrevCols)
+    assert app.active_tab_view().col_offset == 0u64
+
+    // Row pagination (50 per page -> 3 pages: 0, 1, 2)
+    assert app.active_tab_view().row_page == 0u64
+    app.dispatch(Msg.NextPage)
+    assert app.active_tab_view().row_page == 1u64
+    app.dispatch(Msg.NextPage)
+    assert app.active_tab_view().row_page == 2u64
+    app.dispatch(Msg.NextPage)
+    assert app.active_tab_view().row_page == 2u64
+    app.dispatch(Msg.PrevPage)
+    assert app.active_tab_view().row_page == 1u64
+
+    // Truncation safety on UTF-8 text
+    let truncated: str = truncate_text("hello world from bloodbaas studio console", 10u64)
+    assert truncated.ends_with("…")
+    assert truncated.len() <= 16u64
+
+    // Render full desktop and mobile GPU frames with large 20x120 result set
+    let sh_d: ui.FakeShell = ui.FakeShell {}
+    let sc_d: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc_d.step(app, mut sh_d, ui.OutlineText {})
+    assert sh_d.quads > 0 && sh_d.runs > 0
+
+    app.set_viewport(390.0, 844.0)
+    app.mobile_tab = .Results
+    let sh_m: ui.FakeShell = ui.FakeShell {}
+    let sc_m: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    let _ = sc_m.step(app, mut sh_m, ui.OutlineText {})
+    assert sh_m.quads > 0 && sh_m.runs > 0
+}
+
+test "connect, save service, delete service, test connection, and password clearing" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+
+    // Ingest services list
+    let svc_json: str = "{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodbaas\",\"database\":\"bloodbaas\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"builtin\":true},{\"id\":\"svc:custom1\",\"name\":\"Analytics CH\",\"engine\":\"ClickHouse\",\"host\":\"ch.local\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"ch.local:8123/default\",\"builtin\":false}]}"
+    assert app.apply_services_json(svc_json)
+    assert app.services.len() == 2u64
+
+    // Test connection
+    app.set_connection_engine(.ClickHouse)
+    app.set_connection_field(0u64, "127.0.0.1")
+    app.set_connection_field(3u64, "top-secret-pw")
+    app.test_draft_connection()
+    assert app.testing
+    let .Some(test_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert test_act.contains("\"kind\":\"test_connection\"")
+    assert test_act.contains("\"engine\":\"clickhouse\"")
+    assert test_act.contains("\"port\":8123")
+    app.apply_test_result(true, "Connected in 8 ms")
+    assert !app.testing
+    assert app.test_ok == .Some(true)
+
+    // Save as Service & Connect
+    app.set_connection_field(5u64, "Prod ClickHouse")
+    app.set_save_as_service(true)
+    app.submit_connection()
+    assert app.connecting
+    let .Some(save_svc_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert save_svc_act.contains("\"kind\":\"save_service_and_connect\"")
+    assert save_svc_act.contains("\"service_name\":\"Prod ClickHouse\"")
+
+    // Successful connection clears password and closes dialog
+    assert app.apply_connection_json("{\"mode\":\"ClickHouse\",\"engine\":\"ClickHouse\",\"epoch\":2,\"connection_id\":\"c2\",\"target_summary\":\"127.0.0.1:8123/default\",\"configured_profiles\":[\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"svc:prod\",\"active_service_name\":\"Prod ClickHouse\"}")
+    assert !app.connection_open
+    assert !app.connecting
+    assert app.connection_fields[3].is_empty()
+
+    // Connect to an existing saved service & delete a custom service
+    let _ = drain_all_actions(mut app)
+    app.connect_to_service("profile:postgres")
+    let .Some(conn_svc_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert conn_svc_act.contains("\"kind\":\"connect_service\"")
+    assert conn_svc_act.contains("\"service_id\":\"profile:postgres\"")
+
+    app.connecting = false
+    app.delete_service("svc:custom1")
+    let .Some(del_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert del_act.contains("\"kind\":\"delete_service\"")
+    assert del_act.contains("\"service_id\":\"svc:custom1\"")
+}
+
+test "highlight_sql_line and extract_sql_params preserve syntax and ignore _auth_ params" {
+    let line: str = "SELECT id::text, customer FROM orders WHERE amount >= :min_amount AND owner = :_auth_sub AND tag = 'vip'"
+    let tokens: Vec<(str, syntax.Tone)> = highlight_sql_line(line)
+    let rebuilt: str = ""
+    for tok in tokens {
+        rebuilt = "${rebuilt}${tok.0}"
+    }
+    assert rebuilt == line
+    let params: Vec<str> = extract_sql_params(line)
+    assert params.len() == 1u64
+    assert params[0] == "min_amount"
+}
+
+test "typing SQL, caret navigation, copy, and table preview work on active tab" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+
+    app.set_sql("SELECT 1")
+    app.focus = .SqlEditor
+    app.insert_text(" + 2")
+    assert app.active_tab_view().sql == "SELECT 1 + 2"
+    app.handle_key(KEY_BACKSPACE, 0u32)
+    app.insert_text("3")
+    assert app.active_tab_view().sql == "SELECT 1 + 3"
+    app.handle_key(KEY_COPY, 0u32)
+    let .Some(copy_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert copy_act.contains("\"kind\":\"copy\"")
+    assert copy_act.contains("SELECT 1 + 3")
+
+    // PreviewTable opens a new tab and immediately queues run_sql
+    assert app.apply_schema_json("{\"tables\":[{\"schema\":\"public\",\"name\":\"users\",\"columns\":[{\"name\":\"id\",\"data_type\":\"bigint\",\"nullable\":false}]}]}")
+    app.dispatch(Msg.PreviewTable(0u64))
+    assert app.active_workspace_view().tabs.len() == 2u64
+    assert app.active_tab_view().title == "users"
+    assert app.active_tab_view().sql.contains("FROM public.users")
+    let .Some(prev_run) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert prev_run.contains("\"kind\":\"run_sql\"")
+}
+
+test "responsive breakpoints support compact desktop at 655x940, full desktop above 850, and mobile below 640" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+
+    // 655x940 must render compact desktop with ~170px sidebar, NOT mobile mode
+    app.set_viewport(655.0, 940.0)
+    assert !app.is_mobile()
+    assert app.is_compact_desktop()
+    assert app.sidebar_width() == 170.0
+
+    // Editor + toolbar + tab bar total ~46% of viewport height (432.4pt at 940pt height)
+    let ed_h_940: f32 = app.editor_surface_height(false)
+    let top_total_940: f32 = TOP_TAB_BAR_H + TOOLBAR_H + ed_h_940
+    assert top_total_940 >= 425.0 && top_total_940 <= 440.0
+
+    let sh_compact: ui.FakeShell = ui.FakeShell {}
+    let sc_compact: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 655.0, 940.0)
+    let _ = sc_compact.step(app, mut sh_compact, ui.OutlineText {})
+    assert sh_compact.quads > 0 && sh_compact.runs > 0
+
+    // Standard desktop > 850 uses ~225px sidebar
+    app.set_viewport(1280.0, 800.0)
+    assert !app.is_mobile()
+    assert !app.is_compact_desktop()
+    assert app.sidebar_width() == 225.0
+    let top_total_800: f32 = TOP_TAB_BAR_H + TOOLBAR_H + app.editor_surface_height(false)
+    assert top_total_800 >= 360.0 && top_total_800 <= 376.0
+
+    // Collapsing explorer zeroes sidebar width
+    app.dispatch(Msg.ToggleExplorer)
+    assert !app.show_explorer
+    assert app.sidebar_width() == 0.0
+    app.dispatch(Msg.ToggleExplorer)
+    app.dispatch(Msg.SetExplorerTab(.Queries))
+    assert app.show_explorer
+    assert app.explorer_tab == .Queries
+    app.handle_key(KEY_SIDEBAR_SHORTCUT, 1u32)
+    assert !app.show_explorer
+    app.handle_key(KEY_SIDEBAR_SHORTCUT, 8u32)
+    assert app.show_explorer
+    assert app.explorer_tab == .Queries
+
+    // Strictly below 640 switches to mobile layout
+    app.set_viewport(639.0, 900.0)
+    assert app.is_mobile()
+    assert !app.is_compact_desktop()
+    assert app.sidebar_width() == 0.0
+
+    app.set_viewport(640.0, 900.0)
+    assert !app.is_mobile()
+    assert app.is_compact_desktop()
+    assert app.sidebar_width() == 170.0
+}
+
+test "resource search and results search filter tables, queries, and result rows cleanly" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+
+    // Seed tables and saved queries
+    let schema_json: str = "{\"tables\":[{\"schema\":\"default\",\"name\":\"nyc_taxi\",\"columns\":[{\"name\":\"trip_id\",\"data_type\":\"UInt32\",\"nullable\":false},{\"name\":\"fare_amount\",\"data_type\":\"Float32\",\"nullable\":false}]},{\"schema\":\"default\",\"name\":\"hackernews\",\"columns\":[{\"name\":\"story_id\",\"data_type\":\"UInt64\",\"nullable\":false}]}]}"
+    assert app.apply_schema_json(schema_json)
+    let queries_json: str = "{\"queries\":[{\"id\":\"ch:q1:v1\",\"version\":1,\"engine\":\"ClickHouse\",\"name\":\"taxi_weekly\",\"description\":\"Weekly fares\",\"sql\":\"SELECT * FROM nyc_taxi\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"studio\",\"updated_at_ms\":1}]}"
+    assert app.apply_queries_json(queries_json)
+
+    // Focus resource search, type filter, backspace, and clear
+    app.dispatch(Msg.FocusResourceSearch)
+    assert app.focus == .ResourceSearch
+    assert app.focus_state_code() == 5u32
+    app.insert_text("TAXI")
+    assert app.active_workspace_view().resource_search == "TAXI"
+    assert contains_ignore_ascii_case("nyc_taxi", "TAXI")
+    assert !contains_ignore_ascii_case("hackernews", "TAXI")
+    app.handle_key(KEY_BACKSPACE, 0u32)
+    assert app.active_workspace_view().resource_search == "TAX"
+    app.dispatch(Msg.ClearResourceSearch)
+    assert app.active_workspace_view().resource_search.is_empty()
+    assert app.focus == .None
+
+    // Seed results and filter rows case-insensitively
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "week", data_type: "DateTime", nullable: false },
+            domain.ColumnMeta { name: "city", data_type: "String", nullable: false },
+        ]
+        rows: [
+            [domain.CellValue.Text("2015-06-28"), domain.CellValue.Text("New York")],
+            [domain.CellValue.Text("2015-07-05"), domain.CellValue.Text("San Francisco")],
+            [domain.CellValue.Text("2015-07-12"), domain.CellValue.Text("Newark")],
+        ]
+        row_count: 3u64
+    }
+    assert app.apply_result_json(std.json.encode(res))
+
+    app.dispatch(Msg.FocusResultSearch)
+    assert app.focus == .ResultSearch
+    assert app.focus_state_code() == 6u32
+    app.insert_text("new")
+    assert app.active_tab_view().result_search == "new"
+
+    let matched: Vec<u64> = matching_row_indices(res, app.active_tab_view().result_search)
+    assert matched.len() == 2u64
+    assert matched[0] == 0u64
+    assert matched[1] == 2u64
+
+    app.dispatch(Msg.SetResultTab(.Json))
+    let json: str = app.active_tab_view().result_json
+    assert json.contains("New York") && json.contains("Newark")
+    assert !json.contains("San Francisco")
+    app.dispatch(Msg.ClearResultSearch)
+    assert app.active_tab_view().result_json.contains("San Francisco")
+    app.dispatch(Msg.SetResultTab(.Table))
+    assert app.active_tab_view().result_json.is_empty()
+    app.dispatch(Msg.FocusResultSearch)
+    app.insert_text("new")
+
+    // Render compact desktop frame with active search filters and fine grid
+    app.set_viewport(655.0, 940.0)
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let sc: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 655.0, 940.0)
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    assert sh.quads > 0 && sh.runs > 0
+
+    app.dispatch(Msg.ClearResultSearch)
+    assert app.active_tab_view().result_search.is_empty()
+    assert app.focus == .None
+}

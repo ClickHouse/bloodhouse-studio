@@ -1,0 +1,408 @@
+namespace studio_web
+
+priv fn step_tick(handle: u64, now_ns: u64) {
+    let hdr: Vec<u32> = Vec.filled(ui.web.HEADER_WORDS, 0u32)
+    let ok: u32 = step_session(handle, now_ns, ui.engine.EV_TICK, 0u32, 0i32, 0i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
+    assert ok == 1u32
+}
+
+priv fn step_resize(handle: u64, now_ns: u64, w: i32, h: i32) {
+    let hdr: Vec<u32> = Vec.filled(ui.web.HEADER_WORDS, 0u32)
+    let ok: u32 = step_session(handle, now_ns, ui.engine.EV_RESIZE, 0u32, w * 16i32, h * 16i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
+    assert ok == 1u32
+}
+
+priv fn decode_fields(handle: u64) -> Vec<EditField> {
+    let buf: Vec<u8> = Vec.filled(32768u64, 0u8)
+    let n: u32 = edit_fields_bytes(handle, mut buf.items.slice_mut(0, 32768u64))
+    assert n >= 2u32
+    let json_str: str = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+    try {
+        std.json.decode<Vec<EditField>>(json_str)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn find_field(fields: [EditField], kind: u32, index: u32) -> Option<EditField> {
+    for i in 0u64..fields.len() {
+        if fields[i].kind == kind && fields[i].index == index {
+            return .Some(fields[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn dispatch_in_session(handle: u64, msg: studio_ui.Msg) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        assert false
+        return
+    }
+    sess.app.dispatch(msg)
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
+test "JSON pane exposes a complete read-only document independently of the layout buffer" {
+    let h: u64 = create_session(1111.0, 952.0)
+    defer { let _ = destroy_session(h) }
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in 0u64..200u64 {
+        rows.push([domain.CellValue.Text("value-$i")])
+    }
+    let result: domain.QueryResult = domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "item", data_type: "String", nullable: false }]
+        rows: move rows
+        row_count: 200u64
+    }
+    assert ingest_result_bytes(h, std.bytes.of_str(std.json.encode(result))) == 1u32
+    dispatch_in_session(h, studio_ui.Msg.SetResultTab(.Json))
+    step_tick(h, 1_000_000u64)
+    let fields: Vec<EditField> = decode_fields(h)
+    let .Some(view) = find_field(fields.view_of(), VIEW_KIND_JSON, 0u32) else {
+        assert false
+        return
+    }
+    assert view.h > 100.0 && view.value.is_empty()
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n: u32 = studio_result_json(h, mut buf.items.slice_mut(0, 4096u64))
+    assert n > 4096u32
+    let full: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    assert studio_result_json(h, mut full.items.slice_mut(0, n.to_u64())) == n
+    assert std.text.from_utf8_lossy(full).contains("value-199")
+    dispatch_in_session(h, studio_ui.Msg.SetResultTab(.Table))
+    step_tick(h, 2_000_000u64)
+    let table_fields: Vec<EditField> = decode_fields(h)
+    assert find_field(table_fields.view_of(), VIEW_KIND_JSON, 0u32).is_none()
+}
+
+test "studio_edit_fields returns actual ui layout rects for unfocused fields including SQL gutter and adapts to resize" {
+    let h: u64 = create_session(1280.0, 800.0)
+    defer { let _ = destroy_session(h) }
+
+    // Before first layout frame, returns empty JSON array (not 0).
+    let before: Vec<EditField> = decode_fields(h)
+    assert before.is_empty()
+
+    step_tick(h, 1_000_000u64)
+    assert focus_state_session(h) == 0u32
+
+    let fields: Vec<EditField> = decode_fields(h)
+    let raw_buf: Vec<u8> = Vec.filled(32768u64, 0u8)
+    let export_n: u32 = studio_edit_fields(h, mut raw_buf.items.slice_mut(0, 32768u64))
+    assert export_n >= 2u32
+    let raw_json: str = std.text.from_utf8_lossy(raw_buf.view_of()[0..export_n.to_u64()])
+    assert raw_json.contains("\"kind\":")
+    assert raw_json.contains("\"index\":")
+    assert raw_json.contains("\"x\":")
+    assert raw_json.contains("\"y\":")
+    assert raw_json.contains("\"w\":")
+    assert raw_json.contains("\"h\":")
+    assert raw_json.contains("\"value\":")
+    assert raw_json.contains("\"key\":")
+    let .Some(sql) = find_field(fields.view_of(), EDIT_KIND_SQL, 0u32) else {
+        assert false
+        return
+    }
+    let .Some(qname) = find_field(fields.view_of(), EDIT_KIND_QUERY_NAME, 0u32) else {
+        assert false
+        return
+    }
+    let .Some(res_search) = find_field(fields.view_of(), EDIT_KIND_RESOURCE_SEARCH, 0u32) else {
+        assert false
+        return
+    }
+    let .Some(result_search) = find_field(fields.view_of(), EDIT_KIND_RESULT_SEARCH, 0u32) else {
+        assert false
+        return
+    }
+
+    // No connection inputs ever emitted.
+    assert find_field(fields.view_of(), 4u32, 0u32).is_none()
+
+    // Verify real layout geometry relationships (not hardcoded positions):
+    // Resource search sits in the left sidebar; SQL surface starts to the right of sidebar
+    // and spans the entire main width including the 40pt gutter.
+    assert res_search.w > 80.0 && res_search.h > 14.0
+    assert res_search.x + res_search.w <= sql.x + 1.0
+    assert sql.w > 900.0 && sql.h >= 120.0
+    assert qname.y < sql.y
+    assert qname.w > 20.0 && qname.h > 14.0
+    assert result_search.y >= sql.y + sql.h - 1.0
+    assert result_search.w > 80.0 && result_search.h > 14.0
+    assert sql.value.contains("SELECT")
+    assert qname.value == "Query 1"
+
+    // Verify SQL rect exactly matches the sql_surface layout node (including gutter) in surface.win.
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    let gutter_w: f32 = 0.0
+    let scroll_w: f32 = 0.0
+    let decl_len: u64 = sess.surface.win.slab.v.decl.id.len()
+    for i in 0u64..decl_len {
+        if node_matches_key(sess.surface.win.slab.v.decl, i, "sql_gutter") {
+            gutter_w = sess.surface.win.slab.shown.presented[i].w
+        } else if node_matches_key(sess.surface.win.slab.v.decl, i, "sql_code_scroll") {
+            scroll_w = sess.surface.win.slab.shown.presented[i].w
+        }
+    }
+    std.hot.box_put<StudioSession>(h, move sess)
+    assert gutter_w > 0.0
+    assert scroll_w > 0.0
+    assert sql.w >= gutter_w + scroll_w - 2.0
+
+    // Resizing to compact desktop (820x700) must shift actual layout rects dynamically.
+    step_resize(h, 2_000_000u64, 820i32, 700i32)
+    let compact_fields: Vec<EditField> = decode_fields(h)
+    let .Some(compact_sql) = find_field(compact_fields.view_of(), EDIT_KIND_SQL, 0u32) else {
+        assert false
+        return
+    }
+    assert compact_sql.x < sql.x
+    assert compact_sql.w < sql.w
+    assert compact_sql.key == sql.key
+}
+
+test "studio_edit_value replaces text, tracks UTF-8 caret, syncs params, and updates dirty state" {
+    let h: u64 = create_session(1280.0, 800.0)
+    defer { let _ = destroy_session(h) }
+
+    // Start from a clean saved query so dirty transitions are observable.
+    assert set_sql_bytes(h, std.bytes.of_str("SELECT 1")) == 1u32
+    let saved_json: str = "{\"id\":\"q1\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"orders_by_region\",\"description\":\"\",\"sql\":\"SELECT 1\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"tester\",\"updated_at_ms\":1000,\"signature\":{\"alg\":\"ML-DSA-65\",\"key_id\":\"k1\",\"sig_hex\":\"deadbeef\"}}"
+    assert ingest_saved_bytes(h, std.bytes.of_str(saved_json)) == 1u32
+    step_tick(h, 1_000_000u64)
+
+    // Re-sending identical SQL updates focus & caret without marking clean query dirty.
+    assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, 4u32, std.bytes.of_str("SELECT 1")) == 1u32
+    let .Some(sess0) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    assert !sess0.app.workspaces[0].tabs[0].dirty
+    assert sess0.app.workspaces[0].tabs[0].caret == 4u64
+    assert sess0.app.focus == .SqlEditor
+    std.hot.box_put<StudioSession>(h, move sess0)
+
+    // Replace SQL with UTF-8 text + 2 parameters, passing a mid-character byte offset inside 'é' (bytes 9..11).
+    let utf8_sql: str = "SELECT 'café', :limit, :region"
+    let mid_char_caret: u32 = 12u32
+    assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, mid_char_caret, std.bytes.of_str(utf8_sql)) == 1u32
+    step_tick(h, 2_000_000u64)
+
+    let .Some(sess1) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    assert sess1.app.workspaces[0].tabs[0].dirty
+    assert sess1.app.workspaces[0].tabs[0].sql == utf8_sql
+    // 'é' starts at byte 11 (2 bytes: 11, 12), so mid-byte 12 floors to boundary 11.
+    assert sess1.app.workspaces[0].tabs[0].caret == 11u64
+    assert sess1.app.workspaces[0].tabs[0].params.len() == 2u64
+    assert sess1.app.workspaces[0].tabs[0].params[0].name == "limit"
+    assert sess1.app.workspaces[0].tabs[0].params[1].name == "region"
+    std.hot.box_put<StudioSession>(h, move sess1)
+
+    // Both param chips now appear in studio_edit_fields with real rects and distinct keys.
+    let fields: Vec<EditField> = decode_fields(h)
+    let .Some(p0) = find_field(fields.view_of(), EDIT_KIND_PARAM_VALUE, 0u32) else {
+        assert false
+        return
+    }
+    let .Some(p1) = find_field(fields.view_of(), EDIT_KIND_PARAM_VALUE, 1u32) else {
+        assert false
+        return
+    }
+    assert p0.value == "25"
+    assert p0.name == "limit"
+    assert p1.value == "0"
+    assert p1.name == "region"
+    assert p0.key != p1.key
+    assert p0.w > 20.0 && p0.h > 12.0
+    assert p1.x > p0.x
+
+    // Edit param 1 value.
+    assert studio_edit_value(h, EDIT_KIND_PARAM_VALUE, 1u32, 2u32, std.bytes.of_str("eu-west")) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_PARAM_VALUE
+    step_tick(h, 3_000_000u64)
+    let fields2: Vec<EditField> = decode_fields(h)
+    let .Some(p1_after) = find_field(fields2.view_of(), EDIT_KIND_PARAM_VALUE, 1u32) else {
+        assert false
+        return
+    }
+    assert p1_after.value == "eu-west"
+
+    // Removing :limit preserves :region value at index 0 and makes index 1 out-of-bounds.
+    assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, 14u32, std.bytes.of_str("SELECT :region")) == 1u32
+    assert studio_edit_value(h, EDIT_KIND_PARAM_VALUE, 1u32, 0u32, std.bytes.of_str("nope")) == 0u32
+    step_tick(h, 4_000_000u64)
+    let fields3: Vec<EditField> = decode_fields(h)
+    let .Some(p0_reg) = find_field(fields3.view_of(), EDIT_KIND_PARAM_VALUE, 0u32) else {
+        assert false
+        return
+    }
+    assert p0_reg.name == "region"
+    assert p0_reg.value == "eu-west"
+    assert find_field(fields3.view_of(), EDIT_KIND_PARAM_VALUE, 1u32).is_none()
+
+    // Clean saved query: editing param/resource search/result search does not mark query dirty;
+    // result search resets row_page; line breaks are stripped from single-line fields;
+    // identical query name keeps saved query clean, while a new query name marks it dirty.
+    let saved_reg: str = "{\"id\":\"q2\",\"version\":2,\"engine\":\"Postgres\",\"name\":\"reg_q\",\"description\":\"\",\"sql\":\"SELECT :region\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"tester\",\"updated_at_ms\":2000,\"signature\":{\"alg\":\"ML-DSA-65\",\"key_id\":\"k1\",\"sig_hex\":\"cafe\"}}"
+    assert ingest_saved_bytes(h, std.bytes.of_str(saved_reg)) == 1u32
+    let .Some(sess_p) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    sess_p.app.workspaces[0].tabs[0].row_page = 3u64
+    std.hot.box_put<StudioSession>(h, move sess_p)
+
+    assert studio_edit_value(h, EDIT_KIND_PARAM_VALUE, 0u32, 2u32, std.bytes.of_str("us\n")) == 1u32
+    assert studio_edit_value(h, EDIT_KIND_RESOURCE_SEARCH, 0u32, 5u32, std.bytes.of_str("users\r\n")) == 1u32
+    assert studio_edit_value(h, EDIT_KIND_RESULT_SEARCH, 0u32, 3u32, std.bytes.of_str("404\n")) == 1u32
+    assert studio_edit_value(h, EDIT_KIND_QUERY_NAME, 0u32, 5u32, std.bytes.of_str("reg_q")) == 1u32
+
+    let .Some(sess_clean) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    assert !sess_clean.app.workspaces[0].tabs[0].dirty
+    assert sess_clean.app.workspaces[0].tabs[0].saved_query_name == .Some("reg_q")
+    assert sess_clean.app.workspaces[0].tabs[0].row_page == 0u64
+    assert sess_clean.app.workspaces[0].tabs[0].params[0].value == "us"
+    std.hot.box_put<StudioSession>(h, move sess_clean)
+
+    // Changing query name clears saved_query_name and marks dirty.
+    assert studio_edit_value(h, EDIT_KIND_QUERY_NAME, 0u32, 9u32, std.bytes.of_str("eu_orders\n")) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_QUERY_NAME
+    let .Some(sess_dirty) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    assert sess_dirty.app.workspaces[0].tabs[0].dirty
+    assert sess_dirty.app.workspaces[0].tabs[0].saved_query_name.is_none()
+    std.hot.box_put<StudioSession>(h, move sess_dirty)
+
+    step_tick(h, 5_000_000u64)
+    let fields4: Vec<EditField> = decode_fields(h)
+    assert find_field(fields4.view_of(), EDIT_KIND_QUERY_NAME, 0u32).unwrap_or(p0_reg.clone()).value == "eu_orders"
+    assert find_field(fields4.view_of(), EDIT_KIND_RESOURCE_SEARCH, 0u32).unwrap_or(p0_reg.clone()).value == "users"
+    assert find_field(fields4.view_of(), EDIT_KIND_RESULT_SEARCH, 0u32).unwrap_or(p0_reg).value == "404"
+}
+
+test "studio_edit_focus sets focus and caret without mutating text and supports kind=0 blur" {
+    let h: u64 = create_session(1280.0, 800.0)
+    defer { let _ = destroy_session(h) }
+
+    assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, 12u32, std.bytes.of_str("SELECT :a, 1")) == 1u32
+    let orig_sql: str = "SELECT :a, 1"
+
+    assert studio_edit_focus(h, EDIT_KIND_QUERY_NAME, 0u32, 0u32) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_QUERY_NAME
+
+    assert studio_edit_focus(h, EDIT_KIND_PARAM_VALUE, 0u32, 0u32) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_PARAM_VALUE
+
+    assert studio_edit_focus(h, EDIT_KIND_RESOURCE_SEARCH, 0u32, 0u32) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_RESOURCE_SEARCH
+
+    assert studio_edit_focus(h, EDIT_KIND_RESULT_SEARCH, 0u32, 0u32) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_RESULT_SEARCH
+
+    assert studio_edit_focus(h, EDIT_KIND_SQL, 0u32, 6u32) == 1u32
+    assert focus_state_session(h) == EDIT_KIND_SQL
+
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(h) else {
+        assert false
+        return
+    }
+    assert sess.app.workspaces[0].tabs[0].sql == orig_sql
+    assert sess.app.workspaces[0].tabs[0].caret == 6u64
+    std.hot.box_put<StudioSession>(h, move sess)
+
+    // Blur via kind=0.
+    assert studio_edit_focus(h, EDIT_KIND_NONE, 0u32, 0u32) == 1u32
+    assert focus_state_session(h) == 0u32
+}
+
+test "studio_edit_fields omits hidden sidebar, inactive mobile panes, and connection modal inputs; unique keys per tab; validates bounds" {
+    let h: u64 = create_session(1280.0, 800.0)
+    defer { let _ = destroy_session(h) }
+
+    step_tick(h, 1_000_000u64)
+    let tab1_fields: Vec<EditField> = decode_fields(h)
+    let .Some(tab1_sql) = find_field(tab1_fields.view_of(), EDIT_KIND_SQL, 0u32) else {
+        assert false
+        return
+    }
+
+    // Open a second tab -> keys must be distinct from tab 1.
+    dispatch_in_session(h, studio_ui.Msg.NewTab)
+    step_tick(h, 2_000_000u64)
+    let tab2_fields: Vec<EditField> = decode_fields(h)
+    let .Some(tab2_sql) = find_field(tab2_fields.view_of(), EDIT_KIND_SQL, 0u32) else {
+        assert false
+        return
+    }
+    assert tab2_sql.key != tab1_sql.key
+
+    // Collapsing explorer sidebar hides resource search.
+    dispatch_in_session(h, studio_ui.Msg.ToggleExplorer)
+    step_tick(h, 3_000_000u64)
+    let no_sb: Vec<EditField> = decode_fields(h)
+    assert find_field(no_sb.view_of(), EDIT_KIND_RESOURCE_SEARCH, 0u32).is_none()
+    assert find_field(no_sb.view_of(), EDIT_KIND_SQL, 0u32).is_some()
+    dispatch_in_session(h, studio_ui.Msg.ToggleExplorer)
+
+    // Mobile layout shows only the active mobile pane's fields.
+    step_resize(h, 4_000_000u64, 390i32, 844i32)
+    let mob_ed: Vec<EditField> = decode_fields(h)
+    assert find_field(mob_ed.view_of(), EDIT_KIND_SQL, 0u32).is_some()
+    assert find_field(mob_ed.view_of(), EDIT_KIND_QUERY_NAME, 0u32).is_some()
+    assert find_field(mob_ed.view_of(), EDIT_KIND_RESOURCE_SEARCH, 0u32).is_none()
+    assert find_field(mob_ed.view_of(), EDIT_KIND_RESULT_SEARCH, 0u32).is_none()
+
+    dispatch_in_session(h, studio_ui.Msg.SetMobileTab(.Explorer))
+    step_tick(h, 5_000_000u64)
+    let mob_exp: Vec<EditField> = decode_fields(h)
+    assert find_field(mob_exp.view_of(), EDIT_KIND_RESOURCE_SEARCH, 0u32).is_some()
+    assert find_field(mob_exp.view_of(), EDIT_KIND_SQL, 0u32).is_none()
+
+    dispatch_in_session(h, studio_ui.Msg.SetMobileTab(.Results))
+    step_tick(h, 6_000_000u64)
+    let mob_res: Vec<EditField> = decode_fields(h)
+    assert find_field(mob_res.view_of(), EDIT_KIND_RESULT_SEARCH, 0u32).is_some()
+    assert find_field(mob_res.view_of(), EDIT_KIND_SQL, 0u32).is_none()
+
+    // Opening connection dialog suppresses all edit fields and rejects canvas edit calls.
+    assert dialog_command_session(h, 1u32, 0u32, []) == 1u32
+    step_tick(h, 7_000_000u64)
+    assert decode_fields(h).is_empty()
+    assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, 0u32, std.bytes.of_str("SELECT 2")) == 0u32
+    assert studio_edit_focus(h, EDIT_KIND_SQL, 0u32, 0u32) == 0u32
+    assert dialog_command_session(h, 2u32, 0u32, []) == 1u32
+
+    // Bounds & invalid argument validation.
+    let tiny: Vec<u8> = Vec.filled(1u64, 0u8)
+    assert studio_edit_fields(0u64, mut tiny.items.slice_mut(0, 1u64)) == 0u32
+    assert studio_edit_fields(h, mut tiny.items.slice_mut(0, 1u64)) == 0u32
+    assert studio_edit_value(0u64, EDIT_KIND_SQL, 0u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_NONE, 0u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, 4u32, 0u32, 0u32, std.bytes.of_str("secret")) == 0u32
+    assert studio_edit_value(h, 99u32, 0u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_SQL, 1u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_QUERY_NAME, 1u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_RESOURCE_SEARCH, 1u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_RESULT_SEARCH, 1u32, 0u32, []) == 0u32
+    assert studio_edit_value(h, EDIT_KIND_PARAM_VALUE, 0u32, 0u32, []) == 0u32
+    assert studio_edit_focus(0u64, EDIT_KIND_SQL, 0u32, 0u32) == 0u32
+    assert studio_edit_focus(h, 4u32, 0u32, 0u32) == 0u32
+    assert studio_edit_focus(h, 99u32, 0u32, 0u32) == 0u32
+    assert studio_edit_focus(h, EDIT_KIND_NONE, 1u32, 0u32) == 0u32
+    assert studio_edit_focus(h, EDIT_KIND_PARAM_VALUE, 0u32, 0u32) == 0u32
+}

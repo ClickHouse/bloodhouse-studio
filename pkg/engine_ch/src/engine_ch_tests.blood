@@ -1,0 +1,852 @@
+namespace engine_ch
+
+priv struct FakeSavedRow {
+    name: str
+    version: u64
+    id: str
+    description: str
+    sql_text: str
+    params_json: str
+    policy_json: str
+    created_by: str
+    updated_at_ms: i64
+    sig_alg: str
+    sig_key_id: str
+    sig_hex: str
+}
+
+priv struct RecordedRequest {
+    raw_query: str
+    query_pairs: Vec<(str, str)>
+    body: str
+    user_header: Option<str>
+    key_header: Option<str>
+}
+
+priv struct FakeChState {
+    db_created: bool
+    table_created: bool
+    bootstrap_calls: u64
+    system_columns: Vec<(str, str, str, str)>
+    saved_rows: Vec<FakeSavedRow>
+    recorded: Vec<RecordedRequest>
+    canned_exec_body: Option<str>
+    reject_explain_substr: Option<str>
+}
+
+priv linear struct FakeChStore {
+    inner: Shared<Mutex<FakeChState>>
+}
+
+priv fn FakeChStore.new() -> FakeChStore {
+    let st: FakeChState = FakeChState {
+        db_created: false
+        table_created: false
+        bootstrap_calls: 0
+        system_columns: []
+        saved_rows: []
+        recorded: []
+        canned_exec_body: .None
+        reject_explain_substr: .None
+    }
+    FakeChStore { inner: Shared.new_mutex(move st) }
+}
+
+priv fn FakeChStore.share(s: FakeChStore) -> FakeChStore {
+    FakeChStore { inner: s.inner.share() }
+}
+
+priv fn FakeChStore.release(move s: FakeChStore) {
+    let FakeChStore { inner } = s
+    Shared.release_mutex(move inner)
+}
+
+priv fn FakeChStore.add_column(s: FakeChStore, db: str, table: str, name: str, col_type: str) {
+    s.inner.with_mutex { mut st =>
+        st.system_columns.push((db.clone(), table.clone(), name.clone(), col_type.clone()))
+    }
+}
+
+priv fn FakeChStore.set_canned_exec_body(s: FakeChStore, body: str) {
+    s.inner.with_mutex { mut st =>
+        st.canned_exec_body = .Some(body.clone())
+    }
+}
+
+priv fn FakeChStore.set_reject_explain(s: FakeChStore, needle: str) {
+    s.inner.with_mutex { mut st =>
+        st.reject_explain_substr = .Some(needle.clone())
+    }
+}
+
+priv fn FakeChStore.tamper_sql(s: FakeChStore, name: str, version: u64, evil_sql: str) -> bool {
+    s.inner.with_mutex { mut st =>
+        for i in 0..st.saved_rows.len() {
+            if st.saved_rows[i].name == name && st.saved_rows[i].version == version {
+                st.saved_rows[i].sql_text = evil_sql.clone()
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn FakeChStore.strip_signature(s: FakeChStore, name: str, version: u64) -> bool {
+    s.inner.with_mutex { mut st =>
+        for i in 0..st.saved_rows.len() {
+            if st.saved_rows[i].name == name && st.saved_rows[i].version == version {
+                st.saved_rows[i].sig_alg = ""
+                st.saved_rows[i].sig_key_id = ""
+                st.saved_rows[i].sig_hex = ""
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn FakeChStore.is_bootstrapped(s: FakeChStore) -> bool {
+    s.inner.with_mutex { mut st => st.db_created && st.table_created }
+}
+
+priv fn FakeChStore.bootstrap_calls(s: FakeChStore) -> u64 {
+    s.inner.with_mutex { mut st => st.bootstrap_calls }
+}
+
+priv fn FakeChStore.last_request(s: FakeChStore) -> Option<RecordedRequest> {
+    s.inner.with_mutex { mut st =>
+        if st.recorded.is_empty() {
+            .None
+        } else {
+            .Some(st.recorded[st.recorded.len() - 1].clone())
+        }
+    }
+}
+
+priv fn lookup_pair(pairs: [(str, str)], key: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn format_saved_rows_compact(rows: [FakeSavedRow]) -> str {
+    let out: str = "[\"name\",\"version\",\"id\",\"description\",\"sql_text\",\"params_json\",\"policy_json\",\"created_by\",\"updated_at_ms\",\"sig_alg\",\"sig_key_id\",\"sig_hex\"]\n"
+    out.push("[\"String\",\"UInt64\",\"String\",\"String\",\"String\",\"String\",\"String\",\"String\",\"Int64\",\"String\",\"String\",\"String\"]\n")
+    for r in rows {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.array { mut w =>
+            w.str(r.name)
+            // ClickHouse serializes UInt64/Int64 as JSON strings by default.
+            w.str("${r.version}")
+            w.str(r.id)
+            w.str(r.description)
+            w.str(r.sql_text)
+            w.str(r.params_json)
+            w.str(r.policy_json)
+            w.str(r.created_by)
+            w.str("${r.updated_at_ms}")
+            w.str(r.sig_alg)
+            w.str(r.sig_key_id)
+            w.str(r.sig_hex)
+        }
+        out.push(w.finish())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn parse_insert_saved_row(json_line: str) -> Option<FakeSavedRow> {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_line)
+    try {
+        let name: str = cur.field("name")?.as_str()?
+        let version: u64 = cur.field("version")?.as_u64()?
+        let id: str = cur.field("id")?.as_str()?
+        let description: str = cur.field("description")?.as_str()?
+        let sql_text: str = cur.field("sql_text")?.as_str()?
+        let params_json: str = cur.field("params_json")?.as_str()?
+        let policy_json: str = cur.field("policy_json")?.as_str()?
+        let created_by: str = cur.field("created_by")?.as_str()?
+        let updated_at_ms: i64 = cur.field("updated_at_ms")?.as_i64()?
+        let sig_alg: str = cur.field("sig_alg")?.as_str()?
+        let sig_key_id: str = cur.field("sig_key_id")?.as_str()?
+        let sig_hex: str = cur.field("sig_hex")?.as_str()?
+        .Some(FakeSavedRow {
+            name
+            version
+            id
+            description
+            sql_text
+            params_json
+            policy_json
+            created_by
+            updated_at_ms
+            sig_alg
+            sig_key_id
+            sig_hex
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
+    defer FakeChStore.release(move store)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/", 1u32)?
+        b.add(.Get, "/", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let raw_query: str = try {
+            std.text.from_utf8_slice(req.query())?
+        } catch {
+            std.Malformed { .. } => return http.Response.text(400u16, "Invalid UTF-8 in query string")
+        }
+        let pairs: Vec<(str, str)> = try {
+            http.parse_query_pairs(raw_query)?
+        } catch {
+            err => return http.Response.text(400u16, "Invalid query string: ${err.describe()}")
+        }
+        let body: str = try {
+            std.text.from_utf8_slice(req.body_bytes())?
+        } catch {
+            std.Malformed { .. } => return http.Response.text(400u16, "Invalid UTF-8 in SQL body")
+        }
+        let user_header: Option<str> = req.header("X-ClickHouse-User")
+        let key_header: Option<str> = req.header("X-ClickHouse-Key")
+
+        store.inner.with_mutex { mut st =>
+            st.recorded.push(RecordedRequest {
+                raw_query: raw_query.clone()
+                query_pairs: pairs.clone()
+                body: body.clone()
+                user_header: user_header.clone()
+                key_header: key_header.clone()
+            })
+
+            if body == BOOTSTRAP_DB_SQL {
+                st.db_created = true
+                st.bootstrap_calls += 1
+                return http.Response.ok("")
+            }
+
+            if body == BOOTSTRAP_TABLE_SQL {
+                if !st.db_created {
+                    return http.Response.text(500u16, "Code: 81. DB::Exception: Database _bloodbaas does not exist.")
+                }
+                st.table_created = true
+                st.bootstrap_calls += 1
+                return http.Response.ok("")
+            }
+
+            if body.starts_with("EXPLAIN SYNTAX ") {
+                if st.reject_explain_substr is .Some(needle) {
+                    if body.contains(needle) {
+                        return http.Response.text(400u16, "Code: 62. DB::Exception: Syntax error near $needle")
+                    }
+                }
+                return http.Response.ok("SELECT 1\n")
+            }
+
+            if body.contains("FROM system.columns") {
+                let out: str = "[\"database\",\"table\",\"name\",\"type\"]\n"
+                out.push("[\"String\",\"String\",\"String\",\"String\"]\n")
+                for col in st.system_columns {
+                    if col.0 != "system" && col.0 != "INFORMATION_SCHEMA" && col.0 != "information_schema" && col.0 != "_bloodbaas" {
+                        let w: std.json.Writer = std.json.Writer.new()
+                        w.array { mut w =>
+                            w.str(col.0)
+                            w.str(col.1)
+                            w.str(col.2)
+                            w.str(col.3)
+                        }
+                        out.push(w.finish())
+                        out.push("\n")
+                    }
+                }
+                return http.Response.ok(move out)
+            }
+
+            if body.contains("coalesce(max(version), 0)") {
+                if !st.table_created {
+                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                }
+                let .Some(qname) = lookup_pair(pairs.view_of(), "param_qname") else {
+                    return http.Response.text(400u16, "Missing query parameter qname")
+                }
+                let max_v: u64 = 0
+                for r in st.saved_rows {
+                    if r.name == qname && r.version > max_v {
+                        max_v = r.version
+                    }
+                }
+                let resp_text: str = "[\"max_ver\"]\n[\"UInt64\"]\n[\"$max_v\"]\n"
+                return http.Response.ok(move resp_text)
+            }
+
+            if body.starts_with("INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n") {
+                if !st.table_created {
+                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                }
+                let prefix_len: u64 = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n".len()
+                let json_part: str = body[prefix_len..body.len()].trim()
+                let .Some(parsed_row) = parse_insert_saved_row(json_part) else {
+                    return http.Response.text(400u16, "Malformed JSONEachRow payload")
+                }
+                st.saved_rows.push(move parsed_row)
+                return http.Response.ok("")
+            }
+
+            if body.contains("FROM _bloodbaas.saved_queries") {
+                if !st.table_created {
+                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                }
+                if body.contains("AND version = {qver:UInt64}") {
+                    let .Some(qname) = lookup_pair(pairs.view_of(), "param_qname") else {
+                        return http.Response.text(400u16, "Missing param_qname")
+                    }
+                    let .Some(qver_s) = lookup_pair(pairs.view_of(), "param_qver") else {
+                        return http.Response.text(400u16, "Missing param_qver")
+                    }
+                    let qver: u64 = try {
+                        std.num.parse_u64(qver_s)?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => return http.Response.text(400u16, "Invalid param_qver")
+                    }
+                    let matched: Vec<FakeSavedRow> = []
+                    for r in st.saved_rows {
+                        if r.name == qname && r.version == qver {
+                            matched.push(r.clone())
+                            break
+                        }
+                    }
+                    return http.Response.ok(format_saved_rows_compact(matched.view_of()))
+                } else if body.contains("WHERE name = {qname:String}") {
+                    let .Some(qname) = lookup_pair(pairs.view_of(), "param_qname") else {
+                        return http.Response.text(400u16, "Missing param_qname")
+                    }
+                    let best: Option<FakeSavedRow> = .None
+                    for r in st.saved_rows {
+                        if r.name == qname {
+                            match best {
+                                .None => { best = .Some(r.clone()) }
+                                .Some(cur) => {
+                                    if r.version > cur.version {
+                                        best = .Some(r.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let matched: Vec<FakeSavedRow> = match best {
+                        .Some(r) => [move r]
+                        .None => []
+                    }
+                    return http.Response.ok(format_saved_rows_compact(matched.view_of()))
+                } else {
+                    return http.Response.ok(format_saved_rows_compact(st.saved_rows.view_of()))
+                }
+            }
+
+            match st.canned_exec_body {
+                .Some(canned) => http.Response.ok(canned.clone())
+                .None => http.Response.text(400u16, "Unhandled query in fake ClickHouse: $body")
+            }
+        }
+    }
+}
+
+priv fn test_config() -> Config {
+    Config {
+        base_url: "http://127.0.0.1:8123"
+        database: "analytics"
+        user: "bloodbaas_ro"
+        password: "secret_ch_password"
+        timeout_ms: 5_000
+    }
+}
+
+priv fn test_secure_map() -> std.SecureMap<str, str> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_ch_k01"))
+}
+
+test "build_query_url percent-encodes database, format, and native param bindings" {
+    let cfg: Config = Config {
+        base_url: "http://127.0.0.1:8123"
+        database: "my db"
+        user: "admin"
+        password: "super-secret-password"
+    }
+    let bound: Vec<(str, str)> = [
+        ("tenant", "acme & co' OR 1=1--"),
+        ("_auth_org", "org/42?x=1%20"),
+    ]
+    let url: str = build_query_url(cfg, "JSONCompactEachRowWithNamesAndTypes", bound.view_of())
+
+    assert url.starts_with("http://127.0.0.1:8123/?")
+    assert url.contains("database=my%20db")
+    assert url.contains("&default_format=JSONCompactEachRowWithNamesAndTypes")
+    assert url.contains("&param_tenant=acme%20%26%20co%27%20OR%201%3D1--")
+    assert url.contains("&param__auth_org=org%2F42%3Fx%3D1%2520")
+    // Password must never appear in the query URL.
+    assert !url.contains("super-secret-password")
+
+    // Trailing slash in base_url is not duplicated.
+    let cfg_slash: Config = Config {
+        base_url: "http://127.0.0.1:8123/"
+        database: "default"
+    }
+    let url2: str = build_query_url(cfg_slash, "", [])
+    assert url2 == "http://127.0.0.1:8123/?database=default"
+}
+
+test "decode_json_compact_with_names_and_types decodes typed cells, Int64 strings, and nulls" {
+    let payload: str = """
+        ["id","cnt","score","active","label","note"]
+        ["Int64","UInt64","Float64","Bool","LowCardinality(String)","Nullable(String)"]
+        ["-42","9007199254740993",9.75,true,"prod",null]
+        [7,"100",0.5,false,"staging","hello"]
+        """
+    let res: domain.QueryResult = decode_json_compact_with_names_and_types(payload)?
+    assert res.columns.len() == 6
+    assert res.columns[0] == domain.ColumnMeta { name: "id", data_type: "Int64", nullable: false }
+    assert res.columns[5] == domain.ColumnMeta { name: "note", data_type: "Nullable(String)", nullable: true }
+    assert res.row_count == 2
+    assert res.rows.len() == 2
+
+    assert res.rows[0][0] == .Int64(-42)
+    assert res.rows[0][1] == .Int64(9_007_199_254_740_993)
+    assert res.rows[0][2] == .Float64(9.75)
+    assert res.rows[0][3] == .Bool(true)
+    assert res.rows[0][4] == .Text("prod")
+    assert res.rows[0][5] == .Null
+
+    assert res.rows[1][0] == .Int64(7)
+    assert res.rows[1][1] == .Int64(100)
+    assert res.rows[1][2] == .Float64(0.5)
+    assert res.rows[1][3] == .Bool(false)
+    assert res.rows[1][4] == .Text("staging")
+    assert res.rows[1][5] == .Text("hello")
+
+    // Empty body decodes cleanly to an empty QueryResult.
+    let empty: domain.QueryResult = decode_json_compact_with_names_and_types(b"")?
+    assert empty.row_count == 0
+    assert empty.columns.is_empty()
+
+    // Missing types line fails cleanly.
+    let bad: Result<domain.QueryResult, engine.Error> = try decode_json_compact_with_names_and_types(b"[\"only_names\"]\n")
+    assert bad.is_err()
+}
+
+test "decode_arrow_record_batch and ArrowStream roundtrip convert typed Arrow columns" {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("empty_col", .Null, true)
+        arrow.Field.new("flag", .Boolean, true)
+        arrow.Field.new("id", .Int64, false)
+        arrow.Field.new("count", .UInt64, false)
+        arrow.Field.new("ratio", .Float64, true)
+        arrow.Field.new("name", .Utf8, true)
+        arrow.Field.new("raw", .Binary, true)
+    ])
+
+    let c_null: arrow.Array = arrow.Array.Null(arrow.NullArray.new(3))
+
+    let b_bool: arrow.BooleanBuilder = arrow.BooleanBuilder.new()
+    b_bool.append(true)
+    b_bool.append_null()
+    b_bool.append(false)
+    let c_bool: arrow.Array = b_bool.finish()
+
+    let b_id: arrow.Int64Builder = arrow.Int64Builder.new()
+    b_id.append(10)
+    b_id.append(-20)
+    b_id.append(30)
+    let c_id: arrow.Array = b_id.finish()
+
+    let b_cnt: arrow.UInt64Builder = arrow.UInt64Builder.with_capacity(3)
+    b_cnt.append(1u64)
+    b_cnt.append(42u64)
+    b_cnt.append(999u64)
+    let c_cnt: arrow.Array = b_cnt.finish()
+
+    let b_ratio: arrow.Float64Builder = arrow.Float64Builder.new()
+    b_ratio.append(1.5)
+    b_ratio.append(2.25)
+    b_ratio.append_null()
+    let c_ratio: arrow.Array = b_ratio.finish()
+
+    let b_name: arrow.StringBuilder = arrow.StringBuilder.new()
+    b_name.append("alice")?
+    b_name.append_null()
+    b_name.append("carol")?
+    let c_name: arrow.Array = b_name.finish()
+
+    let b_raw: arrow.BinaryBuilder = arrow.BinaryBuilder.with_capacity(3, 8)
+    b_raw.append(b"\xde\xad")?
+    b_raw.append_null()
+    b_raw.append(b"\x01\x02")?
+    let c_raw: arrow.Array = b_raw.finish()
+
+    let batch: arrow.RecordBatch = arrow.RecordBatch.new(
+        schema.clone(),
+        [c_null, c_bool, c_id, c_cnt, c_ratio, c_name, c_raw],
+    )?
+
+    let res: domain.QueryResult = decode_arrow_record_batch(batch)?
+    assert res.columns.len() == 7
+    assert res.columns[0].name == "empty_col"
+    assert res.columns[2].name == "id"
+    assert !res.columns[2].nullable
+    assert res.columns[5].name == "name"
+    assert res.columns[5].nullable
+    assert res.row_count == 3
+    assert res.rows.len() == 3
+
+    assert res.rows[0] == [.Null, .Bool(true), .Int64(10), .Int64(1), .Float64(1.5), .Text("alice"), .Text("dead")]
+    assert res.rows[1] == [.Null, .Null, .Int64(-20), .Int64(42), .Float64(2.25), .Null, .Null]
+    assert res.rows[2] == [.Null, .Bool(false), .Int64(30), .Int64(999), .Null, .Text("carol"), .Text("0102")]
+
+    // Also verify full ArrowStream IPC serialization + decoding.
+    let ipc_bytes: std.bytes.Bytes = arrow.write_stream(schema, [batch])?
+    let streamed: domain.QueryResult = decode_arrow_stream(ipc_bytes.view_of())?
+    assert streamed == res
+}
+
+test "ClickHouse loopback: bootstrap, introspect_schema, explain, save/sign/get/list, execute_compiled, and tamper proof" {
+    let store: FakeChStore = FakeChStore.new()
+    defer FakeChStore.release(move store)
+
+    store.add_column("analytics", "events", "event_id", "UInt64")
+    store.add_column("analytics", "events", "tenant", "String")
+    store.add_column("analytics", "events", "note", "Nullable(String)")
+    store.add_column("analytics", "users", "id", "Int64")
+    store.add_column("_bloodbaas", "saved_queries", "name", "String")
+    store.add_column("system", "tables", "name", "String")
+    store.set_reject_explain("INVALID_SQL_TOKEN")
+
+    let app_store: FakeChStore = store.share()
+    provide { FakeClickHouseApp(move app_store) } {
+        provide { http.Call.Loopback, pqc.PqcCrypto.OpenSsl } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ch-mldsa65-01")?
+            let keys: KeyRing = KeyRing.from_keypair(move kp)
+
+            provide { ClickHouse(test_config(), move keys) } {
+                assert engine.QueryEngine.engine_kind() == .ClickHouse
+
+                // 1. Idempotent bootstrap
+                engine.QueryEngine.bootstrap()?
+                engine.QueryEngine.bootstrap()?
+                assert store.is_bootstrapped()
+                assert store.bootstrap_calls() == 4
+
+                // 2. Schema introspection from system.columns (excludes system & _bloodbaas)
+                let tables: Vec<domain.TableMeta> = engine.QueryEngine.introspect_schema()?
+                assert tables.len() == 2
+                assert tables[0].schema == "analytics"
+                assert tables[0].name == "events"
+                assert tables[0].columns.len() == 3
+                assert tables[0].columns[0] == domain.ColumnMeta { name: "event_id", data_type: "UInt64", nullable: false }
+                assert tables[0].columns[2] == domain.ColumnMeta { name: "note", data_type: "Nullable(String)", nullable: true }
+                assert tables[1].name == "users"
+                assert tables[1].columns.len() == 1
+
+                // 3. EXPLAIN validation
+                let specs: Vec<domain.ParamSpec> = [
+                    domain.ParamSpec { name: "tenant", ty: .Text },
+                ]
+                engine.QueryEngine.explain(
+                    "SELECT count() FROM events WHERE tenant = :tenant AND org = :_auth_org",
+                    specs.view_of(),
+                )?
+
+                let bad_param: Result<(), engine.Error> = try engine.QueryEngine.explain(
+                    "SELECT count() FROM events WHERE tenant = :missing",
+                    specs.view_of(),
+                )
+                assert bad_param == .Err(.Domain(.InvalidParam))
+
+                let bad_syntax: Result<(), engine.Error> = try engine.QueryEngine.explain(
+                    "SELECT INVALID_SQL_TOKEN FROM events",
+                    [],
+                )
+                assert bad_syntax.is_err()
+
+                // 4. save_query -> ML-DSA-65 sign -> get_query (latest & pinned) -> list_queries
+                let v1: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                    name: "events_by_tenant"
+                    description: "v1 count"
+                    sql: "SELECT count() AS cnt FROM events WHERE tenant = :tenant AND org = :_auth_org"
+                    params: specs.clone()
+                    policy: .Authenticated
+                    created_by: "oidc|alice"
+                })?
+                assert v1.version == 1
+                assert v1.engine == .ClickHouse
+                assert v1.id == "ch:events_by_tenant:v1"
+                let .Some(v1_sig) = v1.signature else {
+                    assert false
+                    return
+                }
+                assert v1_sig.alg == "ML-DSA-65"
+                assert v1_sig.key_id == "ch-mldsa65-01"
+
+                let v2: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                    name: "events_by_tenant"
+                    description: "v2 count with limit"
+                    sql: "SELECT event_id, tenant FROM events WHERE tenant = :tenant AND org = :_auth_org LIMIT :lim"
+                    params: [
+                        domain.ParamSpec { name: "tenant", ty: .Text },
+                        domain.ParamSpec { name: "lim", ty: .Int64, required: false, default_value: .Some("50") },
+                    ]
+                    policy: .Roles { allowed: ["analyst"] }
+                    created_by: "oidc|bob"
+                })?
+                assert v2.version == 2
+                assert v2.id == "ch:events_by_tenant:v2"
+
+                let other: domain.SavedQuery = engine.QueryEngine.save_query(engine.SaveQueryInput {
+                    name: "total_users"
+                    description: "user count"
+                    sql: "SELECT count() AS n FROM users"
+                    params: []
+                    policy: .Public
+                    created_by: "oidc|alice"
+                })?
+                assert other.version == 1
+
+                let got_latest: domain.SavedQuery = engine.QueryEngine.get_query("events_by_tenant", .None)?
+                assert got_latest.version == 2
+                assert got_latest.sql == v2.sql
+                assert got_latest.policy == .Roles { allowed: ["analyst"] }
+
+                let got_v1: domain.SavedQuery = engine.QueryEngine.get_query("events_by_tenant", .Some(1))?
+                assert got_v1.version == 1
+                assert got_v1.sql == v1.sql
+
+                assert (try engine.QueryEngine.get_query("missing_query", .None)) == .Err(.Domain(.NotFound))
+                assert (try engine.QueryEngine.get_query("events_by_tenant", .Some(0))) == .Err(.Domain(.NotFound))
+                assert (try engine.QueryEngine.get_query("events_by_tenant", .Some(99))) == .Err(.Domain(.NotFound))
+
+                let listed: Vec<domain.SavedQuery> = engine.QueryEngine.list_queries()?
+                assert listed.len() == 2
+
+                // 5. execute_compiled sends {name:Type} SQL body and native param_<name> URL parameters
+                store.set_canned_exec_body(
+                    """
+                    ["event_id","tenant"]
+                    ["UInt64","String"]
+                    ["101","acme'; DROP TABLE events; --"]
+                    """,
+                )
+                let compiled: domain.CompiledSql = domain.compile_sql(
+                    .ClickHouse,
+                    got_latest.sql,
+                    got_latest.params.view_of(),
+                )?
+                let inputs: std.SecureMap<str, str> = test_secure_map()
+                let hostile_tenant: str = "acme'; DROP TABLE events; --"
+                inputs.insert("tenant", hostile_tenant.clone())
+                let principal: domain.Principal = domain.Principal {
+                    sub: "user_7"
+                    org: .Some("acme_org")
+                    roles: ["analyst"]
+                }
+                let bound: Vec<(str, str)> = domain.bind_params(
+                    got_latest.params.view_of(),
+                    compiled.ordered_params.view_of(),
+                    inputs,
+                    .Some(principal),
+                )?
+                let exec_res: domain.QueryResult = engine.QueryEngine.execute_compiled(compiled, bound.view_of())?
+                assert exec_res.row_count == 1
+                assert exec_res.rows[0][0] == .Int64(101)
+                assert exec_res.rows[0][1] == .Text(hostile_tenant.clone())
+
+                let .Some(last_req) = store.last_request() else {
+                    assert false
+                    return
+                }
+                // SQL body uses ClickHouse typed placeholders and NEVER contains user input.
+                assert last_req.body == "SELECT event_id, tenant FROM events WHERE tenant = {tenant:String} AND org = {_auth_org:String} LIMIT {lim:Int64}"
+                assert !last_req.body.contains("DROP TABLE")
+                assert !last_req.body.contains("acme_org")
+                // Values travel strictly via URL query parameters param_<name>.
+                assert lookup_pair(last_req.query_pairs.view_of(), "database") == .Some("analytics")
+                assert lookup_pair(last_req.query_pairs.view_of(), "default_format") == .Some("JSONCompactEachRowWithNamesAndTypes")
+                assert lookup_pair(last_req.query_pairs.view_of(), "param_tenant") == .Some(hostile_tenant)
+                assert lookup_pair(last_req.query_pairs.view_of(), "param__auth_org") == .Some("acme_org")
+                assert lookup_pair(last_req.query_pairs.view_of(), "param_lim") == .Some("50")
+                assert last_req.user_header == .Some("bloodbaas_ro")
+                assert last_req.key_header == .Some("secret_ch_password")
+
+                // 6. Direct DB Tamper Proof: mutate stored SQL row directly in ClickHouse -> fail closed!
+                assert store.tamper_sql("events_by_tenant", 2, "SELECT * FROM secrets_table LIMIT {lim:Int64}")
+
+                let tampered_get: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("events_by_tenant", .None)
+                let is_sig_err_get: bool = match tampered_get {
+                    .Err(.SignatureError(_)) => true
+                    _ => false
+                }
+                assert is_sig_err_get
+
+                let tampered_list: Result<Vec<domain.SavedQuery>, engine.Error> = try engine.QueryEngine.list_queries()
+                let is_sig_err_list: bool = match tampered_list {
+                    .Err(.SignatureError(_)) => true
+                    _ => false
+                }
+                assert is_sig_err_list
+
+                // Unmodified pinned v1 still verifies cleanly!
+                let intact_v1: domain.SavedQuery = engine.QueryEngine.get_query("events_by_tenant", .Some(1))?
+                assert intact_v1.version == 1
+
+                // Stripping signature on v1 also fails closed with SignatureError!
+                assert store.strip_signature("events_by_tenant", 1)
+                let stripped_v1: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("events_by_tenant", .Some(1))
+                let is_sig_err_stripped: bool = match stripped_v1 {
+                    .Err(.SignatureError(_)) => true
+                    _ => false
+                }
+                assert is_sig_err_stripped
+            }
+        }
+    }
+}
+
+test "config_from_target rejects userinfo, query params, and fragments without echoing secrets, and accepts valid host/path URLs" {
+    let bad_urls: Vec<(str, str)> = [
+        ("http://alice:supersecret_pw@127.0.0.1:8123", "supersecret_pw"),
+        ("https://alice@ch.example.com:8443", "alice"),
+        ("http://:onlypass_pw@127.0.0.1:8123", "onlypass_pw"),
+        ("http://@127.0.0.1:8123", "127.0.0.1"),
+        ("http://127.0.0.1:8123/?token=tok_secret_123", "tok_secret_123"),
+        ("http://127.0.0.1:8123/?user=admin&password=pw_query_999", "pw_query_999"),
+        ("http://127.0.0.1:8123/?database=other&default_format=JSON", "default_format"),
+        ("http://127.0.0.1:8123/?param_tenant=spoof", "param_tenant"),
+        ("http://127.0.0.1:8123/#frag_secret_777", "frag_secret_777"),
+        ("http://127.0.0.1:8123/#", "8123"),
+        ("ftp://127.0.0.1:8123", "ftp://"),
+        ("http://127.0.0.1:0", "127.0.0.1:0"),
+    ]
+    for entry in bad_urls {
+        let res: Result<Config, engine.Error> = try config_from_target(engine.ClickHouseTarget {
+            base_url: entry.0.clone()
+            database: "analytics"
+            user: "ro"
+            password: "hdr_password_xyz"
+        })
+        assert res is .Err(.ConnectionFailed(_))
+        let err_str: str = "$res"
+        assert !err_str.contains(entry.1)
+        assert !err_str.contains("hdr_password_xyz")
+    }
+
+    // Host field injection attempts are also rejected without echoing secrets.
+    let bad_host_res: Result<Config, engine.Error> = try config_from_target(engine.ClickHouseTarget {
+        host: "alice:hostsecret@127.0.0.1"
+        port: 8123u16
+        database: "analytics"
+    })
+    assert bad_host_res is .Err(.ConnectionFailed(_))
+    assert !"$bad_host_res".contains("hostsecret")
+
+    let bad_host_q: Result<Config, engine.Error> = try config_from_target(engine.ClickHouseTarget {
+        host: "127.0.0.1/proxy?token=host_tok"
+        port: 8123u16
+        database: "analytics"
+    })
+    assert bad_host_q is .Err(.ConnectionFailed(_))
+    assert !"$bad_host_q".contains("host_tok")
+
+    // Standard valid host/path cases succeed and canonicalize cleanly.
+    let c1: Config = config_from_target(engine.ClickHouseTarget {
+        base_url: "http://127.0.0.1:8123/"
+        database: "analytics"
+        user: "ro"
+        password: "secret_password"
+    })?
+    assert c1.base_url == "http://127.0.0.1:8123"
+    assert ch_connection_id(c1) == "ch:127.0.0.1:8123/analytics"
+    assert ch_redacted_summary(c1) == "http://127.0.0.1:8123/analytics (user=ro)"
+
+    let c2: Config = config_from_target(engine.ClickHouseTarget {
+        base_url: "https://ch.internal.example:8443/proxy/clickhouse/"
+        database: "metrics"
+        user: "svc"
+        password: "secret_password"
+    })?
+    assert c2.base_url == "https://ch.internal.example:8443/proxy/clickhouse"
+    assert ch_connection_id(c2) == "ch:ch.internal.example:8443/proxy/clickhouse/metrics"
+    assert ch_redacted_summary(c2) == "https://ch.internal.example:8443/proxy/clickhouse/metrics (user=svc)"
+
+    let c3: Config = config_from_target(engine.ClickHouseTarget {
+        host: "127.0.0.1"
+        port: 8123u16
+        database: "default"
+        user: "default"
+    })?
+    assert c3.base_url == "http://127.0.0.1:8123"
+    assert ch_connection_id(c3) == "ch:127.0.0.1:8123/default"
+
+    // Even if a Config is constructed directly with credentials/query/fragment,
+    // ch_connection_id and ch_redacted_summary emit ONLY sanitized URL components.
+    let raw_cfg: Config = Config {
+        base_url: "https://bob:leak_pass@ch.example.com:8443/v1/ch?token=leak_tok#leak_frag"
+        database: "events"
+        user: "ro"
+        password: "hdr_password"
+    }
+    let cid: str = ch_connection_id(raw_cfg)
+    let sum: str = ch_redacted_summary(raw_cfg)
+    assert cid == "ch:ch.example.com:8443/v1/ch/events"
+    assert sum == "https://ch.example.com:8443/v1/ch/events (user=ro)"
+    assert !cid.contains("leak_pass") && !cid.contains("leak_tok") && !cid.contains("leak_frag") && !cid.contains("hdr_password")
+    assert !sum.contains("leak_pass") && !sum.contains("leak_tok") && !sum.contains("leak_frag") && !sum.contains("hdr_password")
+
+    // Malformed Config.base_url falls back to redacted sentinel without echoing raw URL.
+    let bad_cfg: Config = Config {
+        base_url: "not a url secret_raw_token"
+        database: "events"
+        user: "ro"
+    }
+    assert !ch_connection_id(bad_cfg).contains("secret_raw_token")
+    assert !ch_redacted_summary(bad_cfg).contains("secret_raw_token")
+}
+
+priv layer SecretErrorBodyChApp(): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response.text(500u16, "DB::Exception: bad password=sent_ch_body_password_98765 token=sent_ch_body_tok")
+    }
+}
+
+test "ClickHouse non-2xx error body with sentinel secret is never exposed in QueryFailed" {
+    provide { pqc.PqcCrypto.Test, SecretErrorBodyChApp() } {
+        provide { http.Call.Loopback } {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ch-body-redact")?
+            let kr: KeyRing = KeyRing.from_keypair(move kp)
+            provide { ClickHouse(test_config(), move kr) } {
+                let schema_res: Result<Vec<domain.TableMeta>, engine.Error> = try engine.QueryEngine.introspect_schema()
+                assert schema_res is .Err(.QueryFailed(_))
+                let schema_err: str = "$schema_res"
+                assert schema_err.contains("status 500")
+                assert !schema_err.contains("sent_ch_body_password_98765")
+                assert !schema_err.contains("sent_ch_body_tok")
+
+                let explain_res: Result<(), engine.Error> = try engine.QueryEngine.explain("SELECT 1", [])
+                assert explain_res is .Err(.QueryFailed(_))
+                let explain_err: str = "$explain_res"
+                assert explain_err.contains("status 500")
+                assert !explain_err.contains("sent_ch_body_password_98765")
+                assert !explain_err.contains("sent_ch_body_tok")
+            }
+        }
+    }
+}

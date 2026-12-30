@@ -1,0 +1,1124 @@
+namespace engine_ch
+
+@derive(Eq, Show)
+pub struct Config {
+    pub base_url: str
+    pub database: str = "default"
+    pub user: str = "default"
+    pub password: str = ""
+    pub timeout_ms: u64 = 10_000
+}
+
+pub const BOOTSTRAP_DB_SQL: str = "CREATE DATABASE IF NOT EXISTS _bloodbaas"
+
+pub const BOOTSTRAP_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries (name String, version UInt64, id String, description String, sql_text String, params_json String, policy_json String, created_by String, updated_at_ms Int64, sig_alg String, sig_key_id String, sig_hex String) ENGINE = ReplacingMergeTree(version) ORDER BY (name, version)"
+
+priv const INTROSPECT_SCHEMA_SQL: str = "SELECT database, table, name, type FROM system.columns WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodbaas') ORDER BY database, table, position"
+
+priv const MAX_VERSION_SQL: str = "SELECT coalesce(max(version), 0) AS max_ver FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String}"
+
+priv const GET_QUERY_LATEST_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String} ORDER BY version DESC LIMIT 1"
+
+priv const GET_QUERY_PINNED_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String} AND version = {qver:UInt64} LIMIT 1"
+
+priv const LIST_QUERIES_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL ORDER BY name ASC, version DESC"
+
+priv const JSON_COMPACT_FORMAT: str = "JSONCompactEachRowWithNamesAndTypes"
+
+/// Thread-safe ML-DSA key ring handle (linear by its `SharedDsaKeys` field; left without `linear`
+/// so structural `Shareable` holds across HTTP worker tasks, matching `sql.pg.Pool`).
+/// Must be consumed with `KeyRing.wipe`.
+pub struct KeyRing {
+    priv keys: pqc.SharedDsaKeys
+}
+
+pub fn KeyRing.from_shared(move keys: pqc.SharedDsaKeys) -> KeyRing {
+    KeyRing { keys }
+}
+
+pub fn KeyRing.new(public_key: pqc.DsaPublicKey, move secret_key: pqc.DsaSecretKey) -> KeyRing {
+    let kp: pqc.DsaKeypair = pqc.DsaKeypair.from_parts(public_key, move secret_key)
+    KeyRing { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn KeyRing.from_keypair(move kp: pqc.DsaKeypair) -> KeyRing {
+    KeyRing { keys: pqc.SharedDsaKeys.from_keypair(move kp) }
+}
+
+pub fn KeyRing.public_key(k: KeyRing) -> pqc.DsaPublicKey {
+    k.keys.active_public_key()
+}
+
+pub fn KeyRing.wipe(move k: KeyRing) {
+    let KeyRing { keys } = k
+    pqc.SharedDsaKeys.release(move keys)
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn raw_authority_has_at(raw_url: str) -> bool {
+    let start: u64 = if raw_url.starts_with("https://") {
+        8u64
+    } else if raw_url.starts_with("http://") {
+        7u64
+    } else {
+        0u64
+    }
+    let i: u64 = start
+    while i < raw_url.len() {
+        let b: u8 = raw_url.byte(i)
+        if b == '@' {
+            return true
+        }
+        if b == '/' || b == '?' || b == '#' {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_host_component(host: str) fails { engine.Error } {
+    if host.is_empty() {
+        fail engine.Error.ConnectionFailed("clickhouse target requires base_url or host and valid port")
+    }
+    for i in 0u64..host.len() {
+        let b: u8 = host.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' {
+            fail engine.Error.ConnectionFailed("clickhouse host contains forbidden characters")
+        }
+    }
+}
+
+priv fn normalized_url_path(path: str) -> str {
+    if path.is_empty() || path == "/" {
+        return ""
+    }
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 1u64 && path.byte(0u64) == '/' {
+        ""
+    } else {
+        path[0u64..end].clone()
+    }
+}
+
+priv fn format_sanitized_authority_and_path(parsed: std.url.Url) -> str {
+    let path: str = normalized_url_path(parsed.path)
+    match parsed.port {
+        .Some(p) => "${parsed.host}:${p}${path}"
+        .None => "${parsed.host}${path}"
+    }
+}
+
+priv fn format_sanitized_base_url(parsed: std.url.Url) -> str {
+    let auth_and_path: str = format_sanitized_authority_and_path(parsed)
+    "${parsed.scheme}://${auth_and_path}"
+}
+
+priv fn parse_and_validate_base_url(raw_url: str) -> std.url.Url fails { engine.Error } {
+    let trimmed: str = raw_url.trim()
+    if trimmed.is_empty() {
+        fail engine.Error.ConnectionFailed("clickhouse base_url is required")
+    }
+    if has_control_char(trimmed) {
+        fail engine.Error.ConnectionFailed("clickhouse base_url contains invalid control characters")
+    }
+    if raw_authority_has_at(trimmed) {
+        fail engine.Error.ConnectionFailed("clickhouse base_url must not contain userinfo credentials")
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail engine.Error.ConnectionFailed("invalid clickhouse base_url")
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail engine.Error.ConnectionFailed("clickhouse base_url must use http:// or https://")
+    }
+    if !parsed.userinfo.is_empty() {
+        fail engine.Error.ConnectionFailed("clickhouse base_url must not contain userinfo credentials")
+    }
+    if parsed.host.is_empty() {
+        fail engine.Error.ConnectionFailed("clickhouse base_url requires a host")
+    }
+    if parsed.port == .Some(0u16) {
+        fail engine.Error.ConnectionFailed("clickhouse base_url port must be non-zero")
+    }
+    if parsed.fragment is .Some(_) {
+        fail engine.Error.ConnectionFailed("clickhouse base_url must not contain a fragment")
+    }
+    if parsed.query is .Some(_) {
+        fail engine.Error.ConnectionFailed("clickhouse base_url must not contain query parameters")
+    }
+    parsed
+}
+
+pub fn config_from_target(target: engine.ClickHouseTarget) -> Config fails { engine.Error } {
+    let raw_base: str = if !target.base_url.trim().is_empty() {
+        target.base_url.trim()
+    } else {
+        let host: str = target.host.trim()
+        validate_host_component(host)?
+        if target.port == 0u16 {
+            fail engine.Error.ConnectionFailed("clickhouse target requires base_url or host and valid port")
+        }
+        "http://${host}:${target.port}"
+    }
+    let parsed: std.url.Url = parse_and_validate_base_url(raw_base)?
+    let base_url: str = format_sanitized_base_url(parsed)
+    let database: str = if target.database.trim().is_empty() { "default" } else { target.database.trim() }
+    let user: str = if target.user.trim().is_empty() { "default" } else { target.user.trim() }
+    if has_control_char(database) {
+        fail engine.Error.ConnectionFailed("clickhouse database name contains invalid control characters")
+    }
+    if has_control_char(user) {
+        fail engine.Error.ConnectionFailed("clickhouse user contains invalid control characters")
+    }
+    let timeout_ms: u64 = if target.timeout_ms == 0u64 { 10_000u64 } else { target.timeout_ms }
+    Config {
+        base_url
+        database
+        user
+        password: target.password.clone()
+        timeout_ms
+    }
+}
+
+pub fn ch_connection_id(config: Config) -> str {
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(config.base_url.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed_opt {
+        .Some(parsed) => {
+            if (parsed.scheme == "http" || parsed.scheme == "https") && !parsed.host.is_empty() {
+                let auth_and_path: str = format_sanitized_authority_and_path(parsed)
+                "ch:${auth_and_path}/${config.database}"
+            } else {
+                "ch:<invalid-url>/${config.database}"
+            }
+        }
+        .None => "ch:<invalid-url>/${config.database}"
+    }
+}
+
+pub fn ch_redacted_summary(config: Config) -> str {
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(config.base_url.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed_opt {
+        .Some(parsed) => {
+            if (parsed.scheme == "http" || parsed.scheme == "https") && !parsed.host.is_empty() {
+                let base: str = format_sanitized_base_url(parsed)
+                "${base}/${config.database} (user=${config.user})"
+            } else {
+                "clickhouse://<invalid-url>/${config.database} (user=${config.user})"
+            }
+        }
+        .None => "clickhouse://<invalid-url>/${config.database} (user=${config.user})"
+    }
+}
+
+pub fn probe_connection(config: Config) needs { http.Call } fails { engine.Error } {
+    let body: Vec<u8> = post_sql(config, "SELECT 1", JSON_COMPACT_FORMAT, [])?
+    let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+    if res.rows.is_empty() {
+        fail engine.Error.ConnectionFailed("ClickHouse probe SELECT 1 returned no rows")
+    }
+}
+
+/// Builds a ClickHouse HTTP query URL with percent-encoded `database`, optional `default_format`,
+/// and native `param_<name>=<value>` query parameters. User parameter values never enter SQL text.
+pub fn build_query_url(config: Config, format: str, bound: [(str, str)]) -> str {
+    let out: str = config.base_url.clone()
+    let has_query: bool = out.contains("?")
+    if has_query {
+        if !out.ends_with("?") && !out.ends_with("&") {
+            out.push("&")
+        }
+    } else {
+        if !out.ends_with("/") {
+            out.push("/")
+        }
+        out.push("?")
+    }
+
+    out.push("database=")
+    std.url.encode_component(mut out, config.database)
+
+    if !format.is_empty() {
+        out.push("&default_format=")
+        std.url.encode_component(mut out, format)
+    }
+
+    for pair in bound {
+        out.push("&param_")
+        std.url.encode_component(mut out, pair.0)
+        out.push("=")
+        std.url.encode_component(mut out, pair.1)
+    }
+    out
+}
+
+priv fn unwrap_ch_type(raw_type: str) -> str {
+    let current: str = raw_type.trim()
+    loop {
+        if current.starts_with("Nullable(") && current.ends_with(")") && current.len() > 10 {
+            let inner: view str = current[9..current.len() - 1]
+            current = inner.trim()
+        } else if current.starts_with("LowCardinality(") && current.ends_with(")") && current.len() > 16 {
+            let inner: view str = current[15..current.len() - 1]
+            current = inner.trim()
+        } else {
+            break
+        }
+    }
+    current
+}
+
+priv fn is_ch_int_type(base_type: str) -> bool {
+    base_type == "Int8"
+        || base_type == "Int16"
+        || base_type == "Int32"
+        || base_type == "Int64"
+        || base_type == "UInt8"
+        || base_type == "UInt16"
+        || base_type == "UInt32"
+        || base_type == "UInt64"
+}
+
+priv fn is_ch_float_type(base_type: str) -> bool {
+    base_type == "Float32" || base_type == "Float64"
+}
+
+priv fn is_ch_bool_type(base_type: str) -> bool {
+    base_type == "Bool" || base_type == "bool"
+}
+
+priv fn parse_json_str_array(line: [u8], label: str) -> Vec<str> fails { engine.Error } {
+    let cur: std.json.Cursor = std.json.Cursor.new(line)
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        e => fail engine.Error.QueryFailed("invalid JSON in ClickHouse $label line: ${e.format()}")
+    }
+    if kind != .Array {
+        fail engine.Error.QueryFailed("expected JSON array in ClickHouse $label line")
+    }
+    let items: Vec<str> = []
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            e => fail engine.Error.QueryFailed("invalid array element in ClickHouse $label line: ${e.format()}")
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        let s: str = try {
+            elem.as_str()?
+        } catch {
+            e => fail engine.Error.QueryFailed("expected string in ClickHouse $label line: ${e.format()}")
+        }
+        items.push(move s)
+    }
+    items
+}
+
+priv fn raw_has_float_marker(raw: [u8]) -> bool {
+    for b in raw {
+        if b == '.' || b == 'e' || b == 'E' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_json_cell(elem: std.json.Cursor, ch_type: str) -> domain.CellValue fails { engine.Error } {
+    let kind: std.json.Kind = try {
+        elem.kind()?
+    } catch {
+        e => fail engine.Error.QueryFailed("invalid JSON cell value: ${e.format()}")
+    }
+    let base_type: str = unwrap_ch_type(ch_type)
+    match kind {
+        .Null => domain.CellValue.Null
+        .Bool => {
+            let b: bool = try {
+                elem.as_bool()?
+            } catch {
+                e => fail engine.Error.QueryFailed("invalid boolean cell: ${e.format()}")
+            }
+            domain.CellValue.Bool(b)
+        }
+        .Number => {
+            let raw: [u8] = try {
+                elem.raw()?
+            } catch {
+                e => fail engine.Error.QueryFailed("invalid numeric cell: ${e.format()}")
+            }
+            if is_ch_float_type(base_type) || raw_has_float_marker(raw) {
+                let f: f64 = try {
+                    elem.as_f64()?
+                } catch {
+                    e => fail engine.Error.QueryFailed("invalid float cell: ${e.format()}")
+                }
+                domain.CellValue.Float64(f)
+            } else {
+                try {
+                    domain.CellValue.Int64(elem.as_i64()?)
+                } catch {
+                    std.json.Bad { .. } => {
+                        let f: f64 = try {
+                            elem.as_f64()?
+                        } catch {
+                            e => fail engine.Error.QueryFailed("invalid numeric cell: ${e.format()}")
+                        }
+                        domain.CellValue.Float64(f)
+                    }
+                }
+            }
+        }
+        .Str => {
+            let s: str = try {
+                elem.as_str()?
+            } catch {
+                e => fail engine.Error.QueryFailed("invalid string cell: ${e.format()}")
+            }
+            if is_ch_int_type(base_type) {
+                try {
+                    domain.CellValue.Int64(std.num.parse_i64(s)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => domain.CellValue.Text(move s)
+                }
+            } else if is_ch_float_type(base_type) {
+                try {
+                    domain.CellValue.Float64(std.num.parse_f64(s)?)
+                } catch {
+                    std.Malformed { .. } => domain.CellValue.Text(move s)
+                }
+            } else if is_ch_bool_type(base_type) {
+                if s == "true" {
+                    domain.CellValue.Bool(true)
+                } else if s == "false" {
+                    domain.CellValue.Bool(false)
+                } else {
+                    domain.CellValue.Text(move s)
+                }
+            } else {
+                domain.CellValue.Text(move s)
+            }
+        }
+        .Array | .Object => {
+            let raw: [u8] = try {
+                elem.raw()?
+            } catch {
+                e => fail engine.Error.QueryFailed("invalid composite cell: ${e.format()}")
+            }
+            let txt: str = try {
+                std.text.from_utf8_slice(raw)?
+            } catch {
+                std.Malformed { .. } => fail engine.Error.QueryFailed("invalid UTF-8 in composite cell")
+            }
+            domain.CellValue.Text(move txt)
+        }
+    }
+}
+
+/// Decodes ClickHouse `JSONCompactEachRowWithNamesAndTypes` output:
+/// line 1 = column names JSON array, line 2 = ClickHouse type names JSON array,
+/// lines 3+ = row JSON arrays mapped into typed `domain.CellValue` cells.
+pub fn decode_json_compact_with_names_and_types(body: [u8]) -> domain.QueryResult fails { engine.Error } {
+    let text: str = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => fail engine.Error.QueryFailed("ClickHouse response is not valid UTF-8")
+    }
+
+    let raw_lines: Vec<str> = text.lines()
+    let non_empty: Vec<str> = []
+    for line in raw_lines {
+        let trimmed: str = line.trim()
+        if !trimmed.is_empty() {
+            non_empty.push(move trimmed)
+        }
+    }
+
+    if non_empty.is_empty() {
+        return domain.QueryResult {
+            columns: []
+            rows: []
+            row_count: 0
+        }
+    }
+    if non_empty.len() < 2 {
+        fail engine.Error.QueryFailed("ClickHouse JSONCompactEachRowWithNamesAndTypes missing types line")
+    }
+
+    let col_names: Vec<str> = parse_json_str_array(non_empty[0], "column names")?
+    let col_types: Vec<str> = parse_json_str_array(non_empty[1], "column types")?
+    if col_names.len() != col_types.len() {
+        fail engine.Error.QueryFailed("ClickHouse header column/type count mismatch")
+    }
+
+    let num_cols: u64 = col_names.len()
+    let columns: Vec<domain.ColumnMeta> = Vec.with_capacity(num_cols)
+    for i in 0..num_cols {
+        let ty: str = col_types[i].clone()
+        let nullable: bool = ty.starts_with("Nullable(")
+        columns.push(domain.ColumnMeta {
+            name: col_names[i].clone()
+            data_type: move ty
+            nullable
+        })
+    }
+
+    let rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity(non_empty.len() - 2)
+    for line_idx in 2..non_empty.len() {
+        let cur: std.json.Cursor = std.json.Cursor.new(non_empty[line_idx])
+        let kind: std.json.Kind = try {
+            cur.kind()?
+        } catch {
+            e => fail engine.Error.QueryFailed("invalid JSON row at line ${line_idx + 1}: ${e.format()}")
+        }
+        if kind != .Array {
+            fail engine.Error.QueryFailed("expected JSON array row at line ${line_idx + 1}")
+        }
+        let row: Vec<domain.CellValue> = Vec.with_capacity(num_cols)
+        let col_idx: u64 = 0
+        loop {
+            let next: Option<std.json.Cursor> = try {
+                cur.next_elem()?
+            } catch {
+                e => fail engine.Error.QueryFailed("invalid row element at line ${line_idx + 1}: ${e.format()}")
+            }
+            let .Some(elem) = next else {
+                break
+            }
+            if col_idx >= num_cols {
+                fail engine.Error.QueryFailed("ClickHouse row has more columns than header")
+            }
+            let cell: domain.CellValue = decode_json_cell(elem, col_types[col_idx])?
+            row.push(move cell)
+            col_idx += 1
+        }
+        if col_idx != num_cols {
+            fail engine.Error.QueryFailed("ClickHouse row has fewer columns than header")
+        }
+        rows.push(move row)
+    }
+
+    let row_count: u64 = rows.len()
+    domain.QueryResult {
+        columns
+        rows
+        row_count
+    }
+}
+
+priv fn decode_arrow_primitive_cell(pa: arrow.PrimitiveArray, row: u64) -> domain.CellValue fails { engine.Error } {
+    if row >= pa.len() {
+        fail engine.Error.QueryFailed("Arrow primitive row index out of bounds")
+    }
+    if !pa.is_valid(row) {
+        return domain.CellValue.Null
+    }
+    let bw: u64 = pa.byte_width()
+    match pa.data_type() {
+        .Int8 => {
+            if bw != 1u64 {
+                fail engine.Error.QueryFailed("Arrow Int8 column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.i8_at(row).to_i64())
+        }
+        .Int16 => {
+            if bw != 2u64 {
+                fail engine.Error.QueryFailed("Arrow Int16 column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.i16_at(row).to_i64())
+        }
+        .Int32 | .Date32 | .Time32 { .. } => {
+            if bw != 4u64 {
+                fail engine.Error.QueryFailed("Arrow 32-bit int column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.i32_at(row).to_i64())
+        }
+        .Int64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => {
+            if bw != 8u64 {
+                fail engine.Error.QueryFailed("Arrow 64-bit int column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.i64_at(row))
+        }
+        .UInt8 => {
+            if bw != 1u64 {
+                fail engine.Error.QueryFailed("Arrow UInt8 column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.u8_at(row).to_i64())
+        }
+        .UInt16 => {
+            if bw != 2u64 {
+                fail engine.Error.QueryFailed("Arrow UInt16 column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.u16_at(row).to_i64())
+        }
+        .UInt32 => {
+            if bw != 4u64 {
+                fail engine.Error.QueryFailed("Arrow UInt32 column byte width mismatch")
+            }
+            domain.CellValue.Int64(pa.u32_at(row).to_i64())
+        }
+        .UInt64 => {
+            if bw != 8u64 {
+                fail engine.Error.QueryFailed("Arrow UInt64 column byte width mismatch")
+            }
+            let v: u64 = pa.u64_at(row)
+            if v <= 9_223_372_036_854_775_807u64 {
+                domain.CellValue.Int64(v.to_i64())
+            } else {
+                domain.CellValue.Text("$v")
+            }
+        }
+        .Float32 => {
+            if bw != 4u64 {
+                fail engine.Error.QueryFailed("Arrow Float32 column byte width mismatch")
+            }
+            domain.CellValue.Float64(pa.f32_at(row).to_f64())
+        }
+        .Float64 => {
+            if bw != 8u64 {
+                fail engine.Error.QueryFailed("Arrow Float64 column byte width mismatch")
+            }
+            domain.CellValue.Float64(pa.f64_at(row))
+        }
+        _ => fail engine.Error.QueryFailed("unsupported Arrow primitive column type")
+    }
+}
+
+priv fn decode_arrow_cell(col: arrow.Array, row: u64) -> domain.CellValue fails { engine.Error } {
+    match col {
+        .Null(_) => domain.CellValue.Null
+        .Boolean(ba) => {
+            if row >= ba.len() {
+                fail engine.Error.QueryFailed("Arrow boolean row index out of bounds")
+            }
+            if !ba.is_valid(row) {
+                domain.CellValue.Null
+            } else {
+                domain.CellValue.Bool(ba.value(row))
+            }
+        }
+        .Primitive(pa) => decode_arrow_primitive_cell(pa, row)?
+        .Binary(bin) => {
+            if row >= bin.len() {
+                fail engine.Error.QueryFailed("Arrow binary row index out of bounds")
+            }
+            if !bin.is_valid(row) {
+                domain.CellValue.Null
+            } else if bin.is_utf8() {
+                let raw: [u8] = bin.bytes_at(row)
+                let s: str = try {
+                    std.text.from_utf8_slice(raw)?
+                } catch {
+                    std.Malformed { .. } => fail engine.Error.QueryFailed("invalid UTF-8 in Arrow string column")
+                }
+                domain.CellValue.Text(move s)
+            } else {
+                domain.CellValue.Text(std.enc.hex_str(bin.bytes_at(row)))
+            }
+        }
+        .FixedSizeBinary(fsb) => {
+            if row >= fsb.len() {
+                fail engine.Error.QueryFailed("Arrow fixed-size binary row index out of bounds")
+            }
+            if !fsb.is_valid(row) {
+                domain.CellValue.Null
+            } else {
+                domain.CellValue.Text(std.enc.hex_str(fsb.bytes_at(row)))
+            }
+        }
+        .List(_) | .FixedSizeList(_) | .Struct(_) | .Dictionary(_) => {
+            fail engine.Error.QueryFailed("unsupported nested Arrow column type")
+        }
+    }
+}
+
+priv fn columns_from_arrow_schema(schema: arrow.Schema) -> Vec<domain.ColumnMeta> {
+    let columns: Vec<domain.ColumnMeta> = Vec.with_capacity(schema.fields.len())
+    for field in schema.fields {
+        columns.push(domain.ColumnMeta {
+            name: field.name.clone()
+            data_type: std.text.show(field.data_type)
+            nullable: field.nullable
+        })
+    }
+    columns
+}
+
+/// Converts a Blood `arrow.RecordBatch` (Null, Boolean, Primitive integer/float, Binary/Utf8,
+/// FixedSizeBinary) into a typed `domain.QueryResult`.
+pub fn decode_arrow_record_batch(batch: arrow.RecordBatch) -> domain.QueryResult fails { engine.Error } {
+    let schema: view arrow.Schema = batch.schema()
+    let num_cols: u64 = batch.num_columns()
+    let num_rows: u64 = batch.num_rows()
+    if num_cols != schema.fields.len() {
+        fail engine.Error.QueryFailed("Arrow RecordBatch schema/column count mismatch")
+    }
+
+    let columns: Vec<domain.ColumnMeta> = columns_from_arrow_schema(schema)
+    let rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity(num_rows)
+    for r in 0..num_rows {
+        let row: Vec<domain.CellValue> = Vec.with_capacity(num_cols)
+        for c in 0..num_cols {
+            let col: view arrow.Array = batch.column(c)
+            let cell: domain.CellValue = decode_arrow_cell(col, r)?
+            row.push(move cell)
+        }
+        rows.push(move row)
+    }
+
+    domain.QueryResult {
+        columns
+        rows
+        row_count: num_rows
+    }
+}
+
+/// Decodes a ClickHouse `ArrowStream` IPC payload into a single `domain.QueryResult`.
+pub fn decode_arrow_stream(body: [u8]) -> domain.QueryResult fails { engine.Error } {
+    if body.is_empty() {
+        return domain.QueryResult {
+            columns: []
+            rows: []
+            row_count: 0
+        }
+    }
+    let (schema, batches): (arrow.Schema, Vec<arrow.RecordBatch>) = try {
+        arrow.read_stream(body)?
+    } catch {
+        e => fail engine.Error.QueryFailed("failed to decode ArrowStream: ${std.text.show(e)}")
+    }
+
+    let columns: Vec<domain.ColumnMeta> = columns_from_arrow_schema(schema)
+    let all_rows: Vec<Vec<domain.CellValue>> = []
+    for batch in batches {
+        let part: domain.QueryResult = decode_arrow_record_batch(batch)?
+        for row in part.rows {
+            all_rows.push(row.clone())
+        }
+    }
+    let row_count: u64 = all_rows.len()
+    domain.QueryResult {
+        columns
+        rows: move all_rows
+        row_count
+    }
+}
+
+priv fn request_error_label(kind: http.RequestError) -> str {
+    match kind {
+        .InvalidUrl { .. } => "invalid URL"
+        .InvalidHeader { .. } => "invalid request header"
+        .Insecure => "insecure transport rejected"
+        .Downgrade { .. } => "HTTPS downgrade rejected"
+        .BadRedirect { .. } => "invalid redirect"
+        .TooManyRedirects { .. } => "too many redirects"
+        .Connect { .. } => "connection failed"
+        .Dns { .. } => "DNS lookup failed"
+        .Tls { .. } => "TLS handshake failed"
+        .Timeout { .. } => "request timed out"
+        .Cancelled => "request cancelled"
+        .Transport { .. } => "transport error"
+        .BodyRead { .. } => "response body read failed"
+    }
+}
+
+priv fn response_error_label(kind: http.ResponseError) -> str {
+    match kind {
+        .Status => "unexpected HTTP status"
+        .BodyTooLarge { .. } => "response body too large"
+        .Decode { .. } => "response decode failed"
+        .Malformed { .. } => "malformed HTTP response"
+    }
+}
+
+priv fn post_sql(
+    cfg: Config,
+    sql: str,
+    format: str,
+    bound: [(str, str)],
+) -> Vec<u8> needs { http.Call } fails { engine.Error } {
+    let url: str = build_query_url(cfg, format, bound)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: cfg.timeout_ms
+        headers_ms: cfg.timeout_ms
+        total_ms: cfg.timeout_ms
+        idle_ms: cfg.timeout_ms
+    }
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_text_body(sql)
+        .with_timeout(timeout)
+
+    if !cfg.user.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-User", cfg.user)?
+        } catch {
+            _ => fail engine.Error.ConnectionFailed("invalid ClickHouse user header")
+        }
+    }
+    if !cfg.password.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-Key", cfg.password)?
+        } catch {
+            _ => fail engine.Error.ConnectionFailed("invalid ClickHouse password header")
+        }
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Call.execute(req)?
+    } catch {
+        err => match err {
+            http.ClientError.Request { kind, .. } => fail engine.Error.ConnectionFailed("ClickHouse HTTP request failed: ${request_error_label(kind)}")
+            http.ClientError.Response { status, kind, .. } => fail engine.Error.QueryFailed("ClickHouse HTTP response failed (status $status): ${response_error_label(kind)}")
+        }
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail engine.Error.QueryFailed("ClickHouse HTTP error (status ${resp.status})")
+    }
+    resp.body
+}
+
+priv fn cell_as_text(cell: domain.CellValue, field_name: str) -> str fails { engine.Error } {
+    match cell {
+        .Text(s) => s.clone()
+        .Int64(n) => "$n"
+        .Float64(f) => "$f"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => fail engine.Error.QueryFailed("unexpected NULL in column '$field_name'")
+    }
+}
+
+priv fn cell_as_u64(cell: domain.CellValue, field_name: str) -> u64 fails { engine.Error } {
+    match cell {
+        .Int64(n) => {
+            if n < 0 {
+                fail engine.Error.QueryFailed("negative value in u64 column '$field_name'")
+            }
+            n.to_u64()
+        }
+        .Text(s) => try {
+            std.num.parse_u64(s)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail engine.Error.QueryFailed("invalid u64 in column '$field_name'")
+        }
+        _ => fail engine.Error.QueryFailed("expected u64 in column '$field_name'")
+    }
+}
+
+priv fn cell_as_i64(cell: domain.CellValue, field_name: str) -> i64 fails { engine.Error } {
+    match cell {
+        .Int64(n) => n
+        .Text(s) => try {
+            std.num.parse_i64(s)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail engine.Error.QueryFailed("invalid i64 in column '$field_name'")
+        }
+        _ => fail engine.Error.QueryFailed("expected i64 in column '$field_name'")
+    }
+}
+
+priv fn decode_saved_query_row(row: [domain.CellValue]) -> domain.SavedQuery fails { engine.Error } {
+    if row.len() != 12 {
+        fail engine.Error.QueryFailed("saved_queries row expected 12 columns, got ${row.len()}")
+    }
+    let name: str = cell_as_text(row[0], "name")?
+    let version: u64 = cell_as_u64(row[1], "version")?
+    let id: str = cell_as_text(row[2], "id")?
+    let description: str = cell_as_text(row[3], "description")?
+    let sql_text: str = cell_as_text(row[4], "sql_text")?
+    let params_json: str = cell_as_text(row[5], "params_json")?
+    let policy_json: str = cell_as_text(row[6], "policy_json")?
+    let created_by: str = cell_as_text(row[7], "created_by")?
+    let updated_at_ms: i64 = cell_as_i64(row[8], "updated_at_ms")?
+    let sig_alg: str = cell_as_text(row[9], "sig_alg")?
+    let sig_key_id: str = cell_as_text(row[10], "sig_key_id")?
+    let sig_hex: str = cell_as_text(row[11], "sig_hex")?
+
+    let params: Vec<domain.ParamSpec> = try {
+        std.json.decode<Vec<domain.ParamSpec>>(params_json)?
+    } catch {
+        e => fail engine.Error.QueryFailed("corrupt params_json for query '$name': ${e.format()}")
+    }
+    let policy: domain.AccessPolicy = try {
+        std.json.decode<domain.AccessPolicy>(policy_json)?
+    } catch {
+        e => fail engine.Error.QueryFailed("corrupt policy_json for query '$name': ${e.format()}")
+    }
+
+    let signature: Option<domain.QuerySignature> = if sig_alg.is_empty() || sig_key_id.is_empty() || sig_hex.is_empty() {
+        .None
+    } else {
+        .Some(domain.QuerySignature {
+            alg: move sig_alg
+            key_id: move sig_key_id
+            sig_hex: move sig_hex
+        })
+    }
+
+    domain.SavedQuery {
+        id
+        version
+        engine: .ClickHouse
+        name
+        description
+        sql: sql_text
+        params
+        policy
+        created_by
+        updated_at_ms
+        signature
+    }
+}
+
+priv fn verify_loaded_query(
+    keys: KeyRing,
+    q: domain.SavedQuery,
+) needs { pqc.PqcCrypto } fails { engine.Error } {
+    if q.signature is .None {
+        fail engine.Error.SignatureError("saved query '${q.name}' v${q.version} is missing ML-DSA signature")
+    }
+    try {
+        pqc.verify_saved_query_shared(keys.keys, q)?
+    } catch {
+        e => fail engine.Error.SignatureError("saved query '${q.name}' v${q.version} failed signature verification: ${std.text.show(e)}")
+    }
+}
+
+priv fn encode_saved_query_json_row(q: domain.SavedQuery, sig: domain.QuerySignature) -> str {
+    let params_json: str = std.json.encode(q.params)
+    let policy_json: str = std.json.encode(q.policy)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("name", q.name)
+        w.field_u64("version", q.version)
+        w.field_str("id", q.id)
+        w.field_str("description", q.description)
+        w.field_str("sql_text", q.sql)
+        w.field_str("params_json", params_json)
+        w.field_str("policy_json", policy_json)
+        w.field_str("created_by", q.created_by)
+        w.field_i64("updated_at_ms", q.updated_at_ms)
+        w.field_str("sig_alg", sig.alg)
+        w.field_str("sig_key_id", sig.key_id)
+        w.field_str("sig_hex", sig.sig_hex)
+    }
+    w.finish()
+}
+
+priv fn run_explain_sql(cfg: Config, compiled_sql: str) needs { http.Call } fails { engine.Error } {
+    let explain_sql: str = "EXPLAIN SYNTAX $compiled_sql"
+    let _ = post_sql(cfg, explain_sql, "", [])?
+}
+
+priv fn find_table_index(tables: [domain.TableMeta], schema: str, name: str) -> Option<u64> {
+    for i in 0..tables.len() {
+        if tables[i].schema == schema && tables[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_query_index(queries: [domain.SavedQuery], name: str) -> Option<u64> {
+    for i in 0..queries.len() {
+        if queries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine needs { http.Call, pqc.PqcCrypto } {
+    defer KeyRing.wipe(move keys)
+
+    fn engine_kind() -> domain.EngineKind {
+        .ClickHouse
+    }
+
+    fn bootstrap() fails { engine.Error } {
+        try {
+            let _ = post_sql(config, BOOTSTRAP_DB_SQL, "", [])?
+            let _ = post_sql(config, BOOTSTRAP_TABLE_SQL, "", [])?
+        } catch {
+            engine.Error.QueryFailed(msg) | engine.Error.ConnectionFailed(msg) => fail engine.Error.BootstrapFailed(msg.clone())
+            _ => ?
+        }
+    }
+
+    fn introspect_schema() -> Vec<domain.TableMeta> fails { engine.Error } {
+        let body: Vec<u8> = post_sql(config, INTROSPECT_SCHEMA_SQL, JSON_COMPACT_FORMAT, [])?
+        let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+        let tables: Vec<domain.TableMeta> = []
+        for row in res.rows {
+            if row.len() != 4 {
+                fail engine.Error.QueryFailed("system.columns row expected 4 columns, got ${row.len()}")
+            }
+            let db_name: str = cell_as_text(row[0], "database")?
+            let table_name: str = cell_as_text(row[1], "table")?
+            let col_name: str = cell_as_text(row[2], "name")?
+            let col_type: str = cell_as_text(row[3], "type")?
+            let nullable: bool = col_type.starts_with("Nullable(")
+            let col: domain.ColumnMeta = domain.ColumnMeta {
+                name: move col_name
+                data_type: move col_type
+                nullable
+            }
+            match find_table_index(tables.view_of(), db_name, table_name) {
+                .Some(idx) => {
+                    tables[idx].columns.push(move col)
+                }
+                .None => {
+                    tables.push(domain.TableMeta {
+                        schema: move db_name
+                        name: move table_name
+                        columns: [move col]
+                    })
+                }
+            }
+        }
+        tables
+    }
+
+    fn explain(sql: str, params: [domain.ParamSpec]) fails { engine.Error } {
+        let compiled: domain.CompiledSql = try {
+            domain.compile_sql(.ClickHouse, sql, params)?
+        } catch {
+            e => fail engine.Error.Domain(e)
+        }
+        run_explain_sql(config, compiled.sql)?
+    }
+
+    fn save_query(input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        try {
+            domain.validate_query_name(input.name)?
+        } catch {
+            e => fail engine.Error.Domain(e)
+        }
+
+        let compiled: domain.CompiledSql = try {
+            domain.compile_sql(.ClickHouse, input.sql, input.params.view_of())?
+        } catch {
+            e => fail engine.Error.Domain(e)
+        }
+
+        run_explain_sql(config, compiled.sql)?
+
+        let ver_bound: Vec<(str, str)> = [("qname", input.name.clone())]
+        let ver_body: Vec<u8> = post_sql(config, MAX_VERSION_SQL, JSON_COMPACT_FORMAT, ver_bound.view_of())?
+        let ver_res: domain.QueryResult = decode_json_compact_with_names_and_types(ver_body.view_of())?
+        let cur_ver: u64 = if ver_res.rows.is_empty() || ver_res.rows[0].is_empty() {
+            0u64
+        } else {
+            match ver_res.rows[0][0] {
+                .Null => 0u64
+                _ => cell_as_u64(ver_res.rows[0][0], "max_ver")?
+            }
+        }
+        let next_ver: u64 = cur_ver + 1u64
+
+        let id: str = "ch:${input.name}:v${next_ver}"
+        let updated_at_ms: i64 = 1_700_000_000_000 + (next_ver.to_i64() * 1_000)
+        let unsigned_q: domain.SavedQuery = domain.SavedQuery {
+            id
+            version: next_ver
+            engine: .ClickHouse
+            name: input.name.clone()
+            description: input.description.clone()
+            sql: input.sql.clone()
+            params: input.params.clone()
+            policy: input.policy.clone()
+            created_by: input.created_by.clone()
+            updated_at_ms
+            signature: .None
+        }
+
+        let sig: domain.QuerySignature = try {
+            pqc.sign_saved_query_shared(keys.keys, unsigned_q)?
+        } catch {
+            e => fail engine.Error.SignatureError("failed to sign saved query: ${std.text.show(e)}")
+        }
+
+        let row_json: str = encode_saved_query_json_row(unsigned_q, sig)
+        let insert_sql: str = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n$row_json"
+        let _ = post_sql(config, insert_sql, "", [])?
+
+        domain.SavedQuery {
+            signature: .Some(move sig)
+            ..unsigned_q
+        }
+    }
+
+    fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        let body: Vec<u8> = match version {
+            .Some(v) => {
+                if v == 0u64 {
+                    fail engine.Error.Domain(.NotFound)
+                }
+                let bound: Vec<(str, str)> = [("qname", name.clone()), ("qver", "$v")]
+                post_sql(config, GET_QUERY_PINNED_SQL, JSON_COMPACT_FORMAT, bound.view_of())?
+            }
+            .None => {
+                let bound: Vec<(str, str)> = [("qname", name.clone())]
+                post_sql(config, GET_QUERY_LATEST_SQL, JSON_COMPACT_FORMAT, bound.view_of())?
+            }
+        }
+        let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+        if res.rows.is_empty() {
+            fail engine.Error.Domain(.NotFound)
+        }
+        let loaded: domain.SavedQuery = decode_saved_query_row(res.rows[0].view_of())?
+        verify_loaded_query(keys, loaded)?
+        loaded
+    }
+
+    fn list_queries() -> Vec<domain.SavedQuery> fails { engine.Error } {
+        let body: Vec<u8> = post_sql(config, LIST_QUERIES_SQL, JSON_COMPACT_FORMAT, [])?
+        let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+        let latest: Vec<domain.SavedQuery> = []
+        for row in res.rows {
+            let loaded: domain.SavedQuery = decode_saved_query_row(row.view_of())?
+            match find_query_index(latest.view_of(), loaded.name) {
+                .Some(idx) => {
+                    if loaded.version > latest[idx].version {
+                        latest[idx] = move loaded
+                    }
+                }
+                .None => {
+                    latest.push(move loaded)
+                }
+            }
+        }
+        for q in latest {
+            verify_loaded_query(keys, q)?
+        }
+        latest
+    }
+
+    fn execute_compiled(compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        let body: Vec<u8> = post_sql(config, compiled.sql, JSON_COMPACT_FORMAT, bound)?
+        decode_json_compact_with_names_and_types(body.view_of())?
+    }
+}

@@ -1,0 +1,570 @@
+namespace studio_web
+
+pub const EDIT_KIND_NONE: u32 = 0u32
+pub const EDIT_KIND_SQL: u32 = 1u32
+pub const EDIT_KIND_QUERY_NAME: u32 = 2u32
+pub const EDIT_KIND_PARAM_VALUE: u32 = 3u32
+pub const EDIT_KIND_RESOURCE_SEARCH: u32 = 5u32
+pub const EDIT_KIND_RESULT_SEARCH: u32 = 6u32
+pub const VIEW_KIND_JSON: u32 = 7u32
+
+priv const SINGLE_LINE_MAX_BYTES: u64 = 64u64
+
+@derive(Show, std.Json)
+pub struct EditField {
+    pub kind: u32
+    pub index: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub value: str
+    pub key: str
+    @std.Json(omit_empty)
+    pub name: str = ""
+}
+
+priv fn clamp_utf8_caret(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = if pos > n { n } else { pos }
+    while p > 0u64 && p < n {
+        if (s.byte(p) & 0xC0u8) != 0x80u8 {
+            break
+        }
+        p -= 1u64
+    }
+    p
+}
+
+priv fn strip_line_breaks(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn truncate_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut: u64 = clamp_utf8_caret(s, max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn active_indices(app: studio_ui.StudioApp) -> Option<(u64, u64)> {
+    let wi: u64 = app.active_ws
+    if wi >= app.workspaces.len() {
+        return .None
+    }
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if ti >= app.workspaces[wi].tabs.len() {
+        return .None
+    }
+    .Some((wi, ti))
+}
+
+priv fn node_matches_key(decl: ui.engine.Decl, ix: u64, key: str) -> bool {
+    if ix >= decl.id.len() || ix >= decl.parent.len() {
+        return false
+    }
+    let p: u32 = decl.parent[ix]
+    let parent_id: ui.Id = if p == ui.NO_NODE {
+        ui.Id.root()
+    } else {
+        let pu: u64 = p.to_u64()
+        if pu < decl.id.len() { decl.id[pu] } else { ui.Id.root() }
+    }
+    decl.id[ix] == parent_id.child(key)
+}
+
+priv fn fallback_sql_surface_node(decl: ui.engine.Decl, ix: u64) -> Option<u64> {
+    let cur: u64 = ix
+    let steps: u64 = 0u64
+    while cur < decl.parent.len() && steps < 16u64 {
+        let p: u32 = decl.parent[cur]
+        if p == ui.NO_NODE {
+            return .None
+        }
+        let pu: u64 = p.to_u64()
+        if pu >= decl.kind.len() {
+            return .None
+        }
+        if decl.kind[pu] is ui.engine.Kind.Scroll {
+            let gp: u32 = decl.parent[pu]
+            if gp != ui.NO_NODE {
+                let gpu: u64 = gp.to_u64()
+                if gpu < decl.kind.len() && (decl.kind[gpu] is ui.engine.Kind.Row { align: _ }) {
+                    return .Some(gpu)
+                }
+            }
+            return .Some(pu)
+        }
+        cur = pu
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn visible_rect(shown: ui.engine.Shown, vp: ui.Rect, ix: u64) -> Option<ui.Rect> {
+    if ix >= shown.presented.len() {
+        return .None
+    }
+    if ix < shown.alpha.len() && shown.alpha[ix] <= 0.0 {
+        return .None
+    }
+    let raw: ui.Rect = shown.presented[ix]
+    if !std.f32.is_finite(raw.x) || !std.f32.is_finite(raw.y) || !std.f32.is_finite(raw.w) || !std.f32.is_finite(raw.h) {
+        return .None
+    }
+    if raw.w <= 0.0 || raw.h <= 0.0 {
+        return .None
+    }
+    let clipped: ui.Rect = if ix < shown.clip.len() {
+        ui.engine.clip_to(shown.clip[ix], raw)
+    } else {
+        raw
+    }
+    let vis: ui.Rect = ui.engine.clip_to(vp, clipped)
+    if vis.w <= 0.0 || vis.h <= 0.0 {
+        return .None
+    }
+    .Some(vis)
+}
+
+priv fn vec_contains_u64(xs: Vec<u64>, target: u64) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_visible_edit_fields_from(
+    app: studio_ui.StudioApp,
+    decl: ui.engine.Decl,
+    msgs: [studio_ui.Msg],
+    shown: ui.engine.Shown,
+    vp_size: ui.Size,
+) -> Vec<EditField> {
+    let fields: Vec<EditField> = []
+    if app.connection_open {
+        return fields
+    }
+    let .Some(indices) = active_indices(app) else {
+        return fields
+    }
+    let wi: u64 = indices.0
+    let ti: u64 = indices.1
+
+    let live_len: u64 = decl.id.len()
+    if shown.id.len() < live_len { live_len = shown.id.len() }
+    if shown.presented.len() < live_len { live_len = shown.presented.len() }
+    let exiting_from: u64 = shown.exiting_from.to_u64()
+    if exiting_from < live_len { live_len = exiting_from }
+    if live_len == 0u64 {
+        return fields
+    }
+
+    let vp_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: vp_size.w, h: vp_size.h }
+    if vp_rect.w <= 0.0 || vp_rect.h <= 0.0 {
+        return fields
+    }
+
+    let raw_ws_id: str = app.workspaces[wi].workspace_id.clone()
+    let ws_key: str = if raw_ws_id.is_empty() { "ws_${wi}" } else { raw_ws_id }
+    let tab_id: u64 = app.workspaces[wi].tabs[ti].id
+    let params_len: u64 = app.workspaces[wi].tabs[ti].params.len()
+
+    let sql_node: Option<u64> = .None
+    let sql_fallback: Option<u64> = .None
+    let seen_name: bool = false
+    let seen_params: Vec<u64> = []
+    let seen_res_search: bool = false
+    let seen_result_search: bool = false
+
+    for i in 0u64..live_len {
+        if shown.id[i] != decl.id[i] {
+            continue
+        }
+        if sql_node.is_none() && node_matches_key(decl, i, "sql_surface") {
+            sql_node = .Some(i)
+        }
+        if app.workspaces[wi].tabs[ti].result_tab == .Json && node_matches_key(decl, i, "json_view") {
+            if visible_rect(shown, vp_rect, i) is .Some(r) {
+                let revision: u64 = app.workspaces[wi].tabs[ti].json_revision
+                fields.push(EditField {
+                    kind: VIEW_KIND_JSON
+                    index: 0u32
+                    x: r.x
+                    y: r.y
+                    w: r.w
+                    h: r.h
+                    value: ""
+                    key: "${ws_key}:tab:${tab_id}:json:${revision}"
+                })
+            }
+        }
+        if i >= decl.msg.len() {
+            continue
+        }
+        let .Some(msg_ix) = decl.msg[i] else {
+            continue
+        }
+        let mu: u64 = msg_ix.to_u64()
+        if mu >= msgs.len() {
+            continue
+        }
+        match msgs[mu] {
+            .FocusEditorEnd => {
+                if sql_node.is_none() && sql_fallback.is_none() {
+                    sql_fallback = fallback_sql_surface_node(decl, i)
+                }
+            }
+            .FocusSqlLine(_) => {
+                if sql_node.is_none() && sql_fallback.is_none() {
+                    sql_fallback = fallback_sql_surface_node(decl, i)
+                }
+            }
+            .FocusQueryName => {
+                if !seen_name {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_name = true
+                        fields.push(EditField {
+                            kind: EDIT_KIND_QUERY_NAME
+                            index: 0u32
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: app.workspaces[wi].tabs[ti].title.clone()
+                            key: "${ws_key}:tab:${tab_id}:name"
+                            name: ""
+                        })
+                    }
+                }
+            }
+            .FocusParamValue(pi) => {
+                if pi < params_len && !vec_contains_u64(seen_params, pi) {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_params.push(pi)
+                        let pname: str = app.workspaces[wi].tabs[ti].params[pi].name.clone()
+                        let pval: str = app.workspaces[wi].tabs[ti].params[pi].value.clone()
+                        fields.push(EditField {
+                            kind: EDIT_KIND_PARAM_VALUE
+                            index: pi.to_u32()
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: move pval
+                            key: "${ws_key}:tab:${tab_id}:param:${pname}"
+                            name: move pname
+                        })
+                    }
+                }
+            }
+            .FocusResourceSearch => {
+                if !seen_res_search {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_res_search = true
+                        fields.push(EditField {
+                            kind: EDIT_KIND_RESOURCE_SEARCH
+                            index: 0u32
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: app.workspaces[wi].resource_search.clone()
+                            key: "${ws_key}:resource_search"
+                            name: ""
+                        })
+                    }
+                }
+            }
+            .FocusResultSearch => {
+                if !seen_result_search {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_result_search = true
+                        fields.push(EditField {
+                            kind: EDIT_KIND_RESULT_SEARCH
+                            index: 0u32
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: app.workspaces[wi].tabs[ti].result_search.clone()
+                            key: "${ws_key}:tab:${tab_id}:result_search"
+                            name: ""
+                        })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let chosen_sql: Option<u64> = if sql_node.is_some() { sql_node } else { sql_fallback }
+    if chosen_sql is .Some(si) {
+        if visible_rect(shown, vp_rect, si) is .Some(r) {
+            fields.push(EditField {
+                kind: EDIT_KIND_SQL
+                index: 0u32
+                x: r.x
+                y: r.y
+                w: r.w
+                h: r.h
+                value: app.workspaces[wi].tabs[ti].sql.clone()
+                key: "${ws_key}:tab:${tab_id}:sql"
+                name: ""
+            })
+        }
+    }
+
+    fields
+}
+
+priv fn collect_visible_edit_fields(sess: StudioSession) -> Vec<EditField> {
+    match sess.surface.win.routing.current {
+        .Some(block_idx) if block_idx < sess.surface.win.bindings.len() => {
+            collect_visible_edit_fields_from(
+                sess.app,
+                sess.surface.win.slab.v.decl,
+                sess.surface.win.bindings[block_idx].msgs.view_of(),
+                sess.surface.win.slab.shown,
+                sess.surface.win.vp(),
+            )
+        }
+        _ => {
+            collect_visible_edit_fields_from(
+                sess.app,
+                sess.surface.win.slab.v.decl,
+                sess.surface.win.slab.v.msgs.view_of(),
+                sess.surface.win.slab.shown,
+                sess.surface.win.vp(),
+            )
+        }
+    }
+}
+
+pub fn edit_fields_bytes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let fields: Vec<EditField> = collect_visible_edit_fields(sess)
+    let raw: Vec<u8> = std.bytes.of_str(std.json.encode<Vec<EditField>>(fields))
+    let n: u64 = raw.len()
+    let written: u32 = if n <= out.len() {
+        for i in 0u64..n {
+            out[i] = raw[i]
+        }
+        n.to_u32()
+    } else {
+        0u32
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    written
+}
+
+pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    if sess.app.connection_open {
+        std.hot.box_put<StudioSession>(handle, move sess)
+        return 0u32
+    }
+    let .Some(indices) = active_indices(sess.app) else {
+        std.hot.box_put<StudioSession>(handle, move sess)
+        return 0u32
+    }
+    let wi: u64 = indices.0
+    let ti: u64 = indices.1
+    let text: str = std.text.from_utf8_lossy(raw)
+
+    let ok: u32 = if kind == EDIT_KIND_SQL {
+        if index != 0u32 {
+            0u32
+        } else {
+            let clamped: u64 = clamp_utf8_caret(text, caret.to_u64())
+            sess.app.focus = .SqlEditor
+            if text != sess.app.workspaces[wi].tabs[ti].sql {
+                sess.app.set_sql(text)
+                sess.app.workspaces[wi].tabs[ti].caret = clamped
+                sess.app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+                sess.app.workspaces[wi].tabs[ti].is_error = false
+            } else {
+                sess.app.workspaces[wi].tabs[ti].caret = clamped
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_QUERY_NAME {
+        if index != 0u32 {
+            0u32
+        } else {
+            let clean: str = truncate_utf8_bytes(strip_line_breaks(text), SINGLE_LINE_MAX_BYTES)
+            sess.app.focus = .QueryName
+            if clean != sess.app.workspaces[wi].tabs[ti].title {
+                sess.app.workspaces[wi].tabs[ti].title = move clean
+                sess.app.workspaces[wi].tabs[ti].saved_query_name = .None
+                sess.app.workspaces[wi].tabs[ti].dirty = true
+                sess.app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_PARAM_VALUE {
+        let pi: u64 = index.to_u64()
+        if pi >= sess.app.workspaces[wi].tabs[ti].params.len() {
+            0u32
+        } else {
+            let clean: str = strip_line_breaks(text)
+            sess.app.workspaces[wi].tabs[ti].focused_param = pi
+            sess.app.focus = .ParamValue
+            if clean != sess.app.workspaces[wi].tabs[ti].params[pi].value {
+                let pname: str = sess.app.workspaces[wi].tabs[ti].params[pi].name.clone()
+                sess.app.workspaces[wi].tabs[ti].params[pi] = studio_ui.ParamDraft {
+                    name: pname.clone()
+                    value: clean.clone()
+                }
+                sess.app.workspaces[wi].tabs[ti].status_text = "Param :${pname} = ${clean}"
+                sess.app.workspaces[wi].tabs[ti].is_error = false
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_RESOURCE_SEARCH {
+        if index != 0u32 {
+            0u32
+        } else {
+            let clean: str = truncate_utf8_bytes(strip_line_breaks(text), SINGLE_LINE_MAX_BYTES)
+            sess.app.focus = .ResourceSearch
+            sess.app.workspaces[wi].resource_search = move clean
+            1u32
+        }
+    } else if kind == EDIT_KIND_RESULT_SEARCH {
+        if index != 0u32 {
+            0u32
+        } else {
+            let clean: str = truncate_utf8_bytes(strip_line_breaks(text), SINGLE_LINE_MAX_BYTES)
+            sess.app.focus = .ResultSearch
+            sess.app.set_result_search(clean)
+            1u32
+        }
+    } else {
+        0u32
+    }
+
+    if ok == 1u32 {
+        sess.surface.win.invalidate()
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+// Report the required byte length even if the caller needs a larger buffer.
+@export("studio_result_json")
+pub fn studio_result_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let wi: u64 = sess.app.active_ws
+    let ti: u64 = sess.app.workspaces[wi].active_tab_idx
+    let n: u64 = sess.app.workspaces[wi].tabs[ti].result_json.len()
+    if n <= out.len() {
+        for i in 0u64..n { out[i] = sess.app.workspaces[wi].tabs[ti].result_json.byte(i) }
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n.to_u32()
+}
+
+pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    if sess.app.connection_open {
+        std.hot.box_put<StudioSession>(handle, move sess)
+        return 0u32
+    }
+    let .Some(indices) = active_indices(sess.app) else {
+        std.hot.box_put<StudioSession>(handle, move sess)
+        return 0u32
+    }
+    let wi: u64 = indices.0
+    let ti: u64 = indices.1
+
+    let changed: bool = false
+    let ok: u32 = if kind == EDIT_KIND_NONE {
+        if index != 0u32 {
+            0u32
+        } else {
+            if sess.app.focus != .None {
+                sess.app.focus = .None
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_SQL {
+        if index != 0u32 {
+            0u32
+        } else {
+            let clamped: u64 = clamp_utf8_caret(sess.app.workspaces[wi].tabs[ti].sql, caret.to_u64())
+            if sess.app.focus != .SqlEditor || sess.app.workspaces[wi].tabs[ti].caret != clamped {
+                sess.app.focus = .SqlEditor
+                sess.app.workspaces[wi].tabs[ti].caret = clamped
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_QUERY_NAME {
+        if index != 0u32 {
+            0u32
+        } else {
+            if sess.app.focus != .QueryName {
+                sess.app.focus = .QueryName
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_PARAM_VALUE {
+        let pi: u64 = index.to_u64()
+        if pi >= sess.app.workspaces[wi].tabs[ti].params.len() {
+            0u32
+        } else {
+            if sess.app.focus != .ParamValue || sess.app.workspaces[wi].tabs[ti].focused_param != pi {
+                sess.app.workspaces[wi].tabs[ti].focused_param = pi
+                sess.app.focus = .ParamValue
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_RESOURCE_SEARCH {
+        if index != 0u32 {
+            0u32
+        } else {
+            if sess.app.focus != .ResourceSearch {
+                sess.app.focus = .ResourceSearch
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_RESULT_SEARCH {
+        if index != 0u32 {
+            0u32
+        } else {
+            if sess.app.focus != .ResultSearch {
+                sess.app.focus = .ResultSearch
+                changed = true
+            }
+            1u32
+        }
+    } else {
+        0u32
+    }
+
+    if changed {
+        sess.surface.win.invalidate()
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}

@@ -1,0 +1,22 @@
+Package {
+    name: "pqc"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../domain" } }
+    ]
+    ffi: Ffi {
+        symbols: ["bb_pqc_*"]
+        macos: Link {
+            c_sources: ["c/pqc_shim.c"]
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            libs: ["ssl", "crypto"]
+        }
+        linux: Link {
+            c_sources: ["c/pqc_shim.c"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

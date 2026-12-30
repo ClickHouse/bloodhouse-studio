@@ -1,0 +1,1340 @@
+namespace engine_router
+
+@derive(Eq, Show)
+pub struct ConfiguredProfiles {
+    pub postgres: Option<engine.PostgresTarget> = .None
+    pub clickhouse: Option<engine.ClickHouseTarget> = .None
+}
+
+priv struct PgBackend {
+    pool: sql.pg.Pool
+    summary: str
+    /// Manager-instance-local serializer for Saved Query version allocation on this backend instance.
+    /// Does not coordinate across separate `RuntimeConnectionManager` instances or OS processes
+    /// (PostgreSQL enforces database-global uniqueness via `PRIMARY KEY (name, version)`).
+    save_gate: Shared<Mutex<()>>
+}
+
+priv struct ChBackend {
+    config: engine_ch.Config
+    summary: str
+    /// Manager-instance-local serializer for Saved Query version allocation on this ClickHouse backend.
+    /// Does NOT coordinate across separate `RuntimeConnectionManager` instances in the same process
+    /// or across multiple OS processes sharing one ClickHouse database.
+    save_gate: Shared<Mutex<()>>
+}
+
+priv struct MemBackend {
+    store: engine.MemoryStore
+    summary: str
+}
+
+priv enum LiveBackend {
+    Postgres(PgBackend)
+    ClickHouse(ChBackend)
+    Memory(MemBackend)
+}
+
+priv enum SavedServiceTarget {
+    Postgres(engine.PostgresTarget)
+    ClickHouse(engine.ClickHouseTarget)
+}
+
+priv struct SavedServiceRecord {
+    summary: engine.ServiceSummary
+    target: SavedServiceTarget
+}
+
+priv struct ActiveSlot {
+    scope: engine.ConnectionScope
+    mode: engine.BackendMode
+    target_summary: str
+    active_service_id: Option<str>
+    active_service_name: str
+    backend: Shared<LiveBackend>
+}
+
+priv struct InFlightLease {
+    lease_id: u64
+    backend: Shared<LiveBackend>
+}
+
+priv struct RegistryState {
+    next_epoch: u64
+    next_lease_id: u64
+    active: ActiveSlot
+    in_flight: Vec<InFlightLease>
+    services: Vec<SavedServiceRecord>
+}
+
+/// Thread-safe runtime connection manager (linear by its `Shared` fields; left without `linear`
+/// so structural `Shareable` holds, matching `sql.pg.Pool` and `engine.MemoryStore`).
+/// Must be released with `RuntimeConnectionManager.release`.
+pub struct RuntimeConnectionManager {
+    priv switch_gate: Shared<Mutex<()>>
+    priv registry: Shared<Mutex<RegistryState>>
+    priv keys: pqc.SharedDsaKeys
+    priv profiles: ConfiguredProfiles
+    priv allow_runtime_dsn: bool
+    priv demo_pg_store: Option<engine.MemoryStore>
+    priv demo_ch_store: Option<engine.MemoryStore>
+}
+
+priv fn release_backend(move b: Shared<LiveBackend>) needs { std.sys.Net, std.sys.Poll } {
+    Shared.release_with(move b) { move inner =>
+        match move inner {
+            .Postgres(PgBackend { pool, summary: _, save_gate }) => {
+                Shared.release_mutex(move save_gate)
+                sql.pg.Pool.close(move pool)
+            }
+            .ClickHouse(ChBackend { config: _, summary: _, save_gate }) => {
+                Shared.release_mutex(move save_gate)
+            }
+            .Memory(MemBackend { store, summary: _ }) => engine.MemoryStore.release(move store)
+        }
+    }
+}
+
+priv fn release_opt_store(move opt: Option<engine.MemoryStore>) {
+    match move opt {
+        .Some(s) => engine.MemoryStore.release(move s)
+        .None => ()
+    }
+}
+
+priv fn share_opt_store(opt: Option<engine.MemoryStore>) -> Option<engine.MemoryStore> {
+    match opt {
+        .Some(s) => .Some(s.share())
+        .None => .None
+    }
+}
+
+priv fn configured_profile_list(profiles: ConfiguredProfiles) -> Vec<domain.EngineKind> {
+    let out: Vec<domain.EngineKind> = []
+    if profiles.postgres is .Some(_) {
+        out.push(.Postgres)
+    }
+    if profiles.clickhouse is .Some(_) {
+        out.push(.ClickHouse)
+    }
+    out
+}
+
+priv fn elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn open_pg_backend(
+    target: engine.PostgresTarget,
+    keys: pqc.SharedDsaKeys,
+    do_bootstrap: bool,
+) -> (LiveBackend, str, str, u64) needs { pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { engine.ConnectionError } {
+    let pg_cfg: pg.Config = try {
+        engine_pg.pg_config_from_target(target)?
+    } catch {
+        _ => fail engine.ConnectionError.InvalidTarget("invalid postgres connection target")
+    }
+    let conn_id: str = engine_pg.pg_connection_id(pg_cfg)
+    let summary: str = engine_pg.pg_redacted_summary(pg_cfg)
+    let pool_cfg: sql.pg.PoolConfig = sql.pg.PoolConfig.from_pg(pg_cfg)
+
+    let t0: u64 = std.sys.Clock.now()
+    let pool: sql.pg.Pool = try {
+        sql.pg.Pool.open(pool_cfg)?
+    } catch {
+        _ => fail engine.ConnectionError.ProbeFailed("postgres pool open failed ($summary)")
+    }
+    errdefer sql.pg.Pool.close(move pool)
+
+    provide { sql.pg.Pooled(pool) } {
+        try {
+            engine_pg.probe_connection()?
+        } catch {
+            _ => fail engine.ConnectionError.ProbeFailed("postgres probe failed ($summary)")
+        }
+        if do_bootstrap {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { engine_pg.PostgresWithNotify(move kr) } {
+                try {
+                    engine.QueryEngine.bootstrap()?
+                } catch {
+                    _ => fail engine.ConnectionError.BootstrapFailed("postgres bootstrap failed ($summary)")
+                }
+            }
+        }
+    }
+    let t1: u64 = std.sys.Clock.now()
+    (
+        LiveBackend.Postgres(PgBackend {
+            pool
+            summary: summary.clone()
+            save_gate: Shared.new_mutex(())
+        }),
+        conn_id,
+        summary,
+        elapsed_ms(t0, t1),
+    )
+}
+
+priv fn open_ch_backend(
+    target: engine.ClickHouseTarget,
+    keys: pqc.SharedDsaKeys,
+    do_bootstrap: bool,
+) -> (LiveBackend, str, str, u64) needs { http.Call, pqc.PqcCrypto, std.sys.Clock } fails { engine.ConnectionError } {
+    let ch_cfg: engine_ch.Config = try {
+        engine_ch.config_from_target(target)?
+    } catch {
+        _ => fail engine.ConnectionError.InvalidTarget("invalid clickhouse connection target")
+    }
+    let conn_id: str = engine_ch.ch_connection_id(ch_cfg)
+    let summary: str = engine_ch.ch_redacted_summary(ch_cfg)
+
+    let t0: u64 = std.sys.Clock.now()
+    try {
+        engine_ch.probe_connection(ch_cfg)?
+    } catch {
+        _ => fail engine.ConnectionError.ProbeFailed("clickhouse probe failed ($summary)")
+    }
+    if do_bootstrap {
+        let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+        provide { engine_ch.ClickHouse(ch_cfg.clone(), move kr) } {
+            try {
+                engine.QueryEngine.bootstrap()?
+            } catch {
+                _ => fail engine.ConnectionError.BootstrapFailed("clickhouse bootstrap failed ($summary)")
+            }
+        }
+    }
+    let t1: u64 = std.sys.Clock.now()
+    (
+        LiveBackend.ClickHouse(ChBackend {
+            config: ch_cfg
+            summary: summary.clone()
+            save_gate: Shared.new_mutex(())
+        }),
+        conn_id,
+        summary,
+        elapsed_ms(t0, t1),
+    )
+}
+
+priv fn memory_store_for(
+    kind: domain.EngineKind,
+    demo_pg: Option<engine.MemoryStore>,
+    demo_ch: Option<engine.MemoryStore>,
+) -> engine.MemoryStore {
+    match kind {
+        .Postgres => match demo_pg {
+            .Some(s) => s.share()
+            .None => engine.MemoryStore.new(.Postgres)
+        }
+        .ClickHouse => match demo_ch {
+            .Some(s) => s.share()
+            .None => engine.MemoryStore.new(.ClickHouse)
+        }
+    }
+}
+
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn service_id_from_name(name: str) -> str fails { engine.ConnectionError } {
+    let trimmed: str = name.trim()
+    if trimmed.is_empty() || trimmed.len() > 64u64 || has_ascii_control(trimmed) {
+        fail engine.ConnectionError.InvalidTarget("invalid service name")
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_dash: bool = false
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' {
+            buf.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+            prev_dash = false
+        } else if !buf.is_empty() && !prev_dash {
+            buf.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw: [u8] = buf.view_of()
+    let end: u64 = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        fail engine.ConnectionError.InvalidTarget("service name must contain valid identifier characters")
+    }
+    let slug: str = try {
+        std.text.from_utf8_slice(raw[0u64..end])?
+    } catch {
+        std.Malformed { .. } => fail engine.ConnectionError.InvalidTarget("invalid service name")
+    }
+    "svc:$slug"
+}
+
+priv fn ch_host_and_port(ch_cfg: engine_ch.Config) -> Option<(str, u16)> {
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(ch_cfg.base_url.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match parsed_opt {
+        .Some(parsed) => {
+            if parsed.host.is_empty() {
+                .None
+            } else {
+                let port: u16 = parsed.port ?? (if parsed.scheme == "https" { 443u16 } else { 80u16 })
+                .Some((parsed.host.clone(), port))
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn seed_builtin_services(profiles: ConfiguredProfiles) -> Vec<SavedServiceRecord> {
+    let out: Vec<SavedServiceRecord> = []
+    if profiles.postgres is .Some(pg_t) {
+        let pg_res: Result<pg.Config, engine.Error> = try engine_pg.pg_config_from_target(pg_t)
+        if pg_res is .Ok(pg_cfg) {
+            out.push(SavedServiceRecord {
+                summary: engine.ServiceSummary {
+                    id: "profile:postgres"
+                    name: "Local PostgreSQL"
+                    engine: .Postgres
+                    host: pg_cfg.host.clone()
+                    port: pg_cfg.port
+                    user: pg_cfg.user.clone()
+                    database: pg_cfg.database.clone()
+                    target_summary: engine_pg.pg_redacted_summary(pg_cfg)
+                    builtin: true
+                }
+                target: SavedServiceTarget.Postgres(pg_t.clone())
+            })
+        }
+    }
+    if profiles.clickhouse is .Some(ch_t) {
+        let ch_res: Result<engine_ch.Config, engine.Error> = try engine_ch.config_from_target(ch_t)
+        if ch_res is .Ok(ch_cfg) {
+            if ch_host_and_port(ch_cfg) is .Some((host, port)) {
+                out.push(SavedServiceRecord {
+                    summary: engine.ServiceSummary {
+                        id: "profile:clickhouse"
+                        name: "Local ClickHouse"
+                        engine: .ClickHouse
+                        host
+                        port
+                        user: ch_cfg.user.clone()
+                        database: ch_cfg.database.clone()
+                        target_summary: engine_ch.ch_redacted_summary(ch_cfg)
+                        builtin: true
+                    }
+                    target: SavedServiceTarget.ClickHouse(ch_t.clone())
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn lookup_service_in_registry(
+    m: RuntimeConnectionManager,
+    id: str,
+) -> (str, str, SavedServiceTarget) fails { engine.ConnectionError } {
+    let found: Result<(str, str, SavedServiceTarget), engine.ConnectionError> = m.registry.with_mutex { mut st =>
+        for rec in st.services {
+            if rec.summary.id == id {
+                return .Ok((rec.summary.id.clone(), rec.summary.name.clone(), rec.target.clone()))
+            }
+        }
+        .Err(engine.ConnectionError.ServiceNotFound(id.clone()))
+    }
+    match found {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+}
+
+priv fn memory_summary(kind: domain.EngineKind) -> (str, str) {
+    match kind {
+        .Postgres => ("memory:postgres", "memory://demo/postgres")
+        .ClickHouse => ("memory:clickhouse", "memory://demo/clickhouse")
+    }
+}
+
+pub fn RuntimeConnectionManager.from_memory(
+    move keys: pqc.SharedDsaKeys,
+    move initial_store: engine.MemoryStore,
+    initial_engine: domain.EngineKind,
+    profiles: ConfiguredProfiles,
+    allow_runtime_dsn: bool,
+    move demo_pg_store: Option<engine.MemoryStore> = .None,
+    move demo_ch_store: Option<engine.MemoryStore> = .None,
+) -> RuntimeConnectionManager {
+    let (conn_id, summary): (str, str) = memory_summary(initial_engine)
+    let live: LiveBackend = LiveBackend.Memory(MemBackend {
+        store: initial_store
+        summary: summary.clone()
+    })
+    let slot: ActiveSlot = ActiveSlot {
+        scope: engine.ConnectionScope {
+            epoch: 1u64
+            engine: initial_engine
+            connection_id: conn_id
+        }
+        mode: .Memory
+        target_summary: summary
+        active_service_id: .None
+        active_service_name: ""
+        backend: Shared.new(move live)
+    }
+    let st: RegistryState = RegistryState {
+        next_epoch: 1u64
+        next_lease_id: 0u64
+        active: move slot
+        in_flight: Vec.new_linear()
+        services: seed_builtin_services(profiles)
+    }
+    RuntimeConnectionManager {
+        switch_gate: Shared.new_mutex(())
+        registry: Shared.new_mutex(move st)
+        keys
+        profiles: profiles.clone()
+        allow_runtime_dsn
+        demo_pg_store
+        demo_ch_store
+    }
+}
+
+pub fn RuntimeConnectionManager.open_initial(
+    move keys: pqc.SharedDsaKeys,
+    initial_target: engine.SwitchTarget,
+    profiles: ConfiguredProfiles,
+    allow_runtime_dsn: bool,
+    move demo_pg_store: Option<engine.MemoryStore> = .None,
+    move demo_ch_store: Option<engine.MemoryStore> = .None,
+) -> RuntimeConnectionManager needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { engine.ConnectionError } {
+    errdefer pqc.SharedDsaKeys.release(move keys)
+    errdefer release_opt_store(move demo_pg_store)
+    errdefer release_opt_store(move demo_ch_store)
+
+    let seeded_services: Vec<SavedServiceRecord> = seed_builtin_services(profiles)
+
+    let (live, mode, eng, conn_id, summary, active_service_id, active_service_name): (
+        LiveBackend,
+        engine.BackendMode,
+        domain.EngineKind,
+        str,
+        str,
+        Option<str>,
+        str,
+    ) = match initial_target {
+        .Profile { engine: req_eng } => match req_eng {
+            .Postgres => {
+                let .Some(pg_t) = profiles.postgres.clone() else {
+                    fail engine.ConnectionError.ProfileNotConfigured(.Postgres)
+                }
+                let (b, cid, sum, _lat) = open_pg_backend(pg_t, keys, true)?
+                (b, .Postgres, .Postgres, cid, sum, .Some("profile:postgres"), "Local PostgreSQL")
+            }
+            .ClickHouse => {
+                let .Some(ch_t) = profiles.clickhouse.clone() else {
+                    fail engine.ConnectionError.ProfileNotConfigured(.ClickHouse)
+                }
+                let (b, cid, sum, _lat) = open_ch_backend(ch_t, keys, true)?
+                (b, .ClickHouse, .ClickHouse, cid, sum, .Some("profile:clickhouse"), "Local ClickHouse")
+            }
+        }
+        .Service { id } => {
+            let found_rec: Option<(str, str, SavedServiceTarget)> = {
+                for rec in seeded_services {
+                    if rec.summary.id == id {
+                        break .Some((rec.summary.id.clone(), rec.summary.name.clone(), rec.target.clone()))
+                    }
+                } else {
+                    .None
+                }
+            }
+            let .Some((svc_id, svc_name, svc_target)) = found_rec else {
+                fail engine.ConnectionError.ServiceNotFound(id.clone())
+            }
+            match svc_target {
+                .Postgres(pg_t) => {
+                    let (b, cid, sum, _lat) = open_pg_backend(pg_t, keys, true)?
+                    (b, .Postgres, .Postgres, cid, sum, .Some(svc_id), svc_name)
+                }
+                .ClickHouse(ch_t) => {
+                    let (b, cid, sum, _lat) = open_ch_backend(ch_t, keys, true)?
+                    (b, .ClickHouse, .ClickHouse, cid, sum, .Some(svc_id), svc_name)
+                }
+            }
+        }
+        .DemoMemory { engine: req_eng } => {
+            let store: engine.MemoryStore = memory_store_for(req_eng, demo_pg_store, demo_ch_store)
+            let (cid, sum) = memory_summary(req_eng)
+            (LiveBackend.Memory(MemBackend { store, summary: sum.clone() }), .Memory, req_eng, cid, sum, .None, "")
+        }
+        .Postgres(pg_t) => {
+            let (b, cid, sum, _lat) = open_pg_backend(pg_t, keys, true)?
+            (b, .Postgres, .Postgres, cid, sum, .None, "")
+        }
+        .ClickHouse(ch_t) => {
+            let (b, cid, sum, _lat) = open_ch_backend(ch_t, keys, true)?
+            (b, .ClickHouse, .ClickHouse, cid, sum, .None, "")
+        }
+    }
+
+    let slot: ActiveSlot = ActiveSlot {
+        scope: engine.ConnectionScope {
+            epoch: 1u64
+            engine: eng
+            connection_id: conn_id
+        }
+        mode
+        target_summary: summary
+        active_service_id
+        active_service_name
+        backend: Shared.new(move live)
+    }
+    let st: RegistryState = RegistryState {
+        next_epoch: 1u64
+        next_lease_id: 0u64
+        active: move slot
+        in_flight: Vec.new_linear()
+        services: seeded_services
+    }
+    RuntimeConnectionManager {
+        switch_gate: Shared.new_mutex(())
+        registry: Shared.new_mutex(move st)
+        keys
+        profiles: profiles.clone()
+        allow_runtime_dsn
+        demo_pg_store
+        demo_ch_store
+    }
+}
+
+pub fn RuntimeConnectionManager.share(m: RuntimeConnectionManager) -> RuntimeConnectionManager {
+    RuntimeConnectionManager {
+        switch_gate: m.switch_gate.share()
+        registry: m.registry.share()
+        keys: m.keys.share()
+        profiles: m.profiles.clone()
+        allow_runtime_dsn: m.allow_runtime_dsn
+        demo_pg_store: share_opt_store(m.demo_pg_store)
+        demo_ch_store: share_opt_store(m.demo_ch_store)
+    }
+}
+
+pub fn RuntimeConnectionManager.release(move m: RuntimeConnectionManager) needs { std.sys.Net, std.sys.Poll } {
+    let RuntimeConnectionManager {
+        switch_gate,
+        registry,
+        keys,
+        profiles: _,
+        allow_runtime_dsn: _,
+        demo_pg_store,
+        demo_ch_store,
+    } = m
+    Shared.release_mutex(move switch_gate)
+    Shared.release_mutex_with(move registry) { move st =>
+        let RegistryState { next_epoch: _, next_lease_id: _, active, in_flight, services: _ } = st
+        let ActiveSlot { scope: _, mode: _, target_summary: _, active_service_id: _, active_service_name: _, backend } = active
+        release_backend(move backend)
+        Vec.drain_with(move in_flight) { move lease =>
+            let InFlightLease { lease_id: _, backend: b } = lease
+            release_backend(move b)
+        }
+    }
+    pqc.SharedDsaKeys.release(move keys)
+    release_opt_store(move demo_pg_store)
+    release_opt_store(move demo_ch_store)
+}
+
+pub fn RuntimeConnectionManager.status(m: RuntimeConnectionManager) -> engine.ConnectionStatus {
+    let profs: Vec<domain.EngineKind> = configured_profile_list(m.profiles)
+    let allow_dsn: bool = m.allow_runtime_dsn
+    m.registry.with_mutex { mut st =>
+        engine.ConnectionStatus {
+            mode: st.active.mode
+            engine: st.active.scope.engine
+            epoch: st.active.scope.epoch
+            connection_id: st.active.scope.connection_id.clone()
+            target_summary: st.active.target_summary.clone()
+            configured_profiles: profs
+            runtime_dsn_allowed: allow_dsn
+            active_service_id: st.active.active_service_id.clone()
+            active_service_name: st.active.active_service_name.clone()
+        }
+    }
+}
+
+pub fn RuntimeConnectionManager.list_services(m: RuntimeConnectionManager) -> Vec<engine.ServiceSummary> {
+    m.registry.with_mutex { mut st =>
+        let out: Vec<engine.ServiceSummary> = []
+        for rec in st.services {
+            out.push(rec.summary.clone())
+        }
+        out
+    }
+}
+
+pub fn RuntimeConnectionManager.save_service(
+    m: RuntimeConnectionManager,
+    input: engine.ServiceCreateInput,
+) -> engine.ServiceSummary needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { engine.ConnectionError } {
+    if !m.allow_runtime_dsn {
+        fail engine.ConnectionError.RuntimeDsnDisabled
+    }
+    let trimmed_name: str = input.name.trim()
+    let id: str = service_id_from_name(trimmed_name)?
+
+    let builtin_collision: bool = m.registry.with_mutex { mut st =>
+        for rec in st.services {
+            if rec.summary.id == id && rec.summary.builtin {
+                return true
+            }
+        }
+        false
+    }
+    if builtin_collision {
+        fail engine.ConnectionError.InvalidTarget("cannot overwrite built-in service")
+    }
+
+    let (summary, target): (engine.ServiceSummary, SavedServiceTarget) = match input.engine {
+        .Postgres => {
+            let host: str = input.host.trim()
+            let user: str = input.user.trim()
+            let database: str = input.database.trim()
+            if has_ascii_control(host) || has_ascii_control(user) || has_ascii_control(database) {
+                fail engine.ConnectionError.InvalidTarget("invalid postgres service target")
+            }
+            let pg_t: engine.PostgresTarget = engine.PostgresTarget {
+                url: ""
+                host
+                port: input.port
+                user
+                password: input.password.clone()
+                database
+            }
+            let pg_cfg: pg.Config = try {
+                engine_pg.pg_config_from_target(pg_t)?
+            } catch {
+                _ => fail engine.ConnectionError.InvalidTarget("invalid postgres service target")
+            }
+            let (live, _cid, target_summary, _lat) = open_pg_backend(pg_t, m.keys, false)?
+            release_backend(Shared.new(move live))
+            (
+                engine.ServiceSummary {
+                    id: id.clone()
+                    name: trimmed_name.clone()
+                    engine: .Postgres
+                    host: pg_cfg.host.clone()
+                    port: pg_cfg.port
+                    user: pg_cfg.user.clone()
+                    database: pg_cfg.database.clone()
+                    target_summary
+                    builtin: false
+                },
+                SavedServiceTarget.Postgres(pg_t),
+            )
+        }
+        .ClickHouse => {
+            let host: str = input.host.trim()
+            let database: str = if input.database.trim().is_empty() { "default" } else { input.database.trim() }
+            let user: str = if input.user.trim().is_empty() { "default" } else { input.user.trim() }
+            if has_ascii_control(host) || has_ascii_control(user) || has_ascii_control(database) {
+                fail engine.ConnectionError.InvalidTarget("invalid clickhouse service target")
+            }
+            let ch_t: engine.ClickHouseTarget = engine.ClickHouseTarget {
+                base_url: ""
+                host
+                port: input.port
+                database
+                user
+                password: input.password.clone()
+                timeout_ms: 10_000u64
+            }
+            let ch_cfg: engine_ch.Config = try {
+                engine_ch.config_from_target(ch_t)?
+            } catch {
+                _ => fail engine.ConnectionError.InvalidTarget("invalid clickhouse service target")
+            }
+            let .Some((resolved_host, resolved_port)) = ch_host_and_port(ch_cfg) else {
+                fail engine.ConnectionError.InvalidTarget("invalid clickhouse service target")
+            }
+            let (live, _cid, target_summary, _lat) = open_ch_backend(ch_t, m.keys, false)?
+            release_backend(Shared.new(move live))
+            (
+                engine.ServiceSummary {
+                    id: id.clone()
+                    name: trimmed_name.clone()
+                    engine: .ClickHouse
+                    host: resolved_host
+                    port: resolved_port
+                    user: ch_cfg.user.clone()
+                    database: ch_cfg.database.clone()
+                    target_summary
+                    builtin: false
+                },
+                SavedServiceTarget.ClickHouse(ch_t),
+            )
+        }
+    }
+
+    let upsert_res: Result<engine.ServiceSummary, engine.ConnectionError> = m.registry.with_mutex { mut st =>
+        let existing_idx: Option<u64> = {
+            for i in 0u64..st.services.len() {
+                if st.services[i].summary.id == id {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+        }
+        match existing_idx {
+            .Some(idx) => {
+                if st.services[idx].summary.builtin {
+                    return .Err(engine.ConnectionError.InvalidTarget("cannot overwrite built-in service"))
+                }
+                st.services[idx] = SavedServiceRecord {
+                    summary: summary.clone()
+                    target
+                }
+                if st.active.active_service_id == .Some(id.clone()) {
+                    st.active.active_service_name = summary.name.clone()
+                }
+                .Ok(summary.clone())
+            }
+            .None => {
+                st.services.push(SavedServiceRecord {
+                    summary: summary.clone()
+                    target
+                })
+                .Ok(summary.clone())
+            }
+        }
+    }
+    match upsert_res {
+        .Ok(s) => s
+        .Err(e) => fail e
+    }
+}
+
+pub fn RuntimeConnectionManager.delete_service(
+    m: RuntimeConnectionManager,
+    id: str,
+) fails { engine.ConnectionError } {
+    if !m.allow_runtime_dsn {
+        fail engine.ConnectionError.RuntimeDsnDisabled
+    }
+    let del_res: Result<(), engine.ConnectionError> = m.registry.with_mutex { mut st =>
+        let existing_idx: Option<u64> = {
+            for i in 0u64..st.services.len() {
+                if st.services[i].summary.id == id {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+        }
+        let .Some(idx) = existing_idx else {
+            return .Err(engine.ConnectionError.ServiceNotFound(id.clone()))
+        }
+        if st.services[idx].summary.builtin {
+            return .Err(engine.ConnectionError.InvalidTarget("cannot delete built-in service"))
+        }
+        let next_services: Vec<SavedServiceRecord> = []
+        for i in 0u64..st.services.len() {
+            if i != idx {
+                next_services.push(st.services[i].clone())
+            }
+        }
+        st.services = move next_services
+        if st.active.active_service_id == .Some(id.clone()) {
+            st.active.active_service_id = .None
+            st.active.active_service_name = ""
+        }
+        .Ok(())
+    }
+    match del_res {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+pub fn RuntimeConnectionManager.in_flight_count(m: RuntimeConnectionManager) -> u64 {
+    m.registry.with_mutex { mut st =>
+        Vec.len_linear(st.in_flight)
+    }
+}
+
+pub fn RuntimeConnectionManager.test_connection(
+    m: RuntimeConnectionManager,
+    target: engine.SwitchTarget,
+) -> engine.ProbeReport needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { engine.ConnectionError } {
+    match target {
+        .Profile { engine: req_eng } => match req_eng {
+            .Postgres => {
+                let .Some(pg_t) = m.profiles.postgres.clone() else {
+                    fail engine.ConnectionError.ProfileNotConfigured(.Postgres)
+                }
+                let (live, _cid, summary, latency_ms) = open_pg_backend(pg_t, m.keys, false)?
+                release_backend(Shared.new(move live))
+                engine.ProbeReport { ok: true, engine: .Postgres, target_summary: summary, latency_ms }
+            }
+            .ClickHouse => {
+                let .Some(ch_t) = m.profiles.clickhouse.clone() else {
+                    fail engine.ConnectionError.ProfileNotConfigured(.ClickHouse)
+                }
+                let (live, _cid, summary, latency_ms) = open_ch_backend(ch_t, m.keys, false)?
+                release_backend(Shared.new(move live))
+                engine.ProbeReport { ok: true, engine: .ClickHouse, target_summary: summary, latency_ms }
+            }
+        }
+        .Service { id } => {
+            let (_svc_id, _svc_name, svc_target) = lookup_service_in_registry(m, id)?
+            match svc_target {
+                .Postgres(pg_t) => {
+                    let (live, _cid, summary, latency_ms) = open_pg_backend(pg_t, m.keys, false)?
+                    release_backend(Shared.new(move live))
+                    engine.ProbeReport { ok: true, engine: .Postgres, target_summary: summary, latency_ms }
+                }
+                .ClickHouse(ch_t) => {
+                    let (live, _cid, summary, latency_ms) = open_ch_backend(ch_t, m.keys, false)?
+                    release_backend(Shared.new(move live))
+                    engine.ProbeReport { ok: true, engine: .ClickHouse, target_summary: summary, latency_ms }
+                }
+            }
+        }
+        .DemoMemory { engine: req_eng } => {
+            let (_cid, summary) = memory_summary(req_eng)
+            engine.ProbeReport { ok: true, engine: req_eng, target_summary: summary, latency_ms: 0u64 }
+        }
+        .Postgres(pg_t) => {
+            if !m.allow_runtime_dsn {
+                fail engine.ConnectionError.RuntimeDsnDisabled
+            }
+            let (live, _cid, summary, latency_ms) = open_pg_backend(pg_t, m.keys, false)?
+            release_backend(Shared.new(move live))
+            engine.ProbeReport { ok: true, engine: .Postgres, target_summary: summary, latency_ms }
+        }
+        .ClickHouse(ch_t) => {
+            if !m.allow_runtime_dsn {
+                fail engine.ConnectionError.RuntimeDsnDisabled
+            }
+            let (live, _cid, summary, latency_ms) = open_ch_backend(ch_t, m.keys, false)?
+            release_backend(Shared.new(move live))
+            engine.ProbeReport { ok: true, engine: .ClickHouse, target_summary: summary, latency_ms }
+        }
+    }
+}
+
+pub fn RuntimeConnectionManager.switch_connection(
+    m: RuntimeConnectionManager,
+    req: engine.SwitchRequest,
+) -> engine.ConnectionStatus needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { engine.ConnectionError } {
+    let result: Result<engine.ConnectionStatus, engine.ConnectionError> = m.switch_gate.with_mutex { mut _gate =>
+        try {
+            // Fast-fail expected_epoch check before dialing if already stale.
+            if req.expected_epoch is .Some(exp) {
+                let cur_epoch: u64 = m.registry.with_mutex { mut st => st.active.scope.epoch }
+                if exp != cur_epoch {
+                    fail engine.ConnectionError.EpochConflict { expected: exp, actual: cur_epoch }
+                }
+            }
+
+            // Phase 2 + 3: Validate, dial, probe, and bootstrap candidate OFF the registry lock.
+            let (cand_live, cand_mode, cand_eng, cand_conn_id, cand_summary, cand_service_id, cand_service_name): (
+                LiveBackend,
+                engine.BackendMode,
+                domain.EngineKind,
+                str,
+                str,
+                Option<str>,
+                str,
+            ) = match req.target {
+                .Profile { engine: req_eng } => match req_eng {
+                    .Postgres => {
+                        let .Some(pg_t) = m.profiles.postgres.clone() else {
+                            fail engine.ConnectionError.ProfileNotConfigured(.Postgres)
+                        }
+                        let (b, cid, sum, _lat) = open_pg_backend(pg_t, m.keys, true)?
+                        (b, .Postgres, .Postgres, cid, sum, .Some("profile:postgres"), "Local PostgreSQL")
+                    }
+                    .ClickHouse => {
+                        let .Some(ch_t) = m.profiles.clickhouse.clone() else {
+                            fail engine.ConnectionError.ProfileNotConfigured(.ClickHouse)
+                        }
+                        let (b, cid, sum, _lat) = open_ch_backend(ch_t, m.keys, true)?
+                        (b, .ClickHouse, .ClickHouse, cid, sum, .Some("profile:clickhouse"), "Local ClickHouse")
+                    }
+                }
+                .Service { id } => {
+                    let (svc_id, svc_name, svc_target) = lookup_service_in_registry(m, id)?
+                    match svc_target {
+                        .Postgres(pg_t) => {
+                            let (b, cid, sum, _lat) = open_pg_backend(pg_t, m.keys, true)?
+                            (b, .Postgres, .Postgres, cid, sum, .Some(svc_id), svc_name)
+                        }
+                        .ClickHouse(ch_t) => {
+                            let (b, cid, sum, _lat) = open_ch_backend(ch_t, m.keys, true)?
+                            (b, .ClickHouse, .ClickHouse, cid, sum, .Some(svc_id), svc_name)
+                        }
+                    }
+                }
+                .DemoMemory { engine: req_eng } => {
+                    let store: engine.MemoryStore = memory_store_for(req_eng, m.demo_pg_store, m.demo_ch_store)
+                    let (cid, sum) = memory_summary(req_eng)
+                    (LiveBackend.Memory(MemBackend { store, summary: sum.clone() }), .Memory, req_eng, cid, sum, .None, "")
+                }
+                .Postgres(pg_t) => {
+                    if !m.allow_runtime_dsn {
+                        fail engine.ConnectionError.RuntimeDsnDisabled
+                    }
+                    let (b, cid, sum, _lat) = open_pg_backend(pg_t, m.keys, true)?
+                    (b, .Postgres, .Postgres, cid, sum, .None, "")
+                }
+                .ClickHouse(ch_t) => {
+                    if !m.allow_runtime_dsn {
+                        fail engine.ConnectionError.RuntimeDsnDisabled
+                    }
+                    let (b, cid, sum, _lat) = open_ch_backend(ch_t, m.keys, true)?
+                    (b, .ClickHouse, .ClickHouse, cid, sum, .None, "")
+                }
+            }
+
+            let cand_shared: Shared<LiveBackend> = Shared.new(move cand_live)
+            let profs: Vec<domain.EngineKind> = configured_profile_list(m.profiles)
+            let allow_dsn: bool = m.allow_runtime_dsn
+
+            // Phase 4: Atomic publish under registry lock (nanoseconds only).
+            let publish_res: Result<(engine.ConnectionStatus, Shared<LiveBackend>), (engine.ConnectionError, Shared<LiveBackend>)> = m.registry.with_mutex { mut st =>
+                if req.expected_epoch is .Some(exp) {
+                    if exp != st.active.scope.epoch {
+                        return .Err((
+                            engine.ConnectionError.EpochConflict {
+                                expected: exp
+                                actual: st.active.scope.epoch
+                            },
+                            move cand_shared,
+                        ))
+                    }
+                }
+                if st.next_epoch == std.u64.MAX {
+                    return .Err((
+                        engine.ConnectionError.CounterOverflow("connection epoch counter exhausted"),
+                        move cand_shared,
+                    ))
+                }
+                st.next_epoch += 1u64
+                let new_epoch: u64 = st.next_epoch
+                let new_scope: engine.ConnectionScope = engine.ConnectionScope {
+                    epoch: new_epoch
+                    engine: cand_eng
+                    connection_id: cand_conn_id.clone()
+                }
+                let new_slot: ActiveSlot = ActiveSlot {
+                    scope: move new_scope
+                    mode: cand_mode
+                    target_summary: cand_summary.clone()
+                    active_service_id: cand_service_id.clone()
+                    active_service_name: cand_service_name.clone()
+                    backend: move cand_shared
+                }
+                let old_slot: ActiveSlot = std.mem.replace(mut st.active, move new_slot)
+                let ActiveSlot { scope: _, mode: _, target_summary: _, active_service_id: _, active_service_name: _, backend: old_b } = old_slot
+                let status: engine.ConnectionStatus = engine.ConnectionStatus {
+                    mode: cand_mode
+                    engine: cand_eng
+                    epoch: new_epoch
+                    connection_id: cand_conn_id
+                    target_summary: cand_summary
+                    configured_profiles: profs
+                    runtime_dsn_allowed: allow_dsn
+                    active_service_id: cand_service_id
+                    active_service_name: cand_service_name
+                }
+                .Ok((status, old_b))
+            }
+
+            // Phase 5: Retire old (or rejected candidate) backend OUTSIDE registry lock.
+            match move publish_res {
+                .Ok((new_status, old_backend)) => {
+                    release_backend(move old_backend)
+                    new_status
+                }
+                .Err((err, rejected_backend)) => {
+                    release_backend(move rejected_backend)
+                    fail err
+                }
+            }
+        }
+    }
+    match result {
+        .Ok(st) => st
+        .Err(e) => fail e
+    }
+}
+
+pub fn RuntimeConnectionManager.acquire_pin(
+    m: RuntimeConnectionManager,
+) -> engine.ConnectionPin fails { engine.ConnectionError } {
+    let res: Result<engine.ConnectionPin, engine.ConnectionError> = m.registry.with_mutex { mut st =>
+        if st.next_lease_id == std.u64.MAX {
+            return .Err(engine.ConnectionError.CounterOverflow("connection lease counter exhausted"))
+        }
+        st.next_lease_id += 1u64
+        let lease_id: u64 = st.next_lease_id
+        let scope: engine.ConnectionScope = st.active.scope.clone()
+        let backend: Shared<LiveBackend> = st.active.backend.share()
+        Vec.push_linear(mut st.in_flight, InFlightLease { lease_id, backend })
+        .Ok(engine.ConnectionPin.from_lease(lease_id, scope))
+    }
+    match move res {
+        .Ok(pin) => pin
+        .Err(e) => fail e
+    }
+}
+
+priv fn set_manager_counters_for_test(
+    m: RuntimeConnectionManager,
+    next_epoch: u64,
+    next_lease_id: u64,
+) {
+    m.registry.with_mutex { mut st =>
+        st.next_epoch = next_epoch
+        st.active.scope.epoch = next_epoch
+        st.next_lease_id = next_lease_id
+    }
+}
+
+pub fn RuntimeConnectionManager.release_pin(
+    m: RuntimeConnectionManager,
+    move pin: engine.ConnectionPin,
+) needs { std.sys.Net, std.sys.Poll } {
+    let target_id: u64 = engine.ConnectionPin.consume(move pin)
+    let removed: Option<Shared<LiveBackend>> = m.registry.with_mutex { mut st =>
+        let found_idx: Option<u64> = {
+            let items: [InFlightLease] = Vec.view_linear(st.in_flight)
+            for i in 0u64..items.len() {
+                if items[i].lease_id == target_id {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                match try Vec.swap_remove(mut st.in_flight, idx) {
+                    .Ok(InFlightLease { lease_id: _, backend }) => .Some(backend)
+                    .Err(NotFound { .. }) => .None
+                }
+            }
+            .None => .None
+        }
+    }
+    match move removed {
+        .Some(b) => release_backend(move b)
+        .None => ()
+    }
+}
+
+priv fn resolve_pinned_backend(
+    m: RuntimeConnectionManager,
+    pin: engine.ConnectionPin,
+) -> Shared<LiveBackend> fails { engine.Error } {
+    let target_id: u64 = pin.lease_id()
+    let found: Option<Shared<LiveBackend>> = m.registry.with_mutex { mut st =>
+        let items: [InFlightLease] = Vec.view_linear(st.in_flight)
+        for i in 0u64..items.len() {
+            if items[i].lease_id == target_id {
+                break .Some(items[i].backend.share())
+            }
+        } else {
+            .None
+        }
+    }
+    match move found {
+        .Some(b) => b
+        .None => fail engine.Error.ConnectionFailed("invalid or released connection pin")
+    }
+}
+
+priv fn dispatch_introspect(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+) -> Result<Vec<domain.TableMeta>, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.introspect_schema()
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.introspect_schema()
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.introspect_schema()
+            }
+        }
+    }
+}
+
+priv fn dispatch_explain(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+    sql_text: str,
+    params: [domain.ParamSpec],
+) -> Result<(), engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.explain(sql_text, params)
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.explain(sql_text, params)
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.explain(sql_text, params)
+            }
+        }
+    }
+}
+
+priv fn dispatch_save_query(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+    input: engine.SaveQueryInput,
+) -> Result<domain.SavedQuery, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            pg.save_gate.with_mutex { mut _gate =>
+                let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+                provide { sql.pg.Pooled(pg.pool) } {
+                    provide { engine_pg.PostgresWithNotify(move kr) } {
+                        try engine.QueryEngine.save_query(input)
+                    }
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            ch.save_gate.with_mutex { mut _gate =>
+                let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+                provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                    try engine.QueryEngine.save_query(input)
+                }
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.save_query(input)
+            }
+        }
+    }
+}
+
+priv fn dispatch_get_query(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+    name: str,
+    version: Option<u64>,
+) -> Result<domain.SavedQuery, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.get_query(name, version)
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.get_query(name, version)
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.get_query(name, version)
+            }
+        }
+    }
+}
+
+priv fn dispatch_list_queries(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+) -> Result<Vec<domain.SavedQuery>, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.list_queries()
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.list_queries()
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.list_queries()
+            }
+        }
+    }
+}
+
+priv fn dispatch_execute_compiled(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+) -> Result<domain.QueryResult, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.execute_compiled(compiled, bound)
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.execute_compiled(compiled, bound)
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.execute_compiled(compiled, bound)
+            }
+        }
+    }
+}
+
+pub layer DynamicRouter(
+    move manager: RuntimeConnectionManager,
+): engine.ConnectionRouter needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer RuntimeConnectionManager.release(move manager)
+
+    fn status() -> engine.ConnectionStatus {
+        manager.status()
+    }
+
+    fn test_connection(target: engine.SwitchTarget) -> engine.ProbeReport fails { engine.ConnectionError } {
+        manager.test_connection(target)?
+    }
+
+    fn switch_connection(req: engine.SwitchRequest) -> engine.ConnectionStatus fails { engine.ConnectionError } {
+        manager.switch_connection(req)?
+    }
+
+    fn list_services() -> Vec<engine.ServiceSummary> {
+        manager.list_services()
+    }
+
+    fn save_service(input: engine.ServiceCreateInput) -> engine.ServiceSummary fails { engine.ConnectionError } {
+        manager.save_service(input)?
+    }
+
+    fn delete_service(id: str) fails { engine.ConnectionError } {
+        manager.delete_service(id)?
+    }
+
+    fn acquire_pin() -> engine.ConnectionPin fails { engine.ConnectionError } {
+        manager.acquire_pin()?
+    }
+
+    fn release_pin(move pin: engine.ConnectionPin) {
+        manager.release_pin(move pin)
+    }
+
+    fn introspect_schema(pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<Vec<domain.TableMeta>, engine.Error> = Shared.with(backend) { live =>
+            dispatch_introspect(live, manager.keys)
+        }
+        res?
+    }
+
+    fn explain(pin: engine.ConnectionPin, sql_text: str, params: [domain.ParamSpec]) fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<(), engine.Error> = Shared.with(backend) { live =>
+            dispatch_explain(live, manager.keys, sql_text, params)
+        }
+        res?
+    }
+
+    fn save_query(pin: engine.ConnectionPin, input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<domain.SavedQuery, engine.Error> = Shared.with(backend) { live =>
+            dispatch_save_query(live, manager.keys, input)
+        }
+        res?
+    }
+
+    fn get_query(pin: engine.ConnectionPin, name: str, version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<domain.SavedQuery, engine.Error> = Shared.with(backend) { live =>
+            dispatch_get_query(live, manager.keys, name, version)
+        }
+        res?
+    }
+
+    fn list_queries(pin: engine.ConnectionPin) -> Vec<domain.SavedQuery> fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<Vec<domain.SavedQuery>, engine.Error> = Shared.with(backend) { live =>
+            dispatch_list_queries(live, manager.keys)
+        }
+        res?
+    }
+
+    fn execute_compiled(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<domain.QueryResult, engine.Error> = Shared.with(backend) { live =>
+            dispatch_execute_compiled(live, manager.keys, compiled, bound)
+        }
+        res?
+    }
+}

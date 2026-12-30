@@ -1,0 +1,130 @@
+namespace studio_web
+
+test "studio_web session steps ui.web.Surface with 4096 capacity and emits desktop + mobile GPU frames" {
+    let h: u64 = create_session(1280.0, 800.0)
+    assert h != 0
+    defer {
+        let _ = destroy_session(h)
+    }
+
+    let hdr: Vec<u32> = Vec.filled(ui.web.HEADER_WORDS, 0u32)
+    let ok: u32 = step_session(h, 1_000_000u64, ui.engine.EV_TICK, 0u32, 0i32, 0i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
+    assert ok == 1u32
+    assert hdr[0] == ui.web.ABI_VERSION
+    let quad_count: u32 = hdr[2]
+    let run_count: u32 = hdr[5]
+    let text_bytes: u32 = hdr[10]
+    assert quad_count > 0u32
+    assert run_count > 0u32
+    assert text_bytes > 0u32
+
+    let text_buf: Vec<u8> = Vec.filled(text_bytes.to_u64(), 0u8)
+    let copied_text: u32 = copy_session_text(h, mut text_buf.items.slice_mut(0, text_bytes.to_u64()))
+    assert copied_text == text_bytes
+    let all_text: str = std.text.from_utf8_lossy(text_buf)
+    assert all_text.contains("Tables")
+    assert !all_text.contains("+ New query")
+    assert all_text.contains("Run")
+    assert all_text.contains("Save Query")
+    assert all_text.contains("Hide sidebar  Ctrl+B")
+    assert all_text.contains("New query  Ctrl+Alt+N")
+    assert all_text.contains("Run  Ctrl+Enter")
+    assert all_text.contains("Save  Ctrl+S")
+    assert !all_text.contains("◧")
+
+    // Resize to mobile viewport (390x844 in 1/16pt fixed-point) and verify bottom tab navigation renders.
+    let ok_mob: u32 = step_session(h, 2_000_000u64, ui.engine.EV_RESIZE, 0u32, 390i32 * 16i32, 844i32 * 16i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
+    assert ok_mob == 1u32
+    let mob_bytes: u32 = hdr[10]
+    assert mob_bytes > 0u32
+    let mob_buf: Vec<u8> = Vec.filled(mob_bytes.to_u64(), 0u8)
+    let copied_mob: u32 = copy_session_text(h, mut mob_buf.items.slice_mut(0, mob_bytes.to_u64()))
+    assert copied_mob == mob_bytes
+    let mob_text: str = std.text.from_utf8_lossy(mob_buf)
+    assert mob_text.contains("Explorer")
+    assert mob_text.contains("SQL Editor")
+    assert mob_text.contains("Results")
+    assert !mob_text.contains("Hide sidebar")
+
+    // Boot queues load_status and load_services
+    let act_buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let len1: u32 = poll_action_bytes(h, mut act_buf.items.slice_mut(0, 1024u64))
+    assert len1 > 0u32
+    assert std.text.from_utf8_lossy(act_buf.view_of()[0..len1.to_u64()]).contains("load_status")
+    let len2: u32 = poll_action_bytes(h, mut act_buf.items.slice_mut(0, 1024u64))
+    assert len2 > 0u32
+    assert std.text.from_utf8_lossy(act_buf.view_of()[0..len2.to_u64()]).contains("load_services")
+}
+
+test "dialog ABI exposes services, never leaks passwords, and supports test/connect/delete commands" {
+    let h: u64 = create_session(1280.0, 800.0)
+    defer { let _ = destroy_session(h) }
+
+    let status_raw: Vec<u8> = std.bytes.of_str("{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":3,\"connection_id\":\"pg-1\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}")
+    assert ingest_status_bytes(h, status_raw) == 1u32
+
+    let svc_raw: Vec<u8> = std.bytes.of_str("{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodbaas\",\"database\":\"bloodbaas\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"builtin\":true},{\"id\":\"svc:ch1\",\"name\":\"Analytics\",\"engine\":\"ClickHouse\",\"host\":\"127.0.0.1\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"127.0.0.1:8123/default\",\"builtin\":false}]}")
+    assert ingest_services_bytes(h, svc_raw) == 1u32
+
+    // A confirmed live connection should take a refreshed tab straight to SQL.
+    let initial: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let size: u32 = dialog_state_bytes(h, mut initial.items.slice_mut(0, 8192u64))
+    assert std.text.from_utf8_lossy(initial.view_of()[0..size.to_u64()]).contains("\"open\":false")
+    assert dialog_command_session(h, 1u32, 0u32, []) == 1u32
+
+    // Set password & service name; verify password NEVER appears in dialog_state or rendered GPU text!
+    let secret: Vec<u8> = std.bytes.of_str("super-secret-password-xyz")
+    assert dialog_command_session(h, 3u32, 3u32, secret) == 1u32
+    let sname: Vec<u8> = std.bytes.of_str("My CH Cluster")
+    assert dialog_command_session(h, 3u32, 5u32, sname) == 1u32
+    assert dialog_command_session(h, 4u32, 1u32, []) == 1u32
+
+    let state_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let n: u32 = dialog_state_bytes(h, mut state_buf.items.slice_mut(0, 8192u64))
+    assert n > 0u32
+    let state_json: str = std.text.from_utf8_lossy(state_buf.view_of()[0..n.to_u64()])
+    assert state_json.contains("\"open\":true")
+    assert state_json.contains("\"can_dismiss\":true")
+    assert state_json.contains("\"engine\":\"clickhouse\"")
+    assert state_json.contains("\"service_name\":\"My CH Cluster\"")
+    assert state_json.contains("\"save_as_service\":true")
+    assert state_json.contains("Analytics")
+    assert !state_json.contains("super-secret-password-xyz")
+
+    // Verify rendered GPU text never includes password
+    let hdr: Vec<u32> = Vec.filled(ui.web.HEADER_WORDS, 0u32)
+    let _ = step_session(h, 1_000_000u64, ui.engine.EV_TICK, 0u32, 0i32, 0i32, mut hdr.items.slice_mut(0, ui.web.HEADER_WORDS))
+    let tlen: u64 = hdr[10].to_u64()
+    let tbuf: Vec<u8> = Vec.filled(tlen, 0u8)
+    let _ = copy_session_text(h, mut tbuf.items.slice_mut(0, tlen))
+    assert !std.text.from_utf8_lossy(tbuf).contains("super-secret-password-xyz")
+
+    // Test connection command (10) and apply_test_result (11)
+    assert dialog_command_session(h, 10u32, 0u32, []) == 1u32
+    assert dialog_command_session(h, 11u32, 1u32, std.bytes.of_str("Reachable in 5 ms")) == 1u32
+    let n2: u32 = dialog_state_bytes(h, mut state_buf.items.slice_mut(0, 8192u64))
+    let state2: str = std.text.from_utf8_lossy(state_buf.view_of()[0..n2.to_u64()])
+    assert state2.contains("\"test_ok\":true")
+    assert state2.contains("Reachable in 5 ms")
+
+    // Connect service (8) & delete service (9) & exec_ms
+    assert dialog_command_session(h, 9u32, 0u32, std.bytes.of_str("svc:ch1")) == 1u32
+    assert dialog_command_session(h, 8u32, 0u32, std.bytes.of_str("profile:postgres")) == 1u32
+    assert set_exec_ms_session(h, 42u64) == 1u32
+
+    let actions: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let saw_test: bool = false
+    let saw_del: bool = false
+    let saw_conn_svc: bool = false
+    for _i in 0u64..12u64 {
+        let sz: u32 = poll_action_bytes(h, mut actions.items.slice_mut(0, 8192u64))
+        if sz == 0u32 { break }
+        let act: str = std.text.from_utf8_lossy(actions.view_of()[0..sz.to_u64()])
+        if act.contains("\"kind\":\"test_connection\"") { saw_test = true }
+        if act.contains("\"kind\":\"delete_service\"") { saw_del = true }
+        if act.contains("\"kind\":\"connect_service\"") { saw_conn_svc = true }
+    }
+    assert saw_test
+    assert saw_del
+    assert saw_conn_svc
+}
