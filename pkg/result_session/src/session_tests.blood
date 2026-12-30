@@ -15,7 +15,7 @@ priv fn sample(rows: u64) -> Vec<u8> {
 priv fn encoded(columns: Vec<domain.ColumnMeta>, move rows: Vec<Vec<domain.CellValue>>) -> Vec<u8> {
     let names: Vec<str> = [result_view.column_tag(i, columns[i]) for i in 0u64..columns.len()]
     result_store.encode_rows(names, rows) catch {
-        _ => []
+        result_store.ArrowError.Server(_) | result_store.ArrowError.Corrupt(_) | result_store.ArrowError.BatchTooLarge(_) => []
     }
 }
 
@@ -96,6 +96,13 @@ test "the database's own message is shown, and a read-only user is retried witho
         assert again[0].request is .Some(r) && r.plain_settings
         s.finished(2u64, 500u32, "Code: 164. DB::Exception: Cannot modify setting in readonly mode", 1u64)
         assert of_kind(s.take_events(), "ended")[0].state == "failed"
+
+        start(mut s, 4u64)
+        s.finished(4u64, 401u32, "{\"code\":\"unauthorized\",\"message\":\"x\"}", 1u64)
+        s.command(Command { kind: "start", id: 5u64, request: .Some(QueryRequest {}) }, 0u64)
+        s.finished(5u64, 401u32, "Code: 516. DB::Exception: default: Authentication failed", 1u64)
+        let denied: Vec<Event> = of_kind(s.take_events(), "ended")
+        assert denied[0].detail.contains("access token") && denied[1].detail.starts_with("Code: 516.")
 
         start(mut s, 3u64)
         s.finished(3u64, 409u32, "{\"code\":\"conflict\",\"message\":\"Active connection changed.\"}", 1u64)

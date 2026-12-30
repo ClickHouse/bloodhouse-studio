@@ -12,3 +12,4 @@ Record an ADR here (`NNNN-<slug>.md`) only when a decision is:
 - [0003-dynamic-execution-proxy-and-shared-mcp.md](0003-dynamic-execution-proxy-and-shared-mcp.md) — Compiled Blood dynamic execution proxy sharing one pipeline across REST `/q/{engine}/{name}` and MCP `tools/call`.
 - [0004-blood-ui-web-gpu-canvas.md](0004-blood-ui-web-gpu-canvas.md) — Zero-React GPU-rendered Blood Studio via `pkg/ui` + `pkg/ui/web` (WASM32 -> WebGPU/WebGL2 + native desktop reuse).
 - [0005-disk-backed-query-results.md](0005-disk-backed-query-results.md) — Stream ClickHouse results to temporary Arrow files in Studio Desktop and page from disk.
+- [0006-disk-backed-results-on-the-web.md](0006-disk-backed-results-on-the-web.md) — Stream results through the server into the browser's private storage, handled by a Blood web worker.

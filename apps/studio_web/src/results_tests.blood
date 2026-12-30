@@ -58,7 +58,7 @@ priv fn numbers(from: u64, to: u64) -> Vec<u8> {
         rows.push([domain.CellValue.Int64(i.to_i64())])
     }
     result_store.encode_rows([result_view.column_tag(0u64, domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false })], rows) catch {
-        _ => []
+        result_store.ArrowError.Server(_) | result_store.ArrowError.Corrupt(_) | result_store.ArrowError.BatchTooLarge(_) => []
     }
 }
 

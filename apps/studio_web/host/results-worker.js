@@ -4,6 +4,7 @@ importScripts("./results-cleanup.js");
 
 const YIELD_MS = 8;
 const NO_STORAGE = 1;
+const NO_SPACE = 2;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -116,9 +117,9 @@ async function runQuery(id, body) {
       names.set(name, nextFile);
       files.set(nextFile++, file);
     }
-  } catch {
+  } catch (err) {
     control.abort();
-    finish(NO_STORAGE);
+    finish(err.name === "QuotaExceededError" ? NO_SPACE : NO_STORAGE);
     return;
   }
 

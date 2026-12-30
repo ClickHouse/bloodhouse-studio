@@ -301,6 +301,8 @@ pub const DISK_FULL: i32 = 28i32
 
 /// `finished` status for a result file that could not be created.
 pub const NO_STORAGE: u32 = 1u32
+/// `finished` status when there is no room for a new result file.
+pub const NO_SPACE: u32 = 2u32
 
 @derive(std.Json)
 priv struct ServerError {
@@ -327,6 +329,10 @@ pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms:
         }
         return
     }
+    if status == NO_SPACE {
+        s.end(id, "failed", "The browser has no more storage for this site. Close some query tabs and run again.")
+        return
+    }
     if status == NO_STORAGE {
         s.end(id, "failed", "The browser could not store this result.")
         return
@@ -342,7 +348,8 @@ pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms:
         s.out.push(Event { kind: "fetch", id, request: .Some(s.streams[i].request.clone()) })
         return
     }
-    let detail: str = if status == 401u32 {
+    // ClickHouse also answers 401 when it rejects its own user, which a Studio token cannot fix.
+    let detail: str = if status == 401u32 && !text.contains("DB::Exception") {
         "Enter a valid Bloodhouse Studio access token in Connect / Services."
     } else {
         let parsed: Option<str> = try {

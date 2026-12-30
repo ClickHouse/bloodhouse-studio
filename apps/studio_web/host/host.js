@@ -29,6 +29,9 @@ const MAX_TEXT = 262144;
 const ACTION_CAP = 1024 * 1024;
 const CONNECTION_TIMEOUT_MS = 10000;
 const QUAD_F32_FLOATS = 20;
+const MAX_CLIPS = 4096;
+const QUAD_CLIP_INDEX = 32;
+const RUN_CLIP_INDEX = 64;
 
 const dec = new TextDecoder();
 const enc = new TextEncoder();
@@ -49,7 +52,7 @@ function linToSrgb(c) {
   return x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
 }
 
-function unpackBloodQuads(memBuf, ptr, count, stride) {
+function unpackBloodQuads(memBuf, ptr, count, stride, clipAt) {
   const dv = new DataView(memBuf, ptr, count * stride);
   let baseCount = 0;
   let overlayCount = 0;
@@ -74,6 +77,9 @@ function unpackBloodQuads(memBuf, ptr, count, stride) {
     out[o + 5] = dv.getFloat32(b + 20, true);
     out[o + 6] = dv.getFloat32(b + 24, true);
     out[o + 7] = dv.getFloat32(b + 28, true);
+    const flags = dv.getUint32(b + 36, true);
+    const shared = (flags & QUAD_CLIP_INDEX) !== 0 && clipAt(flags >>> 16);
+    if (shared) out.set(shared, o + 4);
     out[o + 8] = f16ToF32(dv.getUint16(b + 40, true));
     out[o + 9] = f16ToF32(dv.getUint16(b + 42, true));
     out[o + 10] = f16ToF32(dv.getUint16(b + 44, true));
@@ -94,7 +100,7 @@ function unpackBloodQuads(memBuf, ptr, count, stride) {
   return { base, baseCount, overlay, overlayCount };
 }
 
-function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride, textPtr, textBytes, vw, vh, dpr, wantOverlay) {
+function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride, textPtr, textBytes, vw, vh, dpr, wantOverlay, clipAt) {
   const pw = Math.max(1, Math.round(vw * dpr));
   const ph = Math.max(1, Math.round(vh * dpr));
   if (offscreen.width !== pw || offscreen.height !== ph) {
@@ -119,10 +125,9 @@ function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride
     const y = dv.getFloat32(b + 4, true) + shiftY;
     const w = dv.getFloat32(b + 8, true);
     const h = dv.getFloat32(b + 12, true);
-    const cx = dv.getFloat32(b + 16, true);
-    const cy = dv.getFloat32(b + 20, true);
-    const cw = dv.getFloat32(b + 24, true);
-    const ch = dv.getFloat32(b + 28, true);
+    // Shared clip areas are sent once in a list, and the run holds a position in it.
+    const shared = (dv.getUint8(b + 43) & RUN_CLIP_INDEX) !== 0 && clipAt(dv.getUint32(b + 16, true));
+    const [cx, cy, cw, ch] = shared || [16, 20, 24, 28].map((at) => dv.getFloat32(b + at, true));
     const byteOff = dv.getUint32(b + 32, true);
     const byteLen = dv.getUint32(b + 36, true);
     const sizePt = Math.max(9, dv.getUint16(b + 40, true) / 16.0);
@@ -582,6 +587,8 @@ async function boot() {
   const quadsPtr = alloc(MAX_QUADS * quadStride);
   const runsPtr = alloc(MAX_RUNS * runStride);
   const textPtr = alloc(MAX_TEXT);
+  const clipStride = ex.studio_clip_stride() >>> 0;
+  const clipsPtr = alloc(MAX_CLIPS * clipStride);
   const actionPtr = alloc(ACTION_CAP);
   const dialogPtr = alloc(ACTION_CAP);
   const editCap = 1024 * 1024;
@@ -1371,11 +1378,15 @@ async function boot() {
     const copiedR = rCount > 0 ? (ex.studio_copy_runs(handle, runsPtr, rCount) >>> 0) : 0;
     const copiedT = tBytes > 0 ? (ex.studio_copy_text(handle, textPtr, tBytes) >>> 0) : 0;
 
+    const cCount = Math.min(hdr[9], MAX_CLIPS);
+    const copiedC = cCount > 0 ? (ex.studio_copy_clips(handle, clipsPtr, cCount) >>> 0) : 0;
+    const clipAt = (i) => (i < copiedC ? new Float32Array(ex.memory.buffer, clipsPtr + i * clipStride, 4) : null);
+
     const quads = copiedQ > 0
-      ? unpackBloodQuads(ex.memory.buffer, quadsPtr, copiedQ, quadStride)
+      ? unpackBloodQuads(ex.memory.buffer, quadsPtr, copiedQ, quadStride, clipAt)
       : { base: new Float32Array(0), baseCount: 0, overlay: new Float32Array(0), overlayCount: 0 };
-    const baseTextCount = rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), false);
-    const overlayTextCount = rasterizeTextLayer(overlayTextCanvas, overlayTextCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), true);
+    const baseTextCount = rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), false, clipAt);
+    const overlayTextCount = rasterizeTextLayer(overlayTextCanvas, overlayTextCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), true, clipAt);
     renderer.draw({
       baseData: quads.base,
       baseCount: quads.baseCount,

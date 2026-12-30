@@ -6,6 +6,7 @@ const supported = () => Boolean(
 export function openResults({ onEvent, onText, onLost, onUnavailable }) {
   let worker = null;
   let release = null;
+  let folderName = "";
   let token = "";
   let starting = false;
   let usable = false;
@@ -17,7 +18,7 @@ export function openResults({ onEvent, onText, onLost, onUnavailable }) {
     worker = null;
     release?.();
     release = null;
-    registration?.active?.postMessage("sweep");
+    registration?.active?.postMessage({ closing: folderName });
   }
 
   // A worker that never became usable would only fail again.
@@ -32,7 +33,7 @@ export function openResults({ onEvent, onText, onLost, onUnavailable }) {
   function start() {
     starting = true;
     usable = false;
-    const folderName = crypto.randomUUID();
+    folderName = crypto.randomUUID();
     // The lock comes before the folder. Without it, another page could delete a folder still in use.
     navigator.locks.request(folderName, () => new Promise((resolve) => {
       release = resolve;

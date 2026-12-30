@@ -614,6 +614,7 @@ pub fn StudioApp.needs_tick(app: StudioApp) -> bool {
     false
 }
 
+priv const NOTICE_H: f32 = 38.0
 priv const LOADING_BAR_H: f32 = 2.0
 priv const TAB_DOT_W: f32 = 12.0
 /// Fits both labels, so the toolbar never shifts when a query starts.
@@ -705,7 +706,7 @@ priv fn draw_result_notice<M, H: NativeHost<M>>(tab: QueryTab, text_st: ui.Style
         return
     }
     let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(38u8, 38u8, 35u8, 1.0)), pad: ui.Insets.xy(14.0, 5.0) })
-    v.row("res_notice", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+    v.row("res_notice", ui.Box { w: .Fill, h: .Fixed { pt: NOTICE_H }, gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
         v.text("res_notice_txt", truncate_text(message, 160u64), if is_problem { err_st } else { text_st })
         v.button_box("res_notice_btn", if is_problem { "Retry" } else { "Reload" }, .Hug, .Hug, btn_st, host.wrap_msg(if is_problem { Msg.RunQuery } else { Msg.ReloadResult }))
     }

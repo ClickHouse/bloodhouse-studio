@@ -123,11 +123,17 @@ seeded in-memory query result.
 BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld \
   blood build apps/studio_web --target wasm32-unknown-unknown --emit cdylib \
   -o apps/studio_web/host/studio.wasm
+BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld \
+  blood build apps/studio_web_worker --target wasm32-unknown-unknown --emit cdylib \
+  -o apps/studio_web/host/results.wasm
 
 # Linux
 BLOOD_WASM_LD=/usr/bin/wasm-ld \
   blood build apps/studio_web --target wasm32-unknown-unknown --emit cdylib \
   -o apps/studio_web/host/studio.wasm
+BLOOD_WASM_LD=/usr/bin/wasm-ld \
+  blood build apps/studio_web_worker --target wasm32-unknown-unknown --emit cdylib \
+  -o apps/studio_web/host/results.wasm
 ```
 
 ### 6. Build Studio Desktop
@@ -229,7 +235,8 @@ credentials, environment overrides, and operational notes.
 **Studio Web** runs in the browser with WebGPU/WebGL2 and needs no native app install. It is
 the easiest way to use Studio remotely or on a managed corporate Mac. Open the dev-stack URL
 (`http://127.0.0.1:18080/` by default) or the deployment where the Bloodhouse Studio server is
-running.
+running. Query results are kept in the browser's private storage while their tab is open, so it needs
+Chrome 108, Firefox 111, Safari 16.4 or later, over HTTPS or localhost.
 
 **Studio Desktop** is a native app that connects directly to PostgreSQL/ClickHouse, without
 the HTTP server or WASM. It is currently packaged for macOS (macOS 15+ on Apple Silicon); the
@@ -383,9 +390,11 @@ blood lint
 The main package areas are:
 
 - `pkg/domain` — shared domain types and `EngineKind`
+- `pkg/result_session` — query results of one browser tab: streaming, storage, paging and search
 - `pkg/result_view` — SQL view wrapping, sorts, parameterized filters, and expression filters
 - `pkg/engine`, `pkg/engine_pg`, `pkg/engine_ch` — engine adapters and view execution
 - `pkg/api`, `pkg/mcp_srv`, `apps/server` — HTTP/MCP execution proxy
 - `apps/studio_ui` — shared Studio state, layout, and interactions
 - `apps/studio_web` — browser WASM host and DOM glue
+- `apps/studio_web_worker` — web worker that stores and reads query results in the browser
 - `apps/studio_desktop` — native app and direct PostgreSQL/ClickHouse backends

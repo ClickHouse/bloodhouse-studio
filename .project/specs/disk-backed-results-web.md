@@ -1,6 +1,17 @@
 # Disk-backed query results on the web (OPFS)
 
-**Status:** proposed. Follows [disk-backed-results.md](disk-backed-results.md), which did this for Studio Desktop.
+**Status:** implemented. Follows [disk-backed-results.md](disk-backed-results.md), which did this for Studio Desktop.
+The decision is recorded in [ADR 0006](../../docs/adr/0006-disk-backed-results-on-the-web.md).
+
+What differs from the plan below:
+
+- **Storage and session code (W2).** The worker gives `pkg/result_store` an OPFS version of Blood's standard
+  file service, so storage code is shared as it is. The web's session logic is a new package,
+  `pkg/result_session`. Desktop keeps its own, because it runs queries on threads rather than in callbacks.
+- **Cancel** is `POST /api/v1/queries/cancel` with the ID in the body.
+- **Column names and types** travel in the Arrow column names, not in a header.
+- **Limit per person** is 8 streams at a time, not 4.
+- **PostgreSQL** errors describe the kind of problem, because the driver does not pass on the original message.
 
 ## Problem
 
