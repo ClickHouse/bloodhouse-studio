@@ -563,7 +563,7 @@ test "ClickHouse scanner handles backticks and double-slash comments; Postgres i
     assert bad_expr.err() == Option.Some(ViewError.ExpressionForbiddenToken)
 }
 
-test "ClickHouse rejects FORMAT and SETTINGS after CASE END" {
+test "ClickHouse rejects FORMAT after CASE END but keeps SETTINGS inside the subquery" {
     let cols: Vec<domain.ColumnMeta> = [
         domain.ColumnMeta { name: "x", data_type: "UInt64", nullable: false }
     ]
@@ -579,7 +579,7 @@ test "ClickHouse rejects FORMAT and SETTINGS after CASE END" {
         ordered_params: []
     }
     let settings_res: Result<PreparedView, ViewError> = prepare_query(.ClickHouse, settings_sql, [], cols.view_of(), view)
-    assert settings_res.err() == Option.Some(ViewError.UnsupportedQuery)
+    assert settings_res?.compiled.sql.contains("END SETTINGS max_threads = 1\n) AS \"_bb\"")
 }
 
 test "transport converts only the chosen columns and names output by position" {
@@ -615,4 +615,26 @@ test "ClickHouse types choose a transport that every supported server version ac
     }
     assert clickhouse_transport("AggregateFunction(uniq, UInt8)") == .Placeholder
     assert clickhouse_transport("Nullable(Nothing)") == .Null
+}
+
+test "column tags survive any type and name" {
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false },
+        domain.ColumnMeta { name: "a:b \"c\" é", data_type: "Nullable(Enum8('x:y' = 1))", nullable: true },
+        domain.ColumnMeta { name: "", data_type: "String", nullable: false },
+    ]
+    for i in 0u64..cols.len() {
+        assert parse_column_tag(column_tag(i, cols[i])) == .Some(cols[i].clone())
+    }
+    assert parse_column_tag("id") == .None
+    assert parse_column_tag("bhs:1:99:String") == .None
+}
+
+test "SETTINGS can be wrapped on ClickHouse but FORMAT is reported" {
+    assert is_wrappable_for("SELECT 1 SETTINGS max_threads = 1", .ClickHouse)
+    assert !is_wrappable_for("SELECT 1 SETTINGS max_threads = 1", .Postgres)
+    assert !is_wrappable_for("SELECT 1 FORMAT JSON", .ClickHouse)
+    assert has_format_clause("SELECT 1 FORMAT JSON", .ClickHouse)
+    assert has_format_clause("SHOW TABLES FORMAT TSV", .ClickHouse)
+    assert !has_format_clause("SELECT format('{}', 1), 'format x' FROM t", .ClickHouse)
 }

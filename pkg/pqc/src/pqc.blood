@@ -455,7 +455,7 @@ pub fn hex_decode(s: str) -> Vec<u8> fails { Error } {
     }
 }
 
-pub service PqcCrypto {
+pub shareable service PqcCrypto {
     fn generate_kem_keypair(level: Level, key_id: str) -> KemKeypair fails { Error }
     fn generate_dsa_keypair(level: Level, key_id: str) -> DsaKeypair fails { Error }
     fn seal_envelope(pk: KemPublicKey, aad: [u8], plaintext: [u8]) -> domain.KeyEnvelope fails { Error }

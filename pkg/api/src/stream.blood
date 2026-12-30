@@ -1,0 +1,347 @@
+namespace api
+
+/// Streams one person can have open at once, across all of their Studio pages.
+pub const MAX_STREAMS_PER_USER: u64 = 8u64
+
+pub const ARROW_CONTENT_TYPE: str = "application/vnd.apache.arrow.stream"
+
+@derive(Eq, Show, std.Json)
+pub struct StreamBody {
+    /// Chosen by the client, and used to cancel the query.
+    pub id: str
+    pub sql: str = ""
+    pub params: Vec<domain.ParamSpec> = []
+    pub values: Vec<ParamBinding> = []
+    pub expected_epoch: Option<u64> = .None
+    pub connection_id: Option<str> = .None
+    pub view: result_view.GridView = result_view.GridView {}
+    /// Columns `view` refers to. Only used for PostgreSQL, where queries are not described first.
+    pub view_columns: Vec<domain.ColumnMeta> = []
+    pub saved_query_name: Option<str> = .None
+    pub saved_query_version: Option<u64> = .None
+    /// Set on a retry when the database refused our output settings, as it does for read-only users.
+    pub plain_settings: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CancelBody {
+    pub id: str
+}
+
+/// Which request a stream belongs to, so it can be found when its connection closes.
+@derive(Copy, Eq)
+pub struct StreamKey {
+    pub conn: u64
+    pub request: u64
+}
+
+priv struct StreamEntry {
+    key: StreamKey
+    owner: str
+    query_id: str
+    stop: http.ClientRequest
+}
+
+/// Streams in progress. Shared between the server's reactor and its workers.
+pub struct StreamRegistry {
+    priv entries: Shared<Mutex<Vec<StreamEntry>>>
+}
+
+pub fn StreamRegistry.new() -> StreamRegistry {
+    StreamRegistry { entries: Shared.new_mutex<Vec<StreamEntry>>([]) }
+}
+
+pub fn StreamRegistry.share(r: StreamRegistry) -> StreamRegistry {
+    StreamRegistry { entries: r.entries.share() }
+}
+
+pub fn StreamRegistry.release(move r: StreamRegistry) {
+    let StreamRegistry { entries } = r
+    Shared.release_mutex(move entries)
+}
+
+pub fn StreamRegistry.count(r: StreamRegistry) -> u64 {
+    Shared.with_mutex(r.entries) { mut list => list.len() }
+}
+
+priv fn StreamRegistry.add(r: StreamRegistry, move entry: StreamEntry) -> bool {
+    let taken: StreamEntry = move entry
+    Shared.with_mutex(r.entries) { mut list =>
+        let mine: u64 = 0u64
+        for e in list {
+            if e.owner == taken.owner {
+                mine += 1u64
+            }
+        }
+        if mine >= MAX_STREAMS_PER_USER {
+            false
+        } else {
+            list.push(StreamEntry { key: taken.key, owner: taken.owner.clone(), query_id: taken.query_id.clone(), stop: taken.stop.clone() })
+            true
+        }
+    }
+}
+
+/// Forgets a finished stream. Returns the request that stops its query, in case it did not finish cleanly.
+pub fn StreamRegistry.finish(r: StreamRegistry, key: StreamKey) -> Option<http.ClientRequest> {
+    Shared.with_mutex(r.entries) { mut list =>
+        let found: Option<http.ClientRequest> = .None
+        let left: Vec<StreamEntry> = []
+        for e in move std.mem.replace(mut list, []) {
+            if e.key == key {
+                found = .Some(e.stop.clone())
+            } else {
+                left.push(move e)
+            }
+        }
+        list = move left
+        found
+    }
+}
+
+pub fn StreamRegistry.find(r: StreamRegistry, owner: str, query_id: str) -> Option<http.ClientRequest> {
+    Shared.with_mutex(r.entries) { mut list =>
+        for e in list {
+            if e.owner == owner && e.query_id == query_id {
+                break Option<http.ClientRequest>.Some(e.stop.clone())
+            }
+        } else {
+            Option<http.ClientRequest>.None
+        }
+    }
+}
+
+pub enum StreamReply {
+    Reply(http.Response)
+    /// Send this request to the database and pass its response through.
+    Pipe(http.ClientRequest)
+}
+
+priv fn valid_stream_id(id: str) -> bool {
+    if id.len() < 8u64 || id.len() > 64u64 {
+        return false
+    }
+    for i in 0u64..id.len() {
+        let b: u8 = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn owner_of(principal: Option<domain.Principal>) -> str {
+    match principal {
+        .Some(p) => p.sub.clone()
+        .None => ""
+    }
+}
+
+/// The ID the database sees. It includes the user, so nobody can stop someone else's query by
+/// guessing its client ID.
+priv fn database_query_id(owner: str, id: str) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodhouse-studio-stream-owner-v1")
+    h.update(owner)
+    let digest: [u8; 32] = h.finish()
+    let out: str = "bloodhouse-studio-"
+    for i in 0u64..8u64 {
+        out.push(hex_byte(digest[i]))
+    }
+    "$out-$id"
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let hi: u64 = (b >> 4u8).to_u64()
+    let lo: u64 = (b & 15u8).to_u64()
+    "${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+priv fn database_request(url: str, sql: str, user: str, password: str, timeout: http.ClientTimeout) -> http.ClientRequest fails { Error } {
+    let req: http.ClientRequest = http.ClientRequest.post(url).with_text_body(sql).with_timeout(timeout)
+    try {
+        if !user.is_empty() {
+            req = req.with_header("X-ClickHouse-User", user)?
+        }
+        if !password.is_empty() {
+            req = req.with_header("X-ClickHouse-Key", password)?
+        }
+    } catch {
+        _ => fail .Internal("invalid database credentials")
+    }
+    req
+}
+
+/// Errors for people running their own queries: the database's message is shown as it is. Failures to
+/// reach the database stay generic, because those can name internal hosts.
+priv fn stream_error_response(err: Error) -> http.Response {
+    match err {
+        .Engine(.QueryFailed(msg)) => http.Response.json(400u16, ErrorBody { code: "query_failed", message: msg.clone() })
+        other => error_response(other)
+    }
+}
+
+/// Runs a query and streams its result as Arrow. Column aliases carry the original names and types.
+pub fn handle_stream(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+    registry: StreamRegistry,
+    key: StreamKey,
+) -> StreamReply needs { engine.ConnectionRouter, auth.AuthVerifier, pqc.PqcCrypto } {
+    try {
+        open_stream(cache, req, security, registry, key)?
+    } catch {
+        e => .Reply(stream_error_response(e))
+    }
+}
+
+priv fn open_stream(
+    cache: VerifiedCache,
+    req: http.Request,
+    security: SecurityConfig,
+    registry: StreamRegistry,
+    key: StreamKey,
+) -> StreamReply needs { engine.ConnectionRouter, auth.AuthVerifier, pqc.PqcCrypto } fails { Error } {
+    check_host_header(req, security)?
+    check_control_origin(req, security)?
+    check_json_content_type(req)?
+    let principal: Option<domain.Principal> = extract_optional_principal(req)?
+    let body: StreamBody = try {
+        std.json.decode_bytes<StreamBody>(req.body_bytes())?
+    } catch {
+        std.json.Bad { .. } => fail .BadRequest("invalid JSON body for query stream")
+    }
+    if !valid_stream_id(body.id) {
+        fail .BadRequest("query id must be 8 to 64 lowercase letters, digits or dashes")
+    }
+    if body.saved_query_name.is_none() && security.require_admin_for_switch && principal is .None {
+        fail .Unauthorized("authentication required for ad-hoc execution")
+    }
+    let user_inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
+    for pair in body.values {
+        if user_inputs.contains_str(pair.name) {
+            fail .BadRequest("duplicate parameter key: ${pair.name}")
+        }
+        user_inputs.insert(pair.name.clone(), pair.value.clone())
+    }
+
+    let pin: engine.ConnectionPin = acquire_pin_mapped()?
+    defer engine.ConnectionRouter.release_pin(move pin)
+    if (body.expected_epoch is .Some(epoch) && epoch != pin.scope.epoch) ||
+        (body.connection_id is .Some(id) && id != pin.scope.connection_id) {
+        fail .Conflict("The active connection changed. Refresh Studio before running SQL.")
+    }
+    let (compiled, bound): (domain.CompiledSql, Vec<(str, str)>) = match body.saved_query_name {
+        .Some(name) => prepare_saved_pinned(cache, pin, name, body.saved_query_version, user_inputs, principal)?
+        .None => prepare_adhoc_pinned(pin, body.sql, body.params.view_of(), user_inputs, principal)?
+    }
+    if result_view.has_format_clause(compiled.sql, pin.scope.engine) {
+        fail .BadRequest("Remove the FORMAT clause. Studio chooses the format so it can show the result.")
+    }
+
+    let owner: str = owner_of(principal)
+    let query_id: str = database_query_id(owner, body.id)
+    let (sql, final_bound): (domain.CompiledSql, Vec<(str, str)>) = plan_stream(pin, compiled, bound, body.view, body.view_columns.view_of())?
+
+    let upstream: Option<engine.UpstreamQuery> = try {
+        engine.ConnectionRouter.upstream(pin, sql, final_bound.view_of(), query_id, body.plain_settings)?
+    } catch {
+        e => fail map_engine_error(e)
+    }
+    let .Some(up) = upstream else {
+        return .Reply(buffered_reply(pin, sql, final_bound.view_of())?)
+    }
+    let quick: http.ClientTimeout = http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, total_ms: 5_000u64, idle_ms: 5_000u64 }
+    // A sort can keep the database busy for a long time before its first byte, and people can cancel.
+    let patient: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 3_600_000u64, total_ms: 0u64, idle_ms: 3_600_000u64 }
+    let stop: http.ClientRequest = database_request(up.control_url, "KILL QUERY WHERE query_id = '${up.query_id}' ASYNC", up.user, up.password, quick)?
+    let main: http.ClientRequest = database_request(up.url, up.sql, up.user, up.password, patient)?
+    if !registry.add(StreamEntry { key, owner: owner.clone(), query_id: query_id.clone(), stop }) {
+        return .Reply(http.Response.json(429u16, ErrorBody { code: "too_many_queries", message: "Too many queries are running. Wait for one to finish or cancel it." }))
+    }
+    .Pipe(main)
+}
+
+/// Applies sorts, filters and column conversions. Statements that cannot be described run as written.
+priv fn plan_stream(
+    pin: engine.ConnectionPin,
+    compiled: domain.CompiledSql,
+    bound: Vec<(str, str)>,
+    view: result_view.GridView,
+    view_columns: [domain.ColumnMeta],
+) -> (domain.CompiledSql, Vec<(str, str)>) needs { engine.ConnectionRouter } fails { Error } {
+    if pin.scope.engine == .Postgres {
+        return match result_view.prepare_query(.Postgres, compiled, bound.view_of(), view_columns, view) {
+            .Ok(p) => (p.compiled.clone(), p.bound.clone())
+            .Err(e) => fail .BadRequest("This query cannot be sorted or filtered: $e")
+        }
+    }
+    if result_view.is_wrappable_for(compiled.sql, .ClickHouse) {
+        if engine.ConnectionRouter.describe(pin, compiled, bound.view_of()) is .Some(columns) {
+            let transport: Vec<result_view.ColumnTransport> = [result_view.clickhouse_transport(c.data_type) for c in columns]
+            return match result_view.prepare_transport(.ClickHouse, compiled, bound.view_of(), columns.view_of(), view, transport.view_of(), true) {
+                .Ok(p) => (p.compiled.clone(), p.bound.clone())
+                .Err(e) => fail .BadRequest("This query cannot be sorted or filtered: $e")
+            }
+        }
+    }
+    if !view.is_empty() {
+        fail .BadRequest("This query cannot be sorted or filtered.")
+    }
+    (compiled.clone(), bound.clone())
+}
+
+/// For engines that return rows to the server first. The browser still receives Arrow.
+priv fn buffered_reply(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> http.Response needs { engine.ConnectionRouter } fails { Error } {
+    let res: domain.QueryResult = try {
+        engine.ConnectionRouter.execute_compiled(pin, compiled, bound)?
+    } catch {
+        e => fail map_engine_error(e)
+    }
+    let names: Vec<str> = []
+    for i in 0u64..res.columns.len() {
+        names.push(result_view.column_tag(i, res.columns[i]))
+    }
+    let raw: Vec<u8> = result_store.encode_rows(names, res.rows) catch {
+        _ => fail .Internal("could not encode the result")
+    }
+    http.Response.bytes(200u16, move raw).with_content_type(ARROW_CONTENT_TYPE)
+}
+
+/// Stops one of the caller's own queries.
+pub fn handle_cancel(
+    req: http.Request,
+    security: SecurityConfig,
+    registry: StreamRegistry,
+) -> http.Response needs { auth.AuthVerifier, http.Call } {
+    try {
+        check_host_header(req, security)?
+        check_control_origin(req, security)?
+        check_json_content_type(req)?
+        let owner: str = owner_of(extract_optional_principal(req)?)
+        let body: CancelBody = try {
+            std.json.decode_bytes<CancelBody>(req.body_bytes())?
+        } catch {
+            std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for cancel")
+        }
+        if registry.find(owner, database_query_id(owner, body.id)) is .Some(stop) {
+            let _found: bool = send_stop(stop)
+        }
+        // Also fine when the query has just finished.
+        http.Response.no_content()
+    } catch {
+        e => error_response(e)
+    }
+}
+
+/// Tells the database to stop a query. Returns whether it found one: a query that was only just sent may
+/// not have started yet, and one that finished is gone.
+pub fn send_stop(stop: http.ClientRequest) -> bool needs { http.Call } {
+    try {
+        let r: http.ClientResponse = http.Call.execute(stop)?
+        r.status == 200u16 && !r.body.is_empty()
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => false
+    }
+}

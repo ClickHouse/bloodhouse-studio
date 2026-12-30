@@ -136,6 +136,18 @@ pub enum ConnectionError {
     Engine(Error)
 }
 
+/// A query ready to be streamed straight from the database's HTTP interface. Holds credentials, so it
+/// must never be sent to a client or logged.
+pub struct UpstreamQuery {
+    pub url: str
+    pub sql: str
+    pub user: str
+    pub password: str
+    /// Where and how to stop it.
+    pub control_url: str
+    pub query_id: str
+}
+
 pub service ConnectionRouter {
     fn status() -> ConnectionStatus
     fn test_connection(target: SwitchTarget) -> ProbeReport fails { ConnectionError }
@@ -153,6 +165,11 @@ pub service ConnectionRouter {
     fn get_query(pin: ConnectionPin, name: str, version: Option<u64>) -> domain.SavedQuery fails { Error }
     fn list_queries(pin: ConnectionPin) -> Vec<domain.SavedQuery> fails { Error }
     fn execute_compiled(pin: ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { Error }
+
+    /// Columns of a query without running it. `.None` when it cannot be described.
+    fn describe(_pin: ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)]) -> Option<Vec<domain.ColumnMeta>> { .None }
+    /// Request that streams a query as Arrow. `.None` when this engine cannot stream.
+    fn upstream(_pin: ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)], _query_id: str, _plain_settings: bool) -> Option<UpstreamQuery> fails { Error } { .None }
 }
 
 /// Static single-engine adapter wrapping any `QueryEngine` layer as a fixed-epoch `ConnectionRouter`.

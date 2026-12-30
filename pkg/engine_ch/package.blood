@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "domain", source: .Path { path: "../domain" } }
         Dep { name: "engine", source: .Path { path: "../engine" } }
+        Dep { name: "result_view", source: .Path { path: "../result_view" } }
         Dep { name: "pqc", source: .Path { path: "../pqc" }, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "arrow", source: .Blood }

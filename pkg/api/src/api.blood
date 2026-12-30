@@ -7,6 +7,8 @@ priv const ROUTE_EXPLAIN_QUERY: u32 = 4u32
 priv const ROUTE_SCHEMA: u32 = 5u32
 priv const ROUTE_SCHEMA_ENGINE: u32 = 6u32
 priv const ROUTE_OPENAPI: u32 = 7u32
+pub const ROUTE_STREAM_QUERY: u32 = 40u32
+pub const ROUTE_CANCEL_QUERY: u32 = 41u32
 priv const ROUTE_AUTH_TOKEN: u32 = 8u32
 priv const ROUTE_EXEC_GET: u32 = 9u32
 priv const ROUTE_EXEC_POST: u32 = 10u32
@@ -821,16 +823,14 @@ priv fn validate_result_view_request(
     }
 }
 
-/// Ad-hoc execution with optional parameterized result filtering and sorting.
-pub fn execute_adhoc_query_view_pinned(
+/// Checks ad-hoc SQL and binds its parameters. Shared by every way of running it.
+pub fn prepare_adhoc_pinned(
     pin: engine.ConnectionPin,
     sql_text: str,
     params: [domain.ParamSpec],
     user_inputs: std.SecureMap<str, str>,
     principal: Option<domain.Principal>,
-    view: result_view.GridView,
-    view_columns: [domain.ColumnMeta],
-) -> domain.QueryResult needs { engine.ConnectionRouter } fails { Error } {
+) -> (domain.CompiledSql, Vec<(str, str)>) fails { Error } {
     reject_multi_statement_sql(sql_text)?
 
     let compiled: domain.CompiledSql = try {
@@ -857,6 +857,20 @@ pub fn execute_adhoc_query_view_pinned(
         }
         e => fail .Domain(e)
     }
+    (compiled, bound)
+}
+
+/// Ad-hoc execution with optional parameterized result filtering and sorting.
+pub fn execute_adhoc_query_view_pinned(
+    pin: engine.ConnectionPin,
+    sql_text: str,
+    params: [domain.ParamSpec],
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+    view: result_view.GridView,
+    view_columns: [domain.ColumnMeta],
+) -> domain.QueryResult needs { engine.ConnectionRouter } fails { Error } {
+    let (compiled, bound): (domain.CompiledSql, Vec<(str, str)>) = prepare_adhoc_pinned(pin, sql_text, params, user_inputs, principal)?
 
     if view.is_empty() {
         try {
@@ -874,17 +888,16 @@ pub fn execute_adhoc_query_view_pinned(
     }
 }
 
-/// Execute a signed Saved Query with optional parameterized result filtering/sorting.
-pub fn execute_saved_query_view_pinned(
+/// Loads a Saved Query, verifies its signature and access policy, and binds its parameters. Shared by
+/// every way of running it.
+pub fn prepare_saved_pinned(
     cache: VerifiedCache,
     pin: engine.ConnectionPin,
     name: str,
     version: Option<u64>,
     user_inputs: std.SecureMap<str, str>,
     principal: Option<domain.Principal>,
-    view: result_view.GridView,
-    view_columns: [domain.ColumnMeta],
-) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+) -> (domain.CompiledSql, Vec<(str, str)>) needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
     try {
         domain.validate_query_name(name)?
     } catch { e => fail .Domain(e) }
@@ -923,6 +936,21 @@ pub fn execute_saved_query_view_pinned(
         }
         e => fail .Domain(e)
     }
+    (compiled, bound)
+}
+
+/// Execute a signed Saved Query with optional parameterized result filtering/sorting.
+pub fn execute_saved_query_view_pinned(
+    cache: VerifiedCache,
+    pin: engine.ConnectionPin,
+    name: str,
+    version: Option<u64>,
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+    view: result_view.GridView,
+    view_columns: [domain.ColumnMeta],
+) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
+    let (compiled, bound): (domain.CompiledSql, Vec<(str, str)>) = prepare_saved_pinned(cache, pin, name, version, user_inputs, principal)?
     if view.is_empty() {
         try { engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())? } catch { e => fail map_engine_error(e) }
     } else {
@@ -1795,24 +1823,26 @@ pub layer Gateway(
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
-        b.add(.Get, "/api/v1/connection", ROUTE_CONNECTION_GET)?
-        b.add(.Post, "/api/v1/connection", ROUTE_CONNECTION_POST)?
-        b.add(.Post, "/api/v1/connection/test", ROUTE_CONNECTION_TEST)?
-        b.add(.Get, "/api/v1/services", ROUTE_SERVICES_LIST)?
-        b.add(.Post, "/api/v1/services", ROUTE_SERVICES_CREATE)?
-        b.add(.Delete, "/api/v1/services/{id}", ROUTE_SERVICES_DELETE)?
-        b.add(.Get, "/api/v1/queries", ROUTE_LIST_QUERIES)?
-        b.add(.Post, "/api/v1/queries", ROUTE_SAVE_QUERY)?
-        b.add(.Post, "/api/v1/queries/explain", ROUTE_EXPLAIN_QUERY)?
-        b.add(.Post, "/api/v1/queries/execute", ROUTE_EXECUTE_ADHOC)?
-        b.add(.Get, "/api/v1/schema", ROUTE_SCHEMA)?
-        b.add(.Get, "/api/v1/schema/{engine}", ROUTE_SCHEMA_ENGINE)?
-        b.add(.Get, "/api/v1/openapi.json", ROUTE_OPENAPI)?
-        b.add(.Post, "/api/v1/auth/token", ROUTE_AUTH_TOKEN)?
-        b.add(.Get, "/q/{engine}/{name}", ROUTE_EXEC_GET)?
-        b.add(.Post, "/q/{engine}/{name}", ROUTE_EXEC_POST)?
-        b.add(.Get, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_GET)?
-        b.add(.Post, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_POST)?
+        b.add_with_plan(.Get, "/api/v1/connection", ROUTE_CONNECTION_GET, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/connection", ROUTE_CONNECTION_POST, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/connection/test", ROUTE_CONNECTION_TEST, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/services", ROUTE_SERVICES_LIST, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/services", ROUTE_SERVICES_CREATE, .Worker {})?
+        b.add_with_plan(.Delete, "/api/v1/services/{id}", ROUTE_SERVICES_DELETE, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/queries", ROUTE_LIST_QUERIES, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/queries", ROUTE_SAVE_QUERY, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/queries/explain", ROUTE_EXPLAIN_QUERY, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/queries/execute", ROUTE_EXECUTE_ADHOC, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/queries/stream", ROUTE_STREAM_QUERY, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/queries/cancel", ROUTE_CANCEL_QUERY, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/schema", ROUTE_SCHEMA, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/schema/{engine}", ROUTE_SCHEMA_ENGINE, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/openapi.json", ROUTE_OPENAPI, .Worker {})?
+        b.add_with_plan(.Post, "/api/v1/auth/token", ROUTE_AUTH_TOKEN, .Worker {})?
+        b.add_with_plan(.Get, "/q/{engine}/{name}", ROUTE_EXEC_GET, .Worker {})?
+        b.add_with_plan(.Post, "/q/{engine}/{name}", ROUTE_EXEC_POST, .Worker {})?
+        b.add_with_plan(.Get, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_GET, .Worker {})?
+        b.add_with_plan(.Post, "/q/{engine}/{name}/v/{version}", ROUTE_EXEC_VER_POST, .Worker {})?
         if studio_dir is .Some(_) {
             b.add(.Get, "/", ROUTE_STATIC_ROOT)?
             b.add(.Get, "/*asset", ROUTE_STATIC_ASSET)?
@@ -1860,6 +1890,8 @@ pub layer Gateway(
             ROUTE_SAVE_QUERY => handle_save_query(cache, req, security)
             ROUTE_EXPLAIN_QUERY => handle_explain(req, security)
             ROUTE_EXECUTE_ADHOC => handle_execute_adhoc(cache, req, security)
+            // Streaming needs a server that can pipe responses. See `handle_stream`.
+            ROUTE_STREAM_QUERY | ROUTE_CANCEL_QUERY => http.Response.json(501u16, ErrorBody { code: "not_supported", message: "this server cannot stream results" })
             ROUTE_SCHEMA => handle_schema(.None)
             ROUTE_SCHEMA_ENGINE => handle_schema(req.param(0))
             ROUTE_OPENAPI => {

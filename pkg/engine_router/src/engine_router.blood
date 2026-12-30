@@ -1247,6 +1247,20 @@ priv fn dispatch_execute_compiled(
     }
 }
 
+/// Settings of the pinned connection when it is ClickHouse.
+priv fn pinned_clickhouse(m: RuntimeConnectionManager, pin: engine.ConnectionPin) -> Option<engine_ch.Config> needs { std.sys.Net, std.sys.Poll } {
+    let backend: Shared<LiveBackend> = resolve_pinned_backend(m, pin) catch {
+        engine.Error.Domain(_) | engine.Error.ConnectionFailed(_) | engine.Error.QueryFailed(_) | engine.Error.BootstrapFailed(_) | engine.Error.SignatureError(_) => return .None
+    }
+    defer release_backend(move backend)
+    Shared.with(backend) { live =>
+        match live {
+            .ClickHouse(ch) => .Some(ch.config.clone())
+            .Postgres(_) | .Memory(_) => Option<engine_ch.Config>.None
+        }
+    }
+}
+
 pub layer DynamicRouter(
     move manager: RuntimeConnectionManager,
 ): engine.ConnectionRouter needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -1336,5 +1350,19 @@ pub layer DynamicRouter(
             dispatch_execute_compiled(live, manager.keys, compiled, bound)
         }
         res?
+    }
+
+    fn describe(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> Option<Vec<domain.ColumnMeta>> {
+        let .Some(cfg) = pinned_clickhouse(manager, pin) else {
+            return .None
+        }
+        engine_ch.describe(cfg, compiled, bound)
+    }
+
+    fn upstream(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
+        let .Some(cfg) = pinned_clickhouse(manager, pin) else {
+            return .None
+        }
+        .Some(engine_ch.upstream(cfg, compiled, bound, query_id, plain_settings))
     }
 }

@@ -244,3 +244,81 @@ pub fn cell_bytes(batch: arrow.RecordBatch, row: u64, col: u64) -> Option<Vec<u8
         _ => .None
     }
 }
+
+/// Encodes rows already in memory as a compressed Arrow stream, one name per column. Columns holding a
+/// single kind of value keep it; anything else is sent as text.
+pub fn encode_rows(names: Vec<str>, rows: Vec<Vec<domain.CellValue>>) -> Vec<u8> fails { ArrowError } {
+    let fields: Vec<arrow.Field> = []
+    let arrays: Vec<arrow.Array> = []
+    try {
+        for ci in 0u64..names.len() {
+            let (dt, arr): (arrow.DataType, arrow.Array) = encode_column(rows, ci)?
+            fields.push(arrow.Field.new(names[ci], move dt, true))
+            arrays.push(move arr)
+        }
+        let schema: arrow.Schema = arrow.Schema.new(move fields)
+        let batches: Vec<arrow.RecordBatch> = [arrow.RecordBatch.with_row_count(schema.clone(), move arrays, rows.len())?]
+        std.bytes.Bytes.into_vec(arrow.write_stream_with(schema, batches.view_of(), arrow.IpcWriteOptions { compression: .Zstd })?)
+    } catch {
+        e => fail corrupt(e)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ValueKind {
+    Unknown
+    Int
+    Float
+    Bool
+    Text
+}
+
+priv fn encode_column(rows: Vec<Vec<domain.CellValue>>, ci: u64) -> (arrow.DataType, arrow.Array) fails { arrow.Error } {
+    let kind: ValueKind = .Unknown
+    for row in rows {
+        let here: ValueKind = if ci >= row.len() { .Unknown } else { match row[ci] {
+            .Null => .Unknown
+            .Int64(_) => .Int
+            .Float64(_) => .Float
+            .Bool(_) => .Bool
+            .Text(_) | .Blob(_) => .Text
+        } }
+        if here == .Unknown {
+            continue
+        }
+        kind = if kind == .Unknown || kind == here { here } else { .Text }
+    }
+    if kind == .Int {
+        let out: arrow.Int64Builder = arrow.Int64Builder.new()
+        for row in rows {
+            if ci < row.len() && row[ci] is .Int64(n) { out.append(n) } else { out.append_null() }
+        }
+        return (arrow.DataType.Int64, out.finish())
+    }
+    if kind == .Float {
+        let out: arrow.Float64Builder = arrow.Float64Builder.new()
+        for row in rows {
+            if ci < row.len() && row[ci] is .Float64(n) { out.append(n) } else { out.append_null() }
+        }
+        return (arrow.DataType.Float64, out.finish())
+    }
+    if kind == .Bool {
+        let out: arrow.BooleanBuilder = arrow.BooleanBuilder.new()
+        for row in rows {
+            if ci < row.len() && row[ci] is .Bool(b) { out.append(b) } else { out.append_null() }
+        }
+        return (arrow.DataType.Boolean, out.finish())
+    }
+    let texts: Vec<Option<str>> = Vec.with_capacity(rows.len())
+    for row in rows {
+        texts.push(if ci >= row.len() { .None } else { match row[ci] {
+            .Null => .None
+            .Text(t) => .Some(t.clone())
+            .Int64(n) => .Some("$n")
+            .Float64(f) => .Some("$f")
+            .Bool(b) => .Some(if b { "true" } else { "false" })
+            .Blob(b) => .Some(b.preview.clone())
+        } })
+    }
+    (arrow.DataType.Utf8, arrow.Array.from_str_options(texts)?)
+}

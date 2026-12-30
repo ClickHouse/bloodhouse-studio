@@ -74,6 +74,10 @@ pub fn AuthKeys.public_key(keys: AuthKeys) -> pqc.DsaPublicKey {
     keys.keys.active_public_key()
 }
 
+pub fn AuthKeys.share(keys: AuthKeys) -> AuthKeys {
+    AuthKeys { keys: keys.keys.share() }
+}
+
 pub fn AuthKeys.wipe(move keys: AuthKeys) {
     let AuthKeys { keys: shared } = keys
     pqc.SharedDsaKeys.release(move shared)
@@ -133,16 +137,32 @@ priv fn init_oidc_sip_key(cfg: OidcConfig, keys: AuthKeys) -> std.crypto.SipKey 
     )
 }
 
-priv fn jwks_cache_lock_new(sip_key: std.crypto.SipKey) -> std.sync.Mutex<JwksCache> {
-    std.sync.Mutex.new(JwksCache {
-        loaded: false,
-        fetched_at_ms: 0,
-        keys: std.SecureMap.with_key(sip_key),
-    })
+/// Identity provider signing keys, shared by every `AuthVerifier.Oidc` built from it. Release each
+/// handle with `SharedJwks.release`.
+pub struct SharedJwks {
+    priv cache: std.sync.Shared<std.sync.Mutex<JwksCache>>
+    priv sip_key: std.crypto.SipKey
 }
 
-priv fn jwks_cache_drop(move cache: std.sync.Mutex<JwksCache>) {
-    let _ = std.sync.Mutex.into_inner(move cache)
+pub fn SharedJwks.new(cfg: OidcConfig, keys: AuthKeys) -> SharedJwks needs { std.sys.Clock } {
+    let sip_key: std.crypto.SipKey = init_oidc_sip_key(cfg, keys)
+    SharedJwks {
+        cache: std.sync.Shared.new_mutex(JwksCache {
+            loaded: false,
+            fetched_at_ms: 0,
+            keys: std.SecureMap.with_key(sip_key),
+        })
+        sip_key
+    }
+}
+
+pub fn SharedJwks.share(j: SharedJwks) -> SharedJwks {
+    SharedJwks { cache: j.cache.share(), sip_key: j.sip_key }
+}
+
+pub fn SharedJwks.release(move j: SharedJwks) {
+    let SharedJwks { cache, sip_key: _ } = j
+    std.sync.Shared.release_mutex(move cache)
 }
 
 priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
@@ -744,13 +764,13 @@ priv fn cache_is_fresh(cache: JwksCache, now_ms: i64, ttl_ms: i64) -> bool {
 }
 
 priv fn lookup_jwk(
-    cache_lock: view std.sync.Mutex<JwksCache>,
+    jwks: SharedJwks,
     cfg: OidcConfig,
     sip_key: std.crypto.SipKey,
     kid: str,
     now_ms: i64,
 ) -> JwkEntry needs { http.Call } fails { Error } {
-    let cached: Option<JwkEntry> = std.sync.Mutex.with(cache_lock) { mut cache =>
+    let cached: Option<JwkEntry> = std.sync.Shared.with_mutex(jwks.cache) { mut cache =>
         if cache_is_fresh(cache, now_ms, cfg.jwks_ttl_ms) {
             cache.keys.get_cloned_str(kid)
         } else {
@@ -762,7 +782,7 @@ priv fn lookup_jwk(
     }
 
     let fresh_keys: std.SecureMap<str, JwkEntry> = fetch_jwks_map(cfg, sip_key)?
-    let found: Option<JwkEntry> = std.sync.Mutex.with(cache_lock) { mut cache =>
+    let found: Option<JwkEntry> = std.sync.Shared.with_mutex(jwks.cache) { mut cache =>
         cache.keys = move fresh_keys
         cache.loaded = true
         cache.fetched_at_ms = now_ms
@@ -924,104 +944,130 @@ priv fn verify_cap_with_keys(
     claims
 }
 
-pub layer AuthVerifier.Oidc(config: OidcConfig, move keys: AuthKeys): AuthVerifier needs { http.Call, std.sys.Clock, pqc.PqcCrypto } {
-    let sip_key: std.crypto.SipKey = init_oidc_sip_key(config, keys)
-    let cache_lock: std.sync.Mutex<JwksCache> = jwks_cache_lock_new(sip_key)
-    defer AuthKeys.wipe(move keys)
-    defer jwks_cache_drop(move cache_lock)
+priv fn oidc_verify_bearer(token: str, config: OidcConfig, keys: AuthKeys, jwks: SharedJwks) -> domain.Principal needs { http.Call, std.sys.Clock, pqc.PqcCrypto } fails { Error } {
+    let sip_key: std.crypto.SipKey = jwks.sip_key
+    let segs: RawJwtSegments = split_jwt_segments(token)?
+    let header: ParsedHeader = parse_jwt_header(segs.header_b64, sip_key)?
 
-    fn verify_bearer(token: str) -> domain.Principal fails { Error } {
-        let segs: RawJwtSegments = split_jwt_segments(token)?
-        let header: ParsedHeader = parse_jwt_header(segs.header_b64, sip_key)?
-
-        if header.typ is .Some(typ) {
-            if typ == CAP_TOKEN_TYP {
-                let now_ms: i64 = wall_now_ms()
-                let claims: CapabilityClaims = verify_cap_with_keys(token, config, keys, sip_key, now_ms)?
-                return domain.Principal {
-                    sub: claims.sub,
-                    org: claims.org,
-                    roles: claims.roles,
-                }
+    if header.typ is .Some(typ) {
+        if typ == CAP_TOKEN_TYP {
+            let now_ms: i64 = wall_now_ms()
+            let claims: CapabilityClaims = verify_cap_with_keys(token, config, keys, sip_key, now_ms)?
+            return domain.Principal {
+                sub: claims.sub,
+                org: claims.org,
+                roles: claims.roles,
             }
         }
+    }
 
-        if !alg_is_allowed(config.allowed_algs, header.alg) {
+    if !alg_is_allowed(config.allowed_algs, header.alg) {
+        fail .UnsupportedAlg(header.alg)
+    }
+    let jws_alg: pqc.JwsAlg = parse_jws_alg(header.alg)?
+    if segs.sig_b64.is_empty() {
+        fail .InvalidToken("empty jwt signature")
+    }
+    let .Some(kid) = header.kid else {
+        fail .InvalidToken("missing kid in jwt header")
+    }
+    if kid.is_empty() {
+        fail .InvalidToken("empty kid in jwt header")
+    }
+
+    let now_ms: i64 = wall_now_ms()
+    let jwk: JwkEntry = lookup_jwk(jwks, config, sip_key, kid, now_ms)?
+    if !jwk.alg.is_empty() && jwk.alg != header.alg {
+        let compatible_ed: bool = (jwk.alg == "EdDSA" && header.alg == "Ed25519")
+            || (jwk.alg == "Ed25519" && header.alg == "EdDSA")
+        if !compatible_ed {
             fail .UnsupportedAlg(header.alg)
         }
-        let jws_alg: pqc.JwsAlg = parse_jws_alg(header.alg)?
-        if segs.sig_b64.is_empty() {
-            fail .InvalidToken("empty jwt signature")
-        }
-        let .Some(kid) = header.kid else {
-            fail .InvalidToken("missing kid in jwt header")
-        }
-        if kid.is_empty() {
-            fail .InvalidToken("empty kid in jwt header")
-        }
+    }
 
-        let now_ms: i64 = wall_now_ms()
-        let jwk: JwkEntry = lookup_jwk(cache_lock, config, sip_key, kid, now_ms)?
-        if !jwk.alg.is_empty() && jwk.alg != header.alg {
-            let compatible_ed: bool = (jwk.alg == "EdDSA" && header.alg == "Ed25519")
-                || (jwk.alg == "Ed25519" && header.alg == "EdDSA")
-            if !compatible_ed {
-                fail .UnsupportedAlg(header.alg)
-            }
-        }
+    let sig_bytes: Vec<u8> = b64url_decode_strict(segs.sig_b64)?
+    try { pqc.PqcCrypto.verify_jws_pem(jws_alg, jwk.pem_pub, segs.signing_input, sig_bytes)? } catch {
+        pqc.Error.SignatureInvalid => fail .SignatureInvalid
+        e => fail .Pqc(e)
+    }
 
-        let sig_bytes: Vec<u8> = b64url_decode_strict(segs.sig_b64)?
-        try { pqc.PqcCrypto.verify_jws_pem(jws_alg, jwk.pem_pub, segs.signing_input, sig_bytes)? } catch {
-            pqc.Error.SignatureInvalid => fail .SignatureInvalid
-            e => fail .Pqc(e)
-        }
+    let payload_bytes: Vec<u8> = b64url_decode_strict(segs.payload_b64)?
+    validate_oidc_claims(payload_bytes, config, sip_key, now_ms)?
+}
 
-        let payload_bytes: Vec<u8> = b64url_decode_strict(segs.payload_b64)?
-        validate_oidc_claims(payload_bytes, config, sip_key, now_ms)?
+priv fn oidc_mint_token(principal: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64, config: OidcConfig, keys: AuthKeys) -> str needs { std.sys.Clock, pqc.PqcCrypto } fails { Error } {
+    if principal.sub.is_empty() {
+        fail .InvalidToken("empty principal sub")
+    }
+    if ttl_ms <= 0 {
+        fail .InvalidToken("ttl_ms must be positive")
+    }
+    let now_ms: i64 = wall_now_ms()
+    if now_ms > std.i64.MAX - ttl_ms {
+        fail .InvalidToken("ttl_ms overflow")
+    }
+    let claims: CapabilityClaims = CapabilityClaims {
+        sub: principal.sub.clone(),
+        org: principal.org.clone(),
+        roles: principal.roles.clone(),
+        allowed_queries: allowed_queries.clone(),
+        iat_ms: now_ms,
+        exp_ms: now_ms + ttl_ms,
+        iss: config.cap_issuer.clone(),
+    }
+    let pk: pqc.DsaPublicKey = keys.public_key()
+    let hdr: CapHeader = CapHeader {
+        alg: pk.level.dsa_alg_name(),
+        typ: CAP_TOKEN_TYP,
+        kid: pk.key_id.clone(),
+    }
+    let header_b64: str = b64url_encode(std.json.encode(hdr))
+    let payload_b64: str = b64url_encode(std.json.encode(claims))
+    let signing_input: str = "$header_b64.$payload_b64"
+    let qsig: domain.QuerySignature = try { keys.keys.sign_bytes(signing_input)? } catch {
+        e => fail .Pqc(e)
+    }
+    let sig_bytes: Vec<u8> = try { pqc.hex_decode(qsig.sig_hex)? } catch {
+        e => fail .Pqc(e)
+    }
+    let sig_b64: str = b64url_encode(sig_bytes)
+    "$signing_input.$sig_b64"
+}
+
+pub layer AuthVerifier.Oidc(config: OidcConfig, move keys: AuthKeys): AuthVerifier needs { http.Call, std.sys.Clock, pqc.PqcCrypto } {
+    let jwks: SharedJwks = SharedJwks.new(config, keys)
+    defer AuthKeys.wipe(move keys)
+    defer SharedJwks.release(move jwks)
+
+    fn verify_bearer(token: str) -> domain.Principal fails { Error } {
+        oidc_verify_bearer(token, config, keys, jwks)?
     }
 
     fn mint_capability_token(principal: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64) -> str fails { Error } {
-        if principal.sub.is_empty() {
-            fail .InvalidToken("empty principal sub")
-        }
-        if ttl_ms <= 0 {
-            fail .InvalidToken("ttl_ms must be positive")
-        }
-        let now_ms: i64 = wall_now_ms()
-        if now_ms > std.i64.MAX - ttl_ms {
-            fail .InvalidToken("ttl_ms overflow")
-        }
-        let claims: CapabilityClaims = CapabilityClaims {
-            sub: principal.sub.clone(),
-            org: principal.org.clone(),
-            roles: principal.roles.clone(),
-            allowed_queries: allowed_queries.clone(),
-            iat_ms: now_ms,
-            exp_ms: now_ms + ttl_ms,
-            iss: config.cap_issuer.clone(),
-        }
-        let pk: pqc.DsaPublicKey = keys.public_key()
-        let hdr: CapHeader = CapHeader {
-            alg: pk.level.dsa_alg_name(),
-            typ: CAP_TOKEN_TYP,
-            kid: pk.key_id.clone(),
-        }
-        let header_b64: str = b64url_encode(std.json.encode(hdr))
-        let payload_b64: str = b64url_encode(std.json.encode(claims))
-        let signing_input: str = "$header_b64.$payload_b64"
-        let qsig: domain.QuerySignature = try { keys.keys.sign_bytes(signing_input)? } catch {
-            e => fail .Pqc(e)
-        }
-        let sig_bytes: Vec<u8> = try { pqc.hex_decode(qsig.sig_hex)? } catch {
-            e => fail .Pqc(e)
-        }
-        let sig_b64: str = b64url_encode(sig_bytes)
-        "$signing_input.$sig_b64"
+        oidc_mint_token(principal, allowed_queries, ttl_ms, config, keys)?
     }
 
     fn verify_capability_token(token: str) -> CapabilityClaims fails { Error } {
-        let now_ms: i64 = wall_now_ms()
-        verify_cap_with_keys(token, config, keys, sip_key, now_ms)?
+        verify_cap_with_keys(token, config, keys, jwks.sip_key, wall_now_ms())?
+    }
+}
+
+/// Like `AuthVerifier.Oidc`, for servers that build a verifier per request: provider keys are fetched
+/// once and shared through `jwks`.
+pub layer AuthVerifier.OidcShared(config: OidcConfig, move keys: AuthKeys, move jwks: SharedJwks): AuthVerifier needs { http.Call, std.sys.Clock, pqc.PqcCrypto } {
+    defer AuthKeys.wipe(move keys)
+    defer SharedJwks.release(move jwks)
+
+    fn verify_bearer(token: str) -> domain.Principal fails { Error } {
+        oidc_verify_bearer(token, config, keys, jwks)?
+    }
+
+    fn mint_capability_token(principal: domain.Principal, allowed_queries: Vec<str>, ttl_ms: i64) -> str fails { Error } {
+        oidc_mint_token(principal, allowed_queries, ttl_ms, config, keys)?
+    }
+
+    fn verify_capability_token(token: str) -> CapabilityClaims fails { Error } {
+        verify_cap_with_keys(token, config, keys, jwks.sip_key, wall_now_ms())?
     }
 }
 

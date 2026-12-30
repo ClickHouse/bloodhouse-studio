@@ -1,0 +1,46 @@
+namespace engine_ch
+
+@derive(std.Json)
+priv struct DescribeRow {
+    name: str
+    r#type: str
+}
+
+/// Column names and types of a query, without running it. `.None` when it cannot be described, in which
+/// case running it reports the real error.
+pub fn describe(cfg: Config, compiled: domain.CompiledSql, bound: [(str, str)]) -> Option<Vec<domain.ColumnMeta>> needs { http.Call } {
+    let body: str = result_view.subquery_body(compiled.sql, .ClickHouse)
+    let raw: Vec<u8> = post_sql(cfg, "DESCRIBE TABLE ($body\n)", "JSONEachRow", bound) catch {
+        engine.Error.Domain(_) | engine.Error.ConnectionFailed(_) | engine.Error.QueryFailed(_) | engine.Error.BootstrapFailed(_) | engine.Error.SignatureError(_) => return .None
+    }
+    let out: Vec<domain.ColumnMeta> = []
+    for line in std.text.from_utf8_lossy(raw.view_of()).lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let row: DescribeRow = std.json.decode<DescribeRow>(line) catch {
+            std.json.Bad { .. } => return .None
+        }
+        out.push(domain.ColumnMeta { name: row.name, data_type: row.r#type.clone(), nullable: row.r#type.contains("Nullable(") })
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Request that streams `compiled` as zstd-compressed Arrow. `plain_settings` leaves out settings that
+/// read-only users may not change.
+pub fn upstream(cfg: Config, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool) -> engine.UpstreamQuery {
+    let url: str = build_query_url(cfg, "ArrowStream", bound)
+    url.push("&query_id=")
+    std.url.encode_component(mut url, query_id)
+    if !plain_settings {
+        url.push("&output_format_arrow_compression_method=zstd&output_format_arrow_string_as_string=0")
+    }
+    engine.UpstreamQuery {
+        url
+        sql: compiled.sql.clone()
+        user: cfg.user.clone()
+        password: cfg.password.clone()
+        control_url: build_query_url(cfg, "", [])
+        query_id: query_id.clone()
+    }
+}

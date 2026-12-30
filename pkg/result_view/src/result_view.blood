@@ -221,6 +221,8 @@ struct SqlScan {
     semicolon_at: u64 = 0u64
     multiple_statements: bool = false
     has_forbidden: bool = false
+    has_settings: bool = false
+    has_format: bool = false
     has_limit: bool = false
     has_top_level_limit: bool = false
     top_level_limit_at: u64 = 0u64
@@ -562,7 +564,15 @@ priv fn scan_sql(sql: str, engine: domain.EngineKind) -> SqlScan {
                 if hard_forbidden_word(w) {
                     st.has_forbidden = true
                 } else if contextual_keyword(w) && !context_allows_identifier(prev_word, prev_byte) {
-                    st.has_forbidden = true
+                    if w == "settings" && engine == .ClickHouse {
+                        // ClickHouse accepts a trailing SETTINGS clause inside a subquery.
+                        st.has_settings = true
+                    } else {
+                        st.has_forbidden = true
+                    }
+                    if w == "format" {
+                        st.has_format = true
+                    }
                 }
                 if w == "limit" {
                     st.has_limit = true
@@ -1000,6 +1010,41 @@ pub fn is_wrappable_for(sql: str, engine: domain.EngineKind) -> bool {
     is_wrappable_sql_for(sql, engine)
 }
 
+/// Whether a statement chooses its own output format, which would replace the one a client decodes.
+pub fn has_format_clause(sql: str, engine: domain.EngineKind) -> bool {
+    scan_sql(sql, engine).has_format
+}
+
+priv const COLUMN_TAG: str = "bhs:"
+
+/// Column alias carrying the original type and name, so they travel inside the result stream.
+pub fn column_tag(index: u64, col: domain.ColumnMeta) -> str {
+    "$COLUMN_TAG$index:${col.data_type.len()}:${col.data_type}${col.name}"
+}
+
+/// Reads an alias made by `column_tag`. `.None` for any other column name.
+pub fn parse_column_tag(alias: str) -> Option<domain.ColumnMeta> {
+    if !alias.starts_with(COLUMN_TAG) {
+        return .None
+    }
+    let index_end: u64 = alias.find_from(":", COLUMN_TAG.len()) catch {
+        NotFound { .. } => return .None
+    }
+    let len_end: u64 = alias.find_from(":", index_end + 1u64) catch {
+        NotFound { .. } => return .None
+    }
+    let type_len: u64 = std.num.parse_u64(alias[index_end + 1u64..len_end]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let name_at: u64 = len_end + 1u64 + type_len
+    if name_at > alias.len() || !alias.is_char_boundary(name_at) {
+        return .None
+    }
+    let data_type: str = alias[len_end + 1u64..name_at].clone()
+    let nullable: bool = data_type.contains("Nullable(")
+    .Some(domain.ColumnMeta { name: alias[name_at..].clone(), data_type, nullable })
+}
+
 /// The statement alone, ready to sit inside parentheses.
 pub fn subquery_body(sql: str, engine: domain.EngineKind) -> str {
     wrapper_sql_body(sql, engine)
@@ -1017,7 +1062,8 @@ pub fn prepare_query(
 }
 
 /// Like `prepare_query`, but also applies one `ColumnTransport` per column. Output columns are then
-/// named by position (`_o0`, `_o1`, ...), because names may repeat. An empty `transport` keeps names.
+/// named by position (`_o0`, `_o1`, ...), because names may repeat, or by `column_tag` when `tagged`.
+/// An empty `transport` keeps names.
 pub fn prepare_transport(
     engine: domain.EngineKind,
     compiled: domain.CompiledSql,
@@ -1025,6 +1071,7 @@ pub fn prepare_transport(
     columns: [domain.ColumnMeta],
     view: GridView,
     transport: [ColumnTransport],
+    tagged: bool = false,
 ) -> Result<PreparedView, ViewError> {
     if compiled.sql.trim().is_empty() {
         return .Err(.EmptyQuery)
@@ -1043,7 +1090,7 @@ pub fn prepare_transport(
     } else {
         false
     }
-    if view.is_empty() && !converts {
+    if view.is_empty() && !converts && !tagged {
         return .Ok(PreparedView {
             compiled: compiled.clone()
             bound: clone_bound(bound)
@@ -1071,11 +1118,12 @@ pub fn prepare_transport(
         if ci > 0u64 { out_sql.push(", ") }
         if positional {
             out_sql.push(match transport[ci] {
-                .Native => "\"_bb\".\"_c$ci\" AS \"_o$ci\""
-                .Text => "toString(\"_bb\".\"_c$ci\") AS \"_o$ci\""
-                .Placeholder => "'$PLACEHOLDER_TEXT' AS \"_o$ci\""
-                .Null => "CAST(NULL AS Nullable(String)) AS \"_o$ci\""
+                .Native => "\"_bb\".\"_c$ci\" AS "
+                .Text => "toString(\"_bb\".\"_c$ci\") AS "
+                .Placeholder => "'$PLACEHOLDER_TEXT' AS "
+                .Null => "CAST(NULL AS Nullable(String)) AS "
             })
+            out_sql.push(quote_ident(if tagged { column_tag(ci, columns[ci]) } else { "_o$ci" }, engine))
             continue
         }
         out_sql.push("\"_bb\".\"_c$ci\" AS ")

@@ -790,48 +790,100 @@ priv fn run_mcp_stdio(
     0u8
 }
 
+priv fn bind_server(port: u16) -> Option<http.BoundServer> needs { std.sys.Net, std.sys.Stdio } {
+    let (bound, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, drain_ms: 2_000 }) catch {
+        e => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio failed to listen on 127.0.0.1:$port: $e")
+            return .None
+        }
+    }
+    handle.release()
+    .Some(move bound)
+}
+
+/// Queries, saves and schema reads that can run at once. Streams only hold a worker while they start.
+priv const REQUEST_WORKERS: u64 = 12u64
+priv const MAX_WAITING_REQUESTS: u64 = 256u64
+priv const MAX_WORKER_REPLY_BYTES: u64 = 134_217_728u64
+priv const MAX_OPEN_STREAMS: u64 = 256u64
+
 priv fn serve_http_with_auth(
-    listener: std.os.Fd,
+    move bound: http.BoundServer,
     signals: std.sys.SignalWatcher,
-    opts: http.ServeOptions,
-    cache: api.VerifiedCache,
-    security: api.SecurityConfig,
-    studio_dir: Option<str>,
-) -> u8 needs { engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
-    provide { api.Gateway(cache.share(), security.clone(), studio_dir) } {
-        provide { mcp_srv.McpHttp(cache.share(), security) } {
-            try {
-                http.serve_on_signals(listener, signals, opts) { _now => .Continue }?
-            } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio server I/O error")
-                    return 1u8
-                }
-                http.RouteConflict.Duplicate { path, .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route: $path")
-                    return 1u8
-                }
-                http.RouteConflict.InvalidPattern { path, reason, .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio invalid route $path: $reason")
-                    return 1u8
-                }
-                http.RouteConflict.DuplicateRouteId { id } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route id: $id")
-                    return 1u8
-                }
-                http.RouteConflict.AmbiguousParam { first_path, .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route param: $first_path")
-                    return 1u8
-                }
-                http.RouteConflict.AmbiguousAffix { first_path, .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route affix: $first_path")
-                    return 1u8
-                }
-                http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                    std.sys.Stdio.eprintln("Bloodhouse Studio route backtrack limit exceeded")
-                    return 1u8
+    cfg: ServerConfig,
+    ctx: RequestContext,
+) -> u8 needs { http.Client, http.HostLookup, engine.ConnectionRouter, pqc.PqcCrypto, auth.AuthVerifier, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } {
+    let abandoned: std.sync.Channel<http.ClientRequest> = std.sync.Channel.unbounded<http.ClientRequest>()
+    defer abandoned.release()
+    let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_WAITING_REQUESTS }
+        workers: std.num.min(REQUEST_WORKERS, http.WorkerPool.max_workers())
+        max_response_bytes: MAX_WORKER_REPLY_BYTES
+    }) catch {
+        http.WorkerLimitExceeded { .. } => {
+            http.BoundServer.close(move bound)
+            std.sys.Stdio.eprintln("Bloodhouse Studio could not start its request workers")
+            return 1u8
+        }
+    }
+    defer pool.release()
+    let pipe: http.PipeConfig = http.PipeConfig { client: http_client_reactor_config(cfg), max_in_flight: MAX_OPEN_STREAMS }
+    let code: u8 = 0u8
+    provide { http.SseHub.None, StudioWorker(ctx.share()) } {
+        scope {
+            let workers = fork { pool.run() }
+            let stopper = fork { stop_abandoned(abandoned) }
+            provide {
+                http.WorkerLane.FromPool(pool),
+                http.PipeLane.Live(pipe),
+                api.Gateway(ctx.cache.share(), ctx.security.clone(), ctx.studio_dir.clone()),
+            } {
+                provide { mcp_srv.McpHttp(ctx.cache.share(), ctx.security.clone()) } {
+                    provide { StudioExchange(ctx.registry.share(), Abandoned.new(abandoned)), http.Ticker.None } {
+                        code = serve_exchange(move bound, signals)
+                    }
                 }
             }
+            pool.close()
+            abandoned.close()
+            std.tasks.Task.join_ok(move workers)
+            std.tasks.Task.join_ok(move stopper)
+        }
+    }
+    code
+}
+
+priv fn serve_exchange(move bound: http.BoundServer, signals: std.sys.SignalWatcher) -> u8 needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    try {
+        bound.run_on_signals(signals)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio server I/O error")
+            return 1u8
+        }
+        http.RouteConflict.Duplicate { path, .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route: $path")
+            return 1u8
+        }
+        http.RouteConflict.InvalidPattern { path, reason, .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio invalid route $path: $reason")
+            return 1u8
+        }
+        http.RouteConflict.DuplicateRouteId { id } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route id: $id")
+            return 1u8
+        }
+        http.RouteConflict.AmbiguousParam { first_path, .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route param: $first_path")
+            return 1u8
+        }
+        http.RouteConflict.AmbiguousAffix { first_path, .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route affix: $first_path")
+            return 1u8
+        }
+        http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            std.sys.Stdio.eprintln("Bloodhouse Studio route backtrack limit exceeded")
+            return 1u8
         }
     }
     0u8
@@ -839,7 +891,7 @@ priv fn serve_http_with_auth(
 
 priv fn run_http_server(
     cfg: ServerConfig,
-) -> u8 needs { http.Call, pqc.PqcCrypto, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
+) -> u8 needs { http.Client, http.Call, http.HostLookup, pqc.PqcCrypto, std.tasks.Tasks, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.TlsRoots } {
     let (auth_mode, require_admin_for_switch): (AuthMode, bool) = match resolve_auth_mode(cfg) {
         .Ok(v) => v
         .Err(msg) => {
@@ -913,6 +965,8 @@ priv fn run_http_server(
     }
     let initial_status: engine.ConnectionStatus = manager.status()
 
+    let for_workers: engine_router.RuntimeConnectionManager = manager.share()
+    defer engine_router.RuntimeConnectionManager.release(move for_workers)
     provide { engine_router.DynamicRouter(move manager) } {
         if initial_status.mode == .Memory {
             try {
@@ -922,25 +976,6 @@ priv fn run_http_server(
                     std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (seed): $e")
                     return 1u8
                 }
-            }
-        }
-
-        let listener: std.os.Fd = try {
-            http.listen_on(http.LOOPBACK, cfg.port)?
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("Bloodhouse Studio failed to listen on 127.0.0.1:${cfg.port}: $e")
-                return 1u8
-            }
-        }
-        defer std.sys.Net.close_quiet(move listener)
-
-        try {
-            std.sys.Net.set_nonblocking(listener, true)?
-        } catch {
-            e => {
-                std.sys.Stdio.eprintln("Bloodhouse Studio failed to configure listener: $e")
-                return 1u8
             }
         }
 
@@ -958,11 +993,6 @@ priv fn run_http_server(
             }
         }
 
-        let opts: http.ServeOptions = http.ServeOptions {
-            addr: http.LOOPBACK
-            drain_ms: 2_000
-        }
-
         match auth_mode {
             .Oidc(oidc_cfg) => {
                 let auth_keys: auth.AuthKeys = try {
@@ -976,16 +1006,41 @@ priv fn run_http_server(
                 std.sys.Stdio.eprintln(
                     "Bloodhouse Studio listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: oidc issuer=${oidc_cfg.issuer}, require_admin_for_switch: $require_admin_for_switch, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
                 )
-                provide { auth.AuthVerifier.Oidc(oidc_cfg, move auth_keys) } {
-                    return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
+                let jwks: auth.SharedJwks = auth.SharedJwks.new(oidc_cfg, auth_keys)
+                let ctx: RequestContext = RequestContext {
+                    manager: for_workers.share()
+                    cache: cache.share()
+                    security: security.clone()
+                    studio_dir: cfg.studio_dir.clone()
+                    auth_source: .Oidc { config: oidc_cfg.clone(), keys: auth_keys.share(), jwks: jwks.share() }
+                    registry: api.StreamRegistry.new()
+                }
+                defer ctx.release()
+                provide { auth.AuthVerifier.OidcShared(oidc_cfg, move auth_keys, move jwks) } {
+                    let .Some(bound) = bind_server(cfg.port) else {
+                        return 1u8
+                    }
+                    return serve_http_with_auth(move bound, signals, cfg, ctx)
                 }
             }
             .LocalDevFake => {
                 std.sys.Stdio.eprintln(
                     "Bloodhouse Studio listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: local-dev-fake [NOT AUTHENTICATION], require_admin_for_switch: false, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_local_dev_dsn: ${cfg.allow_local_dev_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
                 )
+                let ctx: RequestContext = RequestContext {
+                    manager: for_workers.share()
+                    cache: cache.share()
+                    security: security.clone()
+                    studio_dir: cfg.studio_dir.clone()
+                    auth_source: .Fake(demo_principal())
+                    registry: api.StreamRegistry.new()
+                }
+                defer ctx.release()
                 provide { auth.AuthVerifier.Fake(.Some(demo_principal())) } {
-                    return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
+                    let .Some(bound) = bind_server(cfg.port) else {
+                        return 1u8
+                    }
+                    return serve_http_with_auth(move bound, signals, cfg, ctx)
                 }
             }
         }

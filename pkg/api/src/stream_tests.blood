@@ -1,0 +1,176 @@
+namespace api
+
+/// The bearer token is the user name.
+priv layer TokenIsUser: auth.AuthVerifier {
+    fn verify_bearer(token: str) -> domain.Principal fails { auth.Error } {
+        if token == "bad" {
+            fail .InvalidToken("bad")
+        }
+        domain.Principal { sub: token.clone(), org: .None, roles: ["analyst"] }
+    }
+    fn mint_capability_token(_p: domain.Principal, _q: Vec<str>, _ttl: i64) -> str fails { auth.Error } { fail .InvalidToken("unused") }
+    fn verify_capability_token(_t: str) -> auth.CapabilityClaims fails { auth.Error } { fail .InvalidToken("unused") }
+}
+
+/// A ClickHouse connection that can stream. Everything else goes to the in-memory engine.
+priv layer Streaming: engine.ConnectionRouter needs { engine.ConnectionRouter } {
+    fn describe(_pin: engine.ConnectionPin, compiled: domain.CompiledSql, _bound: [(str, str)]) -> Option<Vec<domain.ColumnMeta>> {
+        if compiled.sql.contains("nope") {
+            return .None
+        }
+        .Some([
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false },
+            domain.ColumnMeta { name: "at", data_type: "DateTime", nullable: false },
+        ])
+    }
+    fn upstream(_pin: engine.ConnectionPin, compiled: domain.CompiledSql, _bound: [(str, str)], query_id: str, plain_settings: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
+        .Some(engine.UpstreamQuery {
+            url: "http://db/?query_id=$query_id&plain=$plain_settings"
+            sql: compiled.sql.clone()
+            user: "svc"
+            password: "s3cret"
+            control_url: "http://db/"
+            query_id: query_id.clone()
+        })
+    }
+    ..
+}
+
+/// Runs the stream handler as an ordinary app. A pipe is answered with 299 and what would be sent.
+priv layer StreamApp(move registry: StreamRegistry, move cache: VerifiedCache, security: SecurityConfig): http.App needs { engine.ConnectionRouter, auth.AuthVerifier, pqc.PqcCrypto } {
+    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1u64)
+    defer StreamRegistry.release(move registry)
+    defer VerifiedCache.wipe(move cache)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/stream", 1u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let key: StreamKey = StreamKey { conn: 1u64, request: seq.fetch_add(1u64, .Relaxed) }
+        match handle_stream(cache, req, security, registry, key) {
+            .Reply(r) => r.clone()
+            .Pipe(up) => {
+                let sql: str = match up.body {
+                    .Text { data } => data.clone()
+                    .Empty | .Bytes { .. } | .Json { .. } => ""
+                }
+                http.Response.text(299u16, "${up.url}\n$sql")
+            }
+        }
+    }
+}
+
+priv fn ask(body: str, headers: [(str, str)]) -> (u16, str) needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    let r: http.ClientResponse = loopback_post_h("http://localhost/stream", body, headers)?
+    (r.status, std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+test "streaming applies the same access rules as running a query" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let cache: VerifiedCache = VerifiedCache.from_keypair(pqc.PqcCrypto.generate_dsa_keypair(.Level3, "st-1")?)
+        let registry: StreamRegistry = StreamRegistry.new()
+        let sec: SecurityConfig = SecurityConfig.for_local_test()
+        sec.require_admin_for_switch = true
+        provide { engine.QueryEngine.Memory(engine.MemoryStore.new(.ClickHouse)), TokenIsUser } {
+            provide { engine.ConnectionRouter.FromQueryEngine("ch", .ClickHouse), Streaming } {
+                provide { StreamApp(move registry, move cache, sec) } {
+                    provide { http.Call.Loopback } {
+                        let good: str = "{\"id\":\"query-0001\",\"sql\":\"SELECT id, at FROM t\"}"
+                        assert ask(good, [])?.0 == 401u16
+                        assert ask(good, [("Authorization", "Bearer bad")])?.0 == 401u16
+                        assert ask(good, [("Authorization", "Bearer ana"), ("Origin", "https://evil.test")])?.0 == 403u16
+                        assert ask("{\"id\":\"A'; DROP\",\"sql\":\"SELECT 1\"}", [("Authorization", "Bearer ana")])?.0 == 400u16
+                        assert ask("{\"id\":\"query-0002\",\"sql\":\"SELECT 1; SELECT 2\"}", [("Authorization", "Bearer ana")])?.0 == 400u16
+                        assert ask("{\"id\":\"query-0003\",\"sql\":\"SELECT 1\",\"expected_epoch\":99}", [("Authorization", "Bearer ana")])?.0 == 409u16
+                        let (code, text): (u16, str) = ask("{\"id\":\"query-0004\",\"sql\":\"SELECT 1 FORMAT JSON\"}", [("Authorization", "Bearer ana")])?
+                        assert code == 400u16 && text.contains("Remove the FORMAT clause")
+
+                        let (ok, sent): (u16, str) = ask(good, [("Authorization", "Bearer ana")])?
+                        assert ok == 299u16
+                        // Dates are formatted by the database, and names and types travel in the aliases.
+                        assert sent.contains("toString(\"_bb\".\"_c1\") AS \"bhs:1:8:DateTimeat\"")
+                        assert !sent.contains("s3cret")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a query that cannot be described is sent as written so its own error is shown" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let cache: VerifiedCache = VerifiedCache.from_keypair(pqc.PqcCrypto.generate_dsa_keypair(.Level3, "st-2")?)
+        provide { engine.QueryEngine.Memory(engine.MemoryStore.new(.ClickHouse)), TokenIsUser } {
+            provide { engine.ConnectionRouter.FromQueryEngine("ch", .ClickHouse), Streaming } {
+                provide { StreamApp(StreamRegistry.new(), move cache, SecurityConfig.for_local_test()) } {
+                    provide { http.Call.Loopback } {
+                        let (code, sent): (u16, str) = ask("{\"id\":\"query-0001\",\"sql\":\"SELECT * FROM nope\",\"plain_settings\":true}", [])?
+                        assert code == 299u16 && sent.ends_with("\nSELECT * FROM nope") && sent.contains("plain=true")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "each person has their own stream limit and cannot stop anyone else's query" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let cache: VerifiedCache = VerifiedCache.from_keypair(pqc.PqcCrypto.generate_dsa_keypair(.Level3, "st-3")?)
+        let registry: StreamRegistry = StreamRegistry.new()
+        defer registry.release()
+        provide { engine.QueryEngine.Memory(engine.MemoryStore.new(.ClickHouse)), TokenIsUser } {
+            provide { engine.ConnectionRouter.FromQueryEngine("ch", .ClickHouse), Streaming } {
+                provide { StreamApp(registry.share(), move cache, SecurityConfig.for_local_test()) } {
+                    provide { http.Call.Loopback } {
+                        for i in 0u64..MAX_STREAMS_PER_USER {
+                            assert ask("{\"id\":\"query-000$i\",\"sql\":\"SELECT 1\"}", [("Authorization", "Bearer ana")])?.0 == 299u16
+                        }
+                        assert ask("{\"id\":\"query-0009\",\"sql\":\"SELECT 1\"}", [("Authorization", "Bearer ana")])?.0 == 429u16
+                        assert ask("{\"id\":\"query-0000\",\"sql\":\"SELECT 1\"}", [("Authorization", "Bearer ben")])?.0 == 299u16
+                    }
+                }
+            }
+        }
+        assert registry.count() == MAX_STREAMS_PER_USER + 1u64
+        let anas: str = database_query_id("ana", "query-0000")
+        let bens: str = database_query_id("ben", "query-0000")
+        assert anas != bens
+        assert registry.find("ana", anas).is_some()
+        assert registry.find("ben", anas).is_none()
+
+        // The first stream had request number 1.
+        assert registry.finish(StreamKey { conn: 1u64, request: 1u64 }).is_some()
+        assert registry.finish(StreamKey { conn: 1u64, request: 1u64 }).is_none()
+        assert registry.count() == MAX_STREAMS_PER_USER
+    }
+}
+
+test "rows held by the server reach the browser as Arrow, with PostgreSQL types in the aliases" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let cache: VerifiedCache = VerifiedCache.from_keypair(pqc.PqcCrypto.generate_dsa_keypair(.Level3, "st-4")?)
+        let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+        store.set_canned_result("SELECT id FROM orders", domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }]
+            rows: [[domain.CellValue.Int64(7i64)]]
+            row_count: 1u64
+        })
+        provide { engine.QueryEngine.Memory(move store), TokenIsUser } {
+            provide { engine.ConnectionRouter.FromQueryEngine("pg", .Postgres) } {
+                provide { StreamApp(StreamRegistry.new(), move cache, SecurityConfig.for_local_test()) } {
+                    provide { http.Call.Loopback } {
+                        let r: http.ClientResponse = loopback_post("http://localhost/stream", "{\"id\":\"query-0001\",\"sql\":\"SELECT id FROM orders\"}")?
+                        assert r.status == 200u16 && r.header("Content-Type") == .Some(ARROW_CONTENT_TYPE)
+                        let framer: result_store.ArrowFramer = result_store.ArrowFramer.new()
+                        framer.push(r.body.view_of())
+                        let .Some(head) = framer.peek()? else {
+                            assert false
+                            return
+                        }
+                        let schema = result_store.decode_schema(framer.message(head))?
+                        assert result_view.parse_column_tag(schema.fields[0].name) == .Some(domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false })
+                    }
+                }
+            }
+        }
+    }
+}

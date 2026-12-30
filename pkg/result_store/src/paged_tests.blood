@@ -254,3 +254,34 @@ test "closing a run folder deletes it and everything in it" {
         assert !std.sys.Fs.exists(path)?
     }
 }
+
+test "rows held in memory survive a round trip through Arrow, with mixed columns as text" {
+    let rows: Vec<Vec<domain.CellValue>> = [
+        [domain.CellValue.Int64(-5i64), domain.CellValue.Text("a"), domain.CellValue.Bool(true), domain.CellValue.Null, domain.CellValue.Int64(1i64)],
+        [domain.CellValue.Null, domain.CellValue.Text("é"), domain.CellValue.Bool(false), domain.CellValue.Null, domain.CellValue.Float64(2.5)],
+    ]
+    let raw: Vec<u8> = encode_rows(["a", "b", "c", "d", "e"], rows)?
+    let framer: ArrowFramer = ArrowFramer.new()
+    framer.push(raw.view_of())
+    let .Some(head) = framer.peek()? else {
+        assert false
+        return
+    }
+    let schema: arrow.Schema = decode_schema(framer.message(head))?
+    framer.advance(head)
+    let .Some(msg) = framer.peek()? else {
+        assert false
+        return
+    }
+    assert msg.kind == .Batch { rows: 2u64 }
+    let batch: arrow.RecordBatch = decode_batch(schema, framer.message(msg))?
+    assert cell_at(batch, 0u64, 0u64, "Int64", 100u64) == domain.CellValue.Int64(-5i64)
+    assert cell_at(batch, 1u64, 0u64, "Int64", 100u64) == domain.CellValue.Null
+    assert cell_at(batch, 1u64, 1u64, "String", 100u64) == domain.CellValue.Text("é")
+    assert cell_at(batch, 0u64, 2u64, "Bool", 100u64) == domain.CellValue.Bool(true)
+    assert cell_at(batch, 0u64, 3u64, "String", 100u64) == domain.CellValue.Null
+    assert cell_at(batch, 1u64, 4u64, "String", 100u64) == domain.CellValue.Text("2.5")
+
+    let empty: Vec<Vec<domain.CellValue>> = []
+    assert !encode_rows(["a"], empty)?.is_empty()
+}

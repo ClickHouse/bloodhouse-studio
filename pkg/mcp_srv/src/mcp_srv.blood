@@ -517,7 +517,7 @@ pub layer McpHttp(
     defer api.VerifiedCache.wipe(move cache)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Post, "/mcp", ROUTE_MCP)?
+        b.add_with_plan(.Post, "/mcp", ROUTE_MCP, .Worker {})?
         http.App.routes(mut b)?
     }
 

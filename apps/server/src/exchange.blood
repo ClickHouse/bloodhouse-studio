@@ -1,0 +1,204 @@
+namespace server
+
+/// How requests are authenticated. Shared by the reactor and its workers.
+pub enum AuthSource {
+    Oidc { config: auth.OidcConfig, keys: auth.AuthKeys, jwks: auth.SharedJwks }
+    Fake(domain.Principal)
+}
+
+pub fn AuthSource.share(a: AuthSource) -> AuthSource {
+    match a {
+        .Oidc { config, keys, jwks } => .Oidc { config: config.clone(), keys: keys.share(), jwks: jwks.share() }
+        .Fake(p) => .Fake(p.clone())
+    }
+}
+
+pub fn AuthSource.release(move a: AuthSource) {
+    match move a {
+        .Oidc { config: _, keys, jwks } => {
+            auth.AuthKeys.wipe(move keys)
+            auth.SharedJwks.release(move jwks)
+        }
+        .Fake(_) => ()
+    }
+}
+
+/// Everything needed to answer a request, held as shareable handles so any worker can build the request
+/// stack for itself.
+pub struct RequestContext {
+    pub manager: engine_router.RuntimeConnectionManager
+    pub cache: api.VerifiedCache
+    pub security: api.SecurityConfig
+    pub studio_dir: Option<str>
+    pub auth_source: AuthSource
+    pub registry: api.StreamRegistry
+}
+
+pub fn RequestContext.share(c: RequestContext) -> RequestContext {
+    RequestContext {
+        manager: c.manager.share()
+        cache: c.cache.share()
+        security: c.security.clone()
+        studio_dir: c.studio_dir.clone()
+        auth_source: c.auth_source.share()
+        registry: c.registry.share()
+    }
+}
+
+pub fn RequestContext.release(move c: RequestContext) needs { std.sys.Net, std.sys.Poll } {
+    let RequestContext { manager, cache, security: _, studio_dir: _, auth_source, registry } = c
+    engine_router.RuntimeConnectionManager.release(move manager)
+    api.VerifiedCache.wipe(move cache)
+    auth_source.release()
+    registry.release()
+}
+
+priv fn stream_key(meta: http.RequestMeta) -> api.StreamKey {
+    api.StreamKey { conn: meta.conn_id.raw(), request: meta.request_id }
+}
+
+/// Answers one request on a worker thread, where waiting for a database blocks nobody else.
+priv fn answer(ctx: RequestContext, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { http.Client, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    provide { http.Call.FromClient } {
+        provide { engine_router.DynamicRouter(ctx.manager.share()) } {
+            match ctx.auth_source {
+                .Oidc { config, keys, jwks } => {
+                    provide { auth.AuthVerifier.OidcShared(config, keys.share(), jwks.share()) } {
+                        answer_as(ctx, meta, mut req)
+                    }
+                }
+                .Fake(p) => {
+                    provide { auth.AuthVerifier.Fake(.Some(p.clone())) } {
+                        answer_as(ctx, meta, mut req)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn answer_as(ctx: RequestContext, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { http.Call, engine.ConnectionRouter, auth.AuthVerifier, pqc.PqcCrypto, std.sys.Fs } {
+    if req.route_id() == api.ROUTE_STREAM_QUERY {
+        return match api.handle_stream(ctx.cache, req, ctx.security, ctx.registry, stream_key(meta)) {
+            .Reply(resp) => .Reply(api.finalize_plane_cors(req, resp.clone(), ctx.security.control_cors))
+            .Pipe(upstream) => .Pipe { upstream: upstream.clone() }
+        }
+    }
+    if req.route_id() == api.ROUTE_CANCEL_QUERY {
+        return .Reply(api.finalize_plane_cors(req, api.handle_cancel(req, ctx.security, ctx.registry), ctx.security.control_cors))
+    }
+    provide { api.Gateway(ctx.cache.share(), ctx.security.clone(), ctx.studio_dir.clone()) } {
+        provide { mcp_srv.McpHttp(ctx.cache.share(), ctx.security.clone()) } {
+            .Reply(http.App.handle(mut req))
+        }
+    }
+}
+
+pub layer StudioWorker(move ctx: RequestContext): http.WorkerHandler needs { http.Client, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    defer RequestContext.release(move ctx)
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer(ctx, meta, mut req)
+    }
+}
+
+/// Where the reactor hands over queries that need stopping, so it never waits for a database itself.
+pub struct Abandoned {
+    priv sink: std.sync.Sink<http.ClientRequest>
+}
+
+pub fn Abandoned.new(queue: std.sync.Channel<http.ClientRequest>) -> Abandoned {
+    Abandoned { sink: queue.sink() }
+}
+
+pub fn Abandoned.release(move a: Abandoned) {
+    let Abandoned { sink } = a
+    std.sync.Sink.release(move sink)
+}
+
+/// The server's front door. Quick routes are answered here, the rest go to workers, and result streams
+/// are passed straight through from the database.
+pub layer StudioExchange(
+    move registry: api.StreamRegistry,
+    move abandoned: Abandoned,
+): http.Exchange needs { http.App } {
+    defer api.StreamRegistry.release(move registry)
+    defer Abandoned.release(move abandoned)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.App.handle(mut req))
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == api.ROUTE_STREAM_QUERY {
+            head = stream_head(head)
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id != api.ROUTE_STREAM_QUERY {
+            return
+        }
+        if registry.finish(stream_key(meta)) is .Some(stop) {
+            if reason != .Closed {
+                let _queued: Result<(), std.sync.SendError<http.ClientRequest>> = abandoned.sink.send(stop.clone())
+            }
+        }
+    }
+}
+
+/// Keeps only what the browser needs. The database's own headers can describe the server.
+priv fn stream_head(head: http.ResponseHead) -> http.ResponseHead {
+    let out: http.ResponseHead = http.ResponseHead.new(head.status)
+    let own_json: bool = (head.content_type() ?? "").starts_with("application/json")
+    let kind: str = if head.status == 200u16 { api.ARROW_CONTENT_TYPE } else if own_json { "application/json" } else { "text/plain; charset=utf-8" }
+    for pair in [("Content-Type", kind), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")] {
+        out.headers.set(pair.0, pair.1) ?? ()
+    }
+    for name in ["Access-Control-Allow-Origin", "Vary", "Retry-After"] {
+        if head.header(name) is .Some(v) {
+            out.headers.set(name, v) ?? ()
+        }
+    }
+    out
+}
+
+priv struct PendingStop {
+    stop: http.ClientRequest
+    attempts: u64
+    due_ns: u64
+}
+
+priv const STOP_ATTEMPTS: u64 = 5u64
+priv const STOP_RETRY_NS: u64 = 400_000_000u64
+
+/// Stops queries whose browser went away before the result finished. When the browser leaves right after
+/// asking, the stop can overtake the query itself, so it is repeated until the database finds the query.
+pub fn stop_abandoned(abandoned: std.sync.Channel<http.ClientRequest>) needs { http.Client, std.sys.Clock } {
+    let pending: Vec<PendingStop> = []
+    while true {
+        let wait_ns: u64 = if pending.is_empty() { 60_000_000_000u64 } else { 100_000_000u64 }
+        match abandoned.recv_timeout(wait_ns) {
+            .Ok(stop) => pending.push(PendingStop { stop: stop.clone(), attempts: 0u64, due_ns: 0u64 })
+            .Err(.Timeout) => ()
+            .Err(.Closed) => return
+        }
+        let now: u64 = std.sys.Clock.now()
+        let later: Vec<PendingStop> = []
+        for p in move std.mem.replace(mut pending, []) {
+            if p.due_ns > now {
+                later.push(move p)
+                continue
+            }
+            let found: bool = provide { http.Call.FromClient } { api.send_stop(p.stop) }
+            if !found && p.attempts + 1u64 < STOP_ATTEMPTS {
+                later.push(PendingStop { stop: p.stop.clone(), attempts: p.attempts + 1u64, due_ns: now + STOP_RETRY_NS })
+            }
+        }
+        pending = move later
+    }
+}
