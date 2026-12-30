@@ -807,6 +807,7 @@ priv fn cell_as_text(cell: domain.CellValue, field_name: str) -> str fails { eng
         .Int64(n) => "$n"
         .Float64(f) => "$f"
         .Bool(b) => if b { "true" } else { "false" }
+        .Blob(b) => b.preview.clone()
         .Null => fail engine.Error.QueryFailed("unexpected NULL in column '$field_name'")
     }
 }

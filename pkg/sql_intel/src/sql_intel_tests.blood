@@ -1,0 +1,452 @@
+namespace sql_intel
+
+priv fn test_catalog() -> CatalogSnapshot {
+    CatalogSnapshot {
+        version: 7u64
+        default_database: "default"
+        tables: [
+            CatalogTable {
+                database: "default"
+                name: "events"
+                columns: [
+                    CatalogColumn { name: "event_id", data_type: "UInt64", nullable: false }
+                    CatalogColumn { name: "event_type", data_type: "String", nullable: false }
+                    CatalogColumn { name: "created_at", data_type: "DateTime", nullable: false }
+                    CatalogColumn { name: "user_id", data_type: "UInt64", nullable: false }
+                ]
+            }
+            CatalogTable {
+                database: "analytics"
+                name: "events"
+                columns: [
+                    CatalogColumn { name: "event_id", data_type: "UInt64", nullable: false }
+                    CatalogColumn { name: "platform", data_type: "String", nullable: true }
+                ]
+            }
+            CatalogTable {
+                database: "default"
+                name: "users"
+                columns: [
+                    CatalogColumn { name: "id", data_type: "UInt64", nullable: false }
+                    CatalogColumn { name: "email", data_type: "String", nullable: false }
+                    CatalogColumn { name: "created_at", data_type: "DateTime", nullable: false }
+                ]
+            }
+            CatalogTable {
+                database: "default"
+                name: "metrics"
+                columns: [
+                    CatalogColumn { name: "metric_name", data_type: "String", nullable: false }
+                    CatalogColumn { name: "value", data_type: "Float64", nullable: false }
+                    CatalogColumn { name: "recorded_at", data_type: "DateTime", nullable: false }
+                ]
+            }
+        ]
+    }
+}
+
+priv fn unicode_catalog() -> CatalogSnapshot {
+    CatalogSnapshot {
+        version: 1u64
+        default_database: "default"
+        tables: [
+            CatalogTable {
+                database: "default"
+                name: "données"
+                columns: [
+                    CatalogColumn { name: "valeur_é", data_type: "String", nullable: true }
+                    CatalogColumn { name: "created_at", data_type: "DateTime", nullable: false }
+                ]
+            }
+        ]
+    }
+}
+
+priv fn test_request(sql: str, offset: u64, dialect: Dialect, kind: TriggerKind) -> CompletionRequest {
+    CompletionRequest {
+        document: DocumentSnapshot { id: "scratch", version: 1u64, text: sql.clone() }
+        offset
+        dialect
+        trigger: CompletionTrigger {
+            kind
+            character: if kind == .TriggerCharacter { "." } else { "" }
+        }
+    }
+}
+
+priv fn complete_at(catalog: CatalogSnapshot, sql: str, offset: u64) -> CompletionList {
+    complete(catalog, test_request(sql, offset, .ClickHouse, .Typing))
+}
+
+priv fn find_item(list: CompletionList, label: str) -> Option<CompletionItem> {
+    for item in list.items {
+        if item.label == label {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_label(list: CompletionList, label: str) -> bool {
+    find_item(list, label).is_some()
+}
+
+test "scanner detects direct FROM/JOIN relations, aliases, db.table and alias.column" {
+    let catalog: CatalogSnapshot = test_catalog()
+    let sql_rel: str = "SELECT * FROM ev"
+    let ctx_rel: Option<SqlContext> = analyze(sql_rel, sql_rel.len(), .ClickHouse)
+    if ctx_rel is .Some(c) {
+        assert c.clause == .From
+        assert c.expected == .Relation
+        assert c.prefix == "ev"
+        assert c.replacement_start == 14u64
+        assert c.replacement_end == 16u64
+        assert c.qualifier.is_empty()
+    } else {
+        assert false
+        return
+    }
+
+    let rel_list: CompletionList = complete_at(catalog, sql_rel, sql_rel.len())
+    let .Some(ev) = find_item(rel_list, "events") else {
+        assert false
+        return
+    }
+    assert ev.kind == .Table
+    assert ev.detail == "default"
+    assert ev.text_edit.start == 14u64
+    assert ev.text_edit.end == 16u64
+    assert ev.text_edit.new_text == "events"
+
+    // Bare FROM position offers both relations and databases.
+    let sql_from: str = "SELECT * FROM "
+    let from_list: CompletionList = complete_at(catalog, sql_from, sql_from.len())
+    assert has_label(from_list, "events")
+    assert has_label(from_list, "users")
+    assert has_label(from_list, "default")
+    assert has_label(from_list, "analytics")
+    let .Some(db_item) = find_item(from_list, "default") else {
+        assert false
+        return
+    }
+    assert db_item.kind == .Database
+    assert db_item.text_edit.start == sql_from.len()
+    assert db_item.text_edit.end == sql_from.len()
+
+    // A just-completed FROM keyword is already in relation position before space.
+    let sql_from_done: str = "SELECT * FROM"
+    let from_done_ctx: Option<SqlContext> = analyze(sql_from_done, sql_from_done.len(), .ClickHouse)
+    if from_done_ctx is .Some(c) {
+        assert c.clause == .From
+        assert c.expected == .Relation
+        assert c.prefix.is_empty()
+        assert c.replacement_start == sql_from_done.len()
+        assert c.replacement_end == sql_from_done.len()
+    } else {
+        assert false
+        return
+    }
+    let from_done_list: CompletionList = complete_at(catalog, sql_from_done, sql_from_done.len())
+    assert has_label(from_done_list, "events")
+    assert has_label(from_done_list, "users")
+    assert has_label(from_done_list, "default")
+    let .Some(events_done) = find_item(from_done_list, "events") else {
+        assert false
+        return
+    }
+    assert events_done.text_edit.start == sql_from_done.len()
+    assert events_done.text_edit.end == sql_from_done.len()
+
+    // JOIN and INSERT INTO complete the same way.
+    let sql_join_done: str = "SELECT * FROM events JOIN"
+    let join_done_list: CompletionList = complete_at(catalog, sql_join_done, sql_join_done.len())
+    assert has_label(join_done_list, "users")
+    let sql_into_done: str = "INSERT INTO"
+    let into_done_list: CompletionList = complete_at(catalog, sql_into_done, sql_into_done.len())
+    assert has_label(into_done_list, "events")
+
+    // Database qualifier filters tables to that database.
+    let sql_db: str = "SELECT * FROM default."
+    let db_list: CompletionList = complete_at(catalog, sql_db, sql_db.len())
+    assert has_label(db_list, "events")
+    assert has_label(db_list, "users")
+    assert has_label(db_list, "metrics")
+    assert !has_label(db_list, "platform")
+
+    let sql_analytics: str = "SELECT * FROM analytics."
+    let analytics_list: CompletionList = complete_at(catalog, sql_analytics, sql_analytics.len())
+    assert has_label(analytics_list, "events")
+    assert !has_label(analytics_list, "users")
+
+    // Alias.column only contains columns of the bound table.
+    let sql_alias: str = "SELECT * FROM events e JOIN users u ON e."
+    let alias_list: CompletionList = complete_at(catalog, sql_alias, sql_alias.len())
+    assert has_label(alias_list, "event_id")
+    assert has_label(alias_list, "event_type")
+    assert has_label(alias_list, "user_id")
+    assert !has_label(alias_list, "email")
+    let .Some(event_id) = find_item(alias_list, "event_id") else {
+        assert false
+        return
+    }
+    assert event_id.kind == .Column
+    assert event_id.detail.contains("e") && event_id.detail.contains("UInt64")
+
+    // Explicit AS alias and a partial prefix inside the qualifier chain.
+    let sql_as: str = "SELECT * FROM events AS e WHERE e.ev"
+    let as_list: CompletionList = complete_at(catalog, sql_as, sql_as.len())
+    assert has_label(as_list, "event_id")
+    assert has_label(as_list, "event_type")
+    assert !has_label(as_list, "user_id")
+    let .Some(ev_col) = find_item(as_list, "event_id") else {
+        assert false
+        return
+    }
+    assert ev_col.text_edit.start == sql_as.len() - 2u64
+    assert ev_col.text_edit.end == sql_as.len()
+    assert ev_col.text_edit.new_text == "event_id"
+
+    // Implicit table-name alias.
+    let sql_implicit: str = "SELECT * FROM events JOIN users ON events.user_id = users."
+    let implicit_list: CompletionList = complete_at(catalog, sql_implicit, sql_implicit.len())
+    assert has_label(implicit_list, "id")
+    assert has_label(implicit_list, "email")
+    assert !has_label(implicit_list, "event_id")
+}
+
+test "expression completion is relation-scoped and deterministic" {
+    let catalog: CatalogSnapshot = test_catalog()
+    let sql: str = "SELECT * FROM events WHERE ev"
+    let list: CompletionList = complete_at(catalog, sql, sql.len())
+    assert has_label(list, "event_id")
+    assert has_label(list, "event_type")
+    assert !has_label(list, "email")
+    if list.items.is_empty() {
+        assert false
+        return
+    }
+    let first_item: CompletionItem = list.items[0].clone()
+    assert first_item.label == "event_id"
+
+    let sql_mid: str = "SELECT * FROM evxx"
+    let mid_list: CompletionList = complete_at(catalog, sql_mid, 16u64)
+    let .Some(mid_ev) = find_item(mid_list, "events") else {
+        assert false
+        return
+    }
+    assert mid_ev.text_edit.start == 14u64
+    assert mid_ev.text_edit.end == 18u64
+    assert mid_ev.text_edit.new_text == "events"
+
+    // Semicolon and string/comment contents do not leak relations or split incorrectly.
+    let sql_stmt: str = "SELECT * FROM users; SELECT * FROM events WHERE "
+    let stmt_list: CompletionList = complete_at(catalog, sql_stmt, sql_stmt.len())
+    assert has_label(stmt_list, "event_id")
+    assert !has_label(stmt_list, "email")
+
+    let sql_str_semi: str = "SELECT ';'; SELECT * FROM ev"
+    let str_semi_list: CompletionList = complete_at(catalog, sql_str_semi, sql_str_semi.len())
+    assert has_label(str_semi_list, "events")
+
+    let sql_comment_join: str = "SELECT * FROM events -- JOIN users u\nWHERE u."
+    let comment_list: CompletionList = complete_at(catalog, sql_comment_join, sql_comment_join.len())
+    assert comment_list.items.is_empty()
+}
+
+test "strings, comments and parameters suppress completion" {
+    let catalog: CatalogSnapshot = test_catalog()
+    let sql_string: str = "SELECT 'FROM ev'"
+    assert analyze(sql_string, 11u64, .ClickHouse) is .None
+    let list_string: CompletionList = complete_at(catalog, sql_string, 11u64)
+    assert list_string.items.is_empty()
+
+    let sql_line: str = "SELECT 1 -- FROM ev"
+    assert analyze(sql_line, sql_line.len(), .ClickHouse) is .None
+    assert complete_at(catalog, sql_line, sql_line.len()).items.is_empty()
+
+    let sql_block: str = "SELECT /* FROM ev */ 1"
+    assert analyze(sql_block, 12u64, .ClickHouse) is .None
+    assert complete_at(catalog, sql_block, 12u64).items.is_empty()
+
+    let sql_param: str = "SELECT * FROM events WHERE user_id = :limit"
+    let param_ctx: Option<SqlContext> = analyze(sql_param, sql_param.len(), .ClickHouse)
+    // A parameter token itself is suppressed, while just after it is ordinary context.
+    assert param_ctx is .None
+
+    let sql_unclosed: str = "SELECT * FROM events WHERE event_type = 'abc"
+    assert analyze(sql_unclosed, sql_unclosed.len(), .ClickHouse) is .None
+}
+
+test "keywords, settings, functions, catalog overrides and explicit type context" {
+    let catalog: CatalogSnapshot = test_catalog()
+    let sql_set: str = "SELECT * FROM events SETTINGS max_th"
+    let set_list: CompletionList = complete_at(catalog, sql_set, sql_set.len())
+    let .Some(max_threads) = find_item(set_list, "max_threads") else {
+        assert false
+        return
+    }
+    assert max_threads.kind == .Setting
+    assert max_threads.text_edit.new_text == "max_threads"
+
+    let sql_kw: str = "SELECT * FROM events WH"
+    let kw_list: CompletionList = complete_at(catalog, sql_kw, sql_kw.len())
+    assert has_label(kw_list, "WHERE")
+    let .Some(where_item) = find_item(kw_list, "WHERE") else {
+        assert false
+        return
+    }
+    assert where_item.kind == .Keyword
+
+    let sql_fn: str = "SELECT cou"
+    let fn_list: CompletionList = complete_at(catalog, sql_fn, sql_fn.len())
+    assert has_label(fn_list, "count")
+    assert has_label(fn_list, "countIf")
+    assert !has_label(fn_list, "concat")
+    let .Some(count_item) = find_item(fn_list, "count") else {
+        assert false
+        return
+    }
+    assert count_item.kind == .Function
+    assert count_item.detail == "Aggregate function"
+
+    // Engine-provided catalog vocabulary takes precedence over curated defaults.
+    let override: CatalogSnapshot = CatalogSnapshot {
+        version: 2u64
+        default_database: "default"
+        tables: []
+        functions: [CatalogFunction { name: "custom_fn", detail: "Custom function" }]
+        types: ["CustomType"]
+        settings: ["custom_setting"]
+    }
+    let override_fn: CompletionList = complete_at(override, "SELECT custom", 13u64)
+    assert has_label(override_fn, "custom_fn")
+    assert !has_label(override_fn, "count")
+
+    // Future semantic analyzer can fill ExpectedToken.Type / Function / Database directly.
+    let ctx_type: SqlContext = SqlContext {
+        clause: .Select
+        expected: .Type
+        qualifier: []
+        prefix: "Cus"
+        replacement_start: 7u64
+        replacement_end: 10u64
+        relations: []
+    }
+    let type_list: CompletionList = complete_from_context(
+        override,
+        test_request("SELECT Cus", 10u64, .ClickHouse, .Invoked),
+        ctx_type,
+    )
+    assert has_label(type_list, "CustomType")
+    assert !has_label(type_list, "UInt64")
+
+    let ctx_fn: SqlContext = SqlContext {
+        clause: .Select
+        expected: .Function
+        qualifier: []
+        prefix: "custom"
+        replacement_start: 7u64
+        replacement_end: 13u64
+        relations: []
+    }
+    let fn_only: CompletionList = complete_from_context(
+        override,
+        test_request("SELECT custom", 13u64, .ClickHouse, .Invoked),
+        ctx_fn,
+    )
+    assert has_label(fn_only, "custom_fn")
+    assert !has_label(fn_only, "concat")
+}
+
+test "UTF-8 byte offsets, quoting, ranking and Postgres no-op" {
+    let catalog: CatalogSnapshot = unicode_catalog()
+    let sql_unicode: str = "SELECT * FROM don"
+    let unicode_list: CompletionList = complete_at(catalog, sql_unicode, sql_unicode.len())
+    let .Some(donnees) = find_item(unicode_list, "données") else {
+        assert false
+        return
+    }
+    assert donnees.kind == .Table
+    assert donnees.text_edit.start == 14u64
+    assert donnees.text_edit.end == sql_unicode.len()
+    assert donnees.text_edit.new_text == "données"
+
+    let sql_unicode_col: str = "SELECT * FROM données WHERE valeur_"
+    let col_list: CompletionList = complete_at(catalog, sql_unicode_col, sql_unicode_col.len())
+    let .Some(valeur) = find_item(col_list, "valeur_é") else {
+        assert false
+        return
+    }
+    assert valeur.text_edit.start == sql_unicode_col.len() - 7u64
+    assert valeur.text_edit.end == sql_unicode_col.len()
+    assert valeur.text_edit.new_text == "valeur_é"
+
+    let weird: CatalogSnapshot = CatalogSnapshot {
+        version: 3u64
+        default_database: "default"
+        tables: [
+            CatalogTable {
+                database: "default"
+                name: "weird-name"
+                columns: [
+                    CatalogColumn { name: "select", data_type: "String", nullable: false }
+                    CatalogColumn { name: "a`b", data_type: "String", nullable: false }
+                ]
+            }
+            CatalogTable {
+                database: "default"
+                name: "events"
+                columns: []
+            }
+            CatalogTable {
+                database: "default"
+                name: "archive_events"
+                columns: []
+            }
+        ]
+    }
+    let weird_rel: CompletionList = complete_at(weird, "SELECT * FROM wei", 16u64)
+    let .Some(w_item) = find_item(weird_rel, "weird-name") else {
+        assert false
+        return
+    }
+    assert w_item.text_edit.new_text == "`weird-name`"
+
+    let weird_col_sql: str = "SELECT * FROM `weird-name` WHERE "
+    let weird_col: CompletionList = complete_at(weird, weird_col_sql, weird_col_sql.len())
+    assert has_label(weird_col, "select")
+    let .Some(sel_item) = find_item(weird_col, "select") else {
+        assert false
+        return
+    }
+    assert sel_item.text_edit.new_text == "`select`"
+    // A backtick inside an identifier is backslash-escaped in backtick quoting.
+    let .Some(tick_item) = find_item(weird_col, "a`b") else {
+        assert false
+        return
+    }
+    assert tick_item.text_edit.new_text.len() == 6u64
+
+    // Prefix matches rank ahead of subsequence matches.
+    let ranked: CompletionList = complete_at(weird, "SELECT * FROM ev", 16u64)
+    assert ranked.items.len() == 2u64
+    assert ranked.items[0].label == "events"
+    assert ranked.items[1].label == "archive_events"
+
+    // Analyze/complete is a no-op for the unsupported dialect in v1.
+    let pg_ctx: Option<SqlContext> = analyze("SELECT * FROM ev", 16u64, .Postgres)
+    assert pg_ctx is .None
+    let pg_list: CompletionList = complete(
+        catalog,
+        test_request("SELECT * FROM ev", 16u64, .Postgres, .Invoked),
+    )
+    assert pg_list.items.is_empty()
+
+    // Empty/out-of-range offsets clamp safely.
+    let clamped: CompletionList = complete_at(catalog, "", 99u64)
+    assert clamped.is_incomplete == false
+    let cap: CompletionCapabilities = completion_capabilities()
+    assert cap.trigger_characters.len() == 1u64
+    assert cap.trigger_characters[0] == "."
+    assert completion_kind_label(.Column) == "column"
+}

@@ -1,0 +1,304 @@
+namespace studio_web
+
+priv const TONE_STRUCTURAL: u8 = 0u8
+priv const TONE_STRING: u8 = 1u8
+priv const TONE_NUMBER: u8 = 2u8
+priv const TONE_BOOLEAN: u8 = 3u8
+priv const TONE_NULL: u8 = 4u8
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn bytes_eq(raw: [u8], start: u64, end: u64, lit: str) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    for j in 0u64..lit.len() {
+        if raw[start + j] != lit.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_json_string(raw: [u8], start: u64, end: u64) -> bool {
+    if end - start < 2u64 || raw[start] != '"' {
+        return false
+    }
+    let i: u64 = start + 1u64
+    while i < end {
+        let b: u8 = raw[i]
+        if b == '\\' {
+            if i + 1u64 >= end {
+                return false
+            }
+            i += 2u64
+        } else if b == '"' {
+            return i + 1u64 == end
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn is_json_number(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    if raw[i] == '-' {
+        i += 1u64
+        if i >= end {
+            return false
+        }
+    }
+    if raw[i] == '0' {
+        i += 1u64
+    } else if raw[i] >= '1' && raw[i] <= '9' {
+        i += 1u64
+        while i < end && is_ascii_digit(raw[i]) {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < end && raw[i] == '.' {
+        i += 1u64
+        if i >= end || !is_ascii_digit(raw[i]) {
+            return false
+        }
+        while i < end && is_ascii_digit(raw[i]) {
+            i += 1u64
+        }
+    }
+    if i < end && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        if i < end && (raw[i] == '+' || raw[i] == '-') {
+            i += 1u64
+        }
+        if i >= end || !is_ascii_digit(raw[i]) {
+            return false
+        }
+        while i < end && is_ascii_digit(raw[i]) {
+            i += 1u64
+        }
+    }
+    i == end
+}
+
+priv fn classify_line(raw: [u8], start: u64, end: u64) -> u8 {
+    let line_end: u64 = if end > start && raw[end - 1u64] == '\r' {
+        end - 1u64
+    } else {
+        end
+    }
+    let i: u64 = start
+    while i < line_end && (raw[i] == ' ' || raw[i] == '\t') {
+        i += 1u64
+    }
+    if i >= line_end || raw[i] != '"' {
+        return TONE_STRUCTURAL
+    }
+    i += 1u64
+    let closed: bool = false
+    while i < line_end {
+        let b: u8 = raw[i]
+        if b == '\\' {
+            if i + 1u64 >= line_end {
+                return TONE_STRUCTURAL
+            }
+            i += 2u64
+        } else if b == '"' {
+            closed = true
+            break
+        } else {
+            i += 1u64
+        }
+    }
+    if !closed {
+        return TONE_STRUCTURAL
+    }
+    // Exact key delimiter is `": "` immediately after the closing quote of the key.
+    if line_end - i <= 3u64 || raw[i + 1u64] != ':' || raw[i + 2u64] != ' ' {
+        return TONE_STRUCTURAL
+    }
+    let val_start: u64 = i + 3u64
+    let val_end: u64 = if line_end > val_start && raw[line_end - 1u64] == ',' {
+        line_end - 1u64
+    } else {
+        line_end
+    }
+    if val_start >= val_end {
+        return TONE_STRUCTURAL
+    }
+    let first: u8 = raw[val_start]
+    if first == '"' {
+        if is_json_string(raw, val_start, val_end) { TONE_STRING } else { TONE_STRUCTURAL }
+    } else if first == '-' || is_ascii_digit(first) {
+        if is_json_number(raw, val_start, val_end) { TONE_NUMBER } else { TONE_STRUCTURAL }
+    } else if first == 't' {
+        if bytes_eq(raw, val_start, val_end, "true") { TONE_BOOLEAN } else { TONE_STRUCTURAL }
+    } else if first == 'f' {
+        if bytes_eq(raw, val_start, val_end, "false") { TONE_BOOLEAN } else { TONE_STRUCTURAL }
+    } else if first == 'n' {
+        if bytes_eq(raw, val_start, val_end, "null") { TONE_NULL } else { TONE_STRUCTURAL }
+    } else {
+        TONE_STRUCTURAL
+    }
+}
+
+priv fn json_tones_bytes(raw: [u8], mut out: [u8]) -> u32 {
+    let cap: u64 = if out.len() < std.u32.MAX.to_u64() {
+        out.len()
+    } else {
+        std.u32.MAX.to_u64()
+    }
+    let len: u64 = raw.len()
+    let line_start: u64 = 0u64
+    let line_idx: u64 = 0u64
+    for i in 0u64..(len + 1u64) {
+        if i == len || raw[i] == '\n' {
+            if line_idx >= cap {
+                return 0u32
+            }
+            out[line_idx] = classify_line(raw, line_start, i)
+            line_idx += 1u64
+            line_start = i + 1u64
+        }
+    }
+    line_idx.to_u32()
+}
+
+@export("studio_json_tones")
+pub fn studio_json_tones(raw: [u8], mut out: [u8]) -> u32 {
+    json_tones_bytes(raw, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tones_zero_alloc(raw: [u8], mut out: [u8]) -> u32 {
+    json_tones_bytes(raw, mut out)
+}
+
+test "studio_json_tones classifies escaping in keys and string values without misparsing delimiters" {
+    let doc: str = "[\n  {\n    \"a\\\"b\": \"v\",\n    \"a\\\": 123\": \"real\",\n    \"path\\\\\": 42,\n    \"a\\\\\\\"b\\\": true\": null,\n    \"msg\": \"say \\\": \\\" \\\\ok\",\n    \"\": \"\",\n    \"no_space\":1,\n    \"extra_space\":  1\n  }\n]"
+    let raw: Vec<u8> = std.bytes.of_str(doc)
+    let out: Vec<u8> = Vec.filled(32u64, 99u8)
+    let count: u32 = run_tones_zero_alloc(raw.view_of(), mut out.items.slice_mut(0, 32u64))
+    assert count == 12u32
+    assert out[0] == 0u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 1u8
+    assert out[4] == 2u8
+    assert out[5] == 4u8
+    assert out[6] == 1u8
+    assert out[7] == 1u8
+    assert out[8] == 0u8
+    assert out[9] == 0u8
+    assert out[10] == 0u8
+    assert out[11] == 0u8
+}
+
+test "studio_json_tones handles UTF-8 unicode keys and values" {
+    let doc: str = "[\n  {\n    \"café\": \"naïve 🎉\",\n    \"日本語\": 99,\n    \"🚀_active\": true,\n    \"ключ\": null\n  }\n]"
+    let raw: Vec<u8> = std.bytes.of_str(doc)
+    let out: Vec<u8> = Vec.filled(16u64, 99u8)
+    let count: u32 = run_tones_zero_alloc(raw.view_of(), mut out.items.slice_mut(0, 16u64))
+    assert count == 8u32
+    assert out[0] == 0u8
+    assert out[1] == 0u8
+    assert out[2] == 1u8
+    assert out[3] == 2u8
+    assert out[4] == 3u8
+    assert out[5] == 4u8
+    assert out[6] == 0u8
+    assert out[7] == 0u8
+}
+
+test "studio_json_tones classifies numbers, booleans, null, and rejects malformed values" {
+    let doc: str = "    \"zero\": 0,\n    \"neg_zero\": -0,\n    \"int\": -9007199254740993,\n    \"frac\": 3.14159,\n    \"exp_lo\": 1e10,\n    \"exp_hi\": -2.5E-4,\n    \"exp_pos\": 1.2e+3,\n    \"t\": true,\n    \"f\": false,\n    \"n\": null,\n    \"bad_minus\": -,\n    \"bad_lead\": 01,\n    \"bad_dot\": 1.,\n    \"bad_exp\": 1e+,\n    \"bad_bool\": trueish,\n    \"bad_null\": nullable,\n    \"nested_obj\": {\n"
+    let raw: Vec<u8> = std.bytes.of_str(doc)
+    let out: Vec<u8> = Vec.filled(32u64, 99u8)
+    let count: u32 = run_tones_zero_alloc(raw.view_of(), mut out.items.slice_mut(0, 32u64))
+    assert count == 18u32
+    assert out[0] == 2u8
+    assert out[1] == 2u8
+    assert out[2] == 2u8
+    assert out[3] == 2u8
+    assert out[4] == 2u8
+    assert out[5] == 2u8
+    assert out[6] == 2u8
+    assert out[7] == 3u8
+    assert out[8] == 3u8
+    assert out[9] == 4u8
+    assert out[10] == 0u8
+    assert out[11] == 0u8
+    assert out[12] == 0u8
+    assert out[13] == 0u8
+    assert out[14] == 0u8
+    assert out[15] == 0u8
+    assert out[16] == 0u8
+    assert out[17] == 0u8
+}
+
+test "studio_json_tones handles empty lines, capacity bounds, and rows_json output" {
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "int8", nullable: false }
+            domain.ColumnMeta { name: "label \"q\"", data_type: "text", nullable: true }
+            domain.ColumnMeta { name: "ratio", data_type: "float8", nullable: true }
+            domain.ColumnMeta { name: "ok", data_type: "bool", nullable: false }
+            domain.ColumnMeta { name: "empty", data_type: "text", nullable: true }
+        ]
+        rows: [
+            [
+                domain.CellValue.Int64(7i64)
+                domain.CellValue.Text("café\nline")
+                domain.CellValue.Float64(1.5)
+                domain.CellValue.Bool(false)
+                domain.CellValue.Null
+            ]
+        ]
+        row_count: 1u64
+    }
+    let json_text: str = studio_ui.rows_json(res, "")
+    let raw: Vec<u8> = std.bytes.of_str(json_text)
+
+    // Insufficient capacity returns 0.
+    let small: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert studio_json_tones(raw.view_of(), mut small.items.slice_mut(0, 8u64)) == 0u32
+
+    // Exact capacity (9 lines: [, {, 5 fields, }, ]) succeeds via export and zero-alloc helper.
+    let exact: Vec<u8> = Vec.filled(9u64, 99u8)
+    let count: u32 = studio_json_tones(raw.view_of(), mut exact.items.slice_mut(0, 9u64))
+    assert count == 9u32
+    assert exact[0] == 0u8
+    assert exact[1] == 0u8
+    assert exact[2] == 2u8
+    assert exact[3] == 1u8
+    assert exact[4] == 2u8
+    assert exact[5] == 3u8
+    assert exact[6] == 4u8
+    assert exact[7] == 0u8
+    assert exact[8] == 0u8
+
+    let exact2: Vec<u8> = Vec.filled(9u64, 99u8)
+    assert run_tones_zero_alloc(raw.view_of(), mut exact2.items.slice_mut(0, 9u64)) == 9u32
+    for idx in 0u64..9u64 {
+        assert exact2[idx] == exact[idx]
+    }
+
+    // Empty input and blank lines count one structural byte per line.
+    let empty_out: Vec<u8> = Vec.filled(4u64, 99u8)
+    assert studio_json_tones([], mut empty_out.items.slice_mut(0, 0u64)) == 0u32
+    assert studio_json_tones([], mut empty_out.items.slice_mut(0, 1u64)) == 1u32
+    assert empty_out[0] == 0u8
+
+    let blanks: Vec<u8> = std.bytes.of_str("[\n\n]")
+    assert studio_json_tones(blanks.view_of(), mut empty_out.items.slice_mut(0, 3u64)) == 3u32
+    assert empty_out[0] == 0u8
+    assert empty_out[1] == 0u8
+    assert empty_out[2] == 0u8
+}

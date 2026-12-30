@@ -1,0 +1,950 @@
+namespace studio_desktop
+
+priv fn mk_key_ev(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: ui.InputKind.Key { key, repeat: false }
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect { x: 240.0, y: 120.0, w: 800.0, h: 300.0 }
+        mods
+        time_ns: 0u64
+    }
+}
+
+priv fn mk_text_ev(text: str) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: ui.InputKind.Text { text: text.clone() }
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect { x: 240.0, y: 120.0, w: 800.0, h: 300.0 }
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+}
+
+priv fn make_test_store(kind: domain.EngineKind) -> engine.MemoryStore {
+    let store: engine.MemoryStore = engine.MemoryStore.new(kind)
+    let schema_name: str = if kind == .ClickHouse { "default" } else { "public" }
+    store.add_table(domain.TableMeta {
+        schema: schema_name
+        name: "events"
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false },
+            domain.ColumnMeta { name: "event_type", data_type: "String", nullable: false },
+        ]
+    })
+    store
+}
+
+test "CodeEditor supports multiline typing, selection, copy, cut, paste, and undo/redo" {
+    let ed: CodeEditor = CodeEditor.new("SELECT 1", .Sql)
+    assert ed.text() == "SELECT 1"
+
+    assert ed.handle_input(mk_key_ev(.Enter, ui.Mods {}), false) == EditorOutcome.TextChanged("SELECT 1\n", 9u64)
+    assert ed.handle_input(mk_text_ev("FROM events"), false) == EditorOutcome.TextChanged("SELECT 1\nFROM events", 20u64)
+
+    let _sel: EditorOutcome = ed.handle_input(mk_key_ev(.Char { ch: 97u32 }, ui.Mods { cmd: true }), false)
+    assert ed.selected_text() == "SELECT 1\nFROM events"
+    assert ed.handle_input(mk_key_ev(.Char { ch: 99u32 }, ui.Mods { cmd: true }), false) == EditorOutcome.Copy("SELECT 1\nFROM events")
+
+    assert ed.handle_input(mk_key_ev(.Char { ch: 120u32 }, ui.Mods { cmd: true }), false) == EditorOutcome.Copy("SELECT 1\nFROM events")
+    assert ed.text() == ""
+
+    assert ed.paste("SELECT id\nFROM events") == EditorOutcome.TextChanged("SELECT id\nFROM events", 21u64)
+
+    assert ed.handle_input(mk_key_ev(.Char { ch: 122u32 }, ui.Mods { cmd: true }), false) == EditorOutcome.TextChanged("", 0u64)
+    assert ed.handle_input(mk_key_ev(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }), false) == EditorOutcome.TextChanged("SELECT id\nFROM events", 21u64)
+}
+
+test "CodeEditor double-click selects word and triple-click selects line" {
+    let ed: CodeEditor = CodeEditor.new("SELECT event_type\nFROM events", .Sql)
+    let rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 200.0 }
+    let dbl: ui.InputEvent = ui.InputEvent {
+        kind: ui.InputKind.Down { button: .Left, clicks: 2u32 }
+        x: 132.0
+        y: 14.0
+        rect
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let _r1: EditorOutcome = ed.handle_input(dbl, false)
+    assert ed.selected_text() == "event_type"
+
+    let tri: ui.InputEvent = ui.InputEvent {
+        kind: ui.InputKind.Down { button: .Left, clicks: 3u32 }
+        x: 132.0
+        y: 14.0
+        rect
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let _r2: EditorOutcome = ed.handle_input(tri, false)
+    assert ed.selected_text() == "SELECT event_type\n"
+}
+
+test "CodeEditor bounds horizontal scrolling and clips SQL behind the gutter" {
+    let ed: CodeEditor = CodeEditor.new("SELECT 1", .Sql)
+    let wheel: ui.InputEvent = ui.InputEvent {
+        kind: .Wheel { dx: 10000.0, dy: 0.0, precise: true }
+        x: 90.0
+        y: 20.0
+        rect: ui.Rect.new(0.0, 0.0, 200.0, 80.0)
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let _ = ed.handle_input(wheel, false)
+    assert ed.scroll_x == 0.0
+
+    let sql: str = "SELECT 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz'"
+    ed.reset_text(sql, 0u64)
+    let _ = ed.handle_input(wheel, false)
+    assert ed.scroll_x > 0.0 && ed.scroll_x < 400.0
+    assert ed.point_to_offset(199.0, EDITOR_PAD_Y) == sql.len()
+    assert ed.point_to_offset(5.0, EDITOR_PAD_Y) == 0u64
+
+    let scene = ui.Scene.new<u64>(200.0, 80.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(ed, mut window, ui.OutlineText {}, |editor, mut v| {
+        draw_code_editor(editor, mut v, "sql", .Fill, 13.0, false, |move _event, _width| .Pass)
+    })
+    let frame = ui.engine.FrameBuffers.new()
+    frame.ensure_for(scene.slab.v.decl, scene.slab.shown)
+    ui.engine.encode_gpu(scene.slab.v.decl, scene.slab.shown, .Dark, mut frame)
+    let sql_visible: bool = false
+    for run in frame.runs {
+        let off: u64 = run.byte_off.to_u64()
+        let len: u64 = run.byte_len.to_u64()
+        let ink: str = std.text.from_utf8_lossy(scene.slab.v.decl.bytes.view_of()[off..off + len])
+        if ink.starts_with("'abc") {
+            let clip = std.simd.f32x4.to_array(run.clip)
+            assert clip[0u64] >= EDITOR_GUTTER_W
+            assert clip[2u64] <= 200.0
+            sql_visible = true
+        }
+    }
+    assert sql_visible
+
+    ed.sync_external_text("SELECT 1", 8u64)
+    assert ed.scroll_x == 0.0
+}
+
+test "Native connection dialog is centered below the title bar" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.set_viewport(1280.0, 820.0)
+    app.connection_open = true
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT 1", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/layout")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, |s, mut v| {
+        draw(WinId.Main, s, mut v)
+    })
+    let dialog = ui.key("root").child("conn_backdrop").child("conn_card")
+    let .Some(card) = scene.rect_of(dialog) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(card.x + card.w / 2.0 - 640.0) < 1.0
+    assert std.f32.abs(card.y + card.h / 2.0 - (820.0 + titlebar_inset()) / 2.0) < 1.0
+    assert card.w <= 540.0
+    let dialog_body = ui.key("root").child("conn_backdrop").child("conn_card").child("conn_body")
+    assert scene.rect_of(dialog_body.child("svc_col")).is_none()
+
+    let tabs = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay").child("desktop_layers").child("root_desktop")
+        .child("d_main").child("top_tabbar")
+    let .Some(tab_bar) = scene.rect_of(tabs) else {
+        assert false
+        return
+    }
+    assert tab_bar.y == titlebar_inset()
+}
+
+priv fn layout_draw(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    draw(WinId.Main, s, mut v)
+}
+
+priv fn layout_on(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
+    if msg is .Studio(studio_msg) { s.app.dispatch(studio_msg) }
+    move cmds
+}
+
+test "Native toolbar leaves room beside the name and the Services menu overlays the explorer" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.set_viewport(1280.0, 820.0)
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT 1", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/layout")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let layers = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay").child("desktop_layers")
+    let root = layers.child("root_desktop")
+    let .Some(root_rect) = scene.rect_of(root) else { assert false; return }
+    let .Some(shortcut_rect) = scene.rect_of(layers.child("shortcut_bar")) else { assert false; return }
+    assert shortcut_rect.y >= root_rect.y + root_rect.h - 1.0
+    assert shortcut_rect.y > 700.0
+    let toolbar = root.child("d_main").child("ed_toolbar")
+    let sidebar = root.child("d_sidebar")
+    let sidebar_content = sidebar.child("sidebar_content")
+    let tabs = sidebar_content.child("exp_tabs")
+    let search = sidebar_content.child("exp_body").child("res_search_field")
+    assert scene.rect_of(toolbar.child("tb_right").child("btn_conn_sel")).is_none()
+    let .Some(name) = scene.rect_of(toolbar.child("query_name").child("qname_field")) else { assert false; return }
+    let .Some(actions) = scene.rect_of(toolbar.child("tb_right")) else { assert false; return }
+    assert name.w > 140.0 && name.w <= 240.0
+    assert actions.x - name.x - name.w > 50.0
+    assert std.f32.abs(actions.x + actions.w - 1266.0) < 1.0
+    let tabs_before = scene.rect_of(tabs)
+    let search_before = scene.rect_of(search)
+    assert tabs_before.is_some() && search_before.is_some()
+    let .Some(sidebar_rect) = scene.rect_of(sidebar) else { assert false; return }
+    let .Some(search_rect) = search_before else { assert false; return }
+    let .Some(table_tab_rect) = scene.rect_of(tabs.child("etab_t_col")) else { assert false; return }
+    assert search_rect.x - sidebar_rect.x >= 13.0
+    assert table_tab_rect.x - sidebar_rect.x >= 13.0
+    let qtab = root.child("d_main").child("top_tabbar").child("tabs_left").child("qtab_grp_0").child("qtab_0")
+    let .Some(title_rect) = scene.rect_of(qtab.child("qtab_title_0")) else { assert false; return }
+    let .Some(dot_rect) = scene.rect_of(qtab.child("qtab_dot_0")) else { assert false; return }
+    assert dot_rect.x - (title_rect.x + title_rect.w) >= 5.5
+
+    scene.input_with(mut state, .Activate { id: sidebar_content.child("sb_top_hdr").child("svc_card") }, layout_draw, layout_on)
+    assert state.app.service_menu_open
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    assert scene.rect_of(tabs) == tabs_before
+    assert scene.rect_of(search) == search_before
+    let manage = sidebar.child("svc_dropdown_wrap").child("svc_dropdown").child("svc_add_new")
+    let .Some(button) = scene.rect_of(manage) else { assert false; return }
+    let x = button.x + button.w / 2.0
+    let y = button.y + button.h / 2.0
+    scene.input_with(mut state, .Down { x, y }, layout_draw, layout_on)
+    scene.input_with(mut state, .Up { x, y }, layout_draw, layout_on)
+    assert state.app.connection_open && !state.app.service_menu_open
+}
+
+test "Native tabs keep consistent margins and place dirty dots before close" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.set_viewport(1280.0, 820.0)
+    app.dispatch(studio_ui.Msg.NewTab)
+    app.dispatch(studio_ui.Msg.NewTab)
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT 1", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/tab-layout")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let tabs = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay").child("desktop_layers").child("root_desktop")
+        .child("d_main").child("top_tabbar").child("tabs_left")
+    let .Some(base_group) = scene.rect_of(tabs.child("qtab_grp_0")) else { assert false; return }
+    let .Some(base_title) = scene.rect_of(tabs.child("qtab_grp_0").child("qtab_0").child("qtab_title_0")) else { assert false; return }
+    let .Some(base_dot) = scene.rect_of(tabs.child("qtab_grp_0").child("qtab_0").child("qtab_dot_0")) else { assert false; return }
+    let .Some(base_close) = scene.rect_of(tabs.child("qtab_grp_0").child("qtab_x_0")) else { assert false; return }
+    assert base_title.x - base_group.x >= 11.0
+    assert base_group.w < 125.0
+    assert std.f32.abs(base_dot.x - (base_title.x + base_title.w) - 12.0) < 0.6
+    assert std.f32.abs(base_close.x - (base_dot.x + base_dot.w) - 6.0) < 0.6
+    for ti in 1u64..3u64 {
+        let .Some(group) = scene.rect_of(tabs.child("qtab_grp_$ti")) else { assert false; return }
+        let .Some(title) = scene.rect_of(tabs.child("qtab_grp_$ti").child("qtab_$ti").child("qtab_title_$ti")) else { assert false; return }
+        let .Some(dot) = scene.rect_of(tabs.child("qtab_grp_$ti").child("qtab_$ti").child("qtab_dot_$ti")) else { assert false; return }
+        let .Some(close) = scene.rect_of(tabs.child("qtab_grp_$ti").child("qtab_x_$ti")) else { assert false; return }
+        assert group.w < 125.0
+        assert std.f32.abs(title.x - group.x - (base_title.x - base_group.x)) < 0.5
+        assert std.f32.abs(dot.x - (title.x + title.w) - 12.0) < 0.6
+        assert std.f32.abs(close.x - (dot.x + dot.w) - 6.0) < 0.6
+    }
+}
+
+test "CodeEditor drives live StudioApp autocomplete via caret sync and Tab acceptance" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-ac")
+    sess.connected = true
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("ch-ac-test", .ClickHouse) } {
+                        let _c: Option<str> = drain_pending_actions(mut app, mut sess)
+                        app.dismiss_connection()
+                        let ed: CodeEditor = CodeEditor.new("SELECT * FROM ev", .Sql)
+                        app.set_sql_with_caret(ed.text(), ed.sel.caret)
+                        assert app.completion_open
+                        assert !app.completion_items.is_empty()
+
+                        assert ed.handle_input(mk_key_ev(.Tab, ui.Mods {}), true) == .CompletionAccept
+                        assert app.accept_completion()
+                        let tab: studio_ui.QueryTab = app.active_tab_view()
+                        assert tab.sql.contains("events")
+                        ed.sync_external_text(tab.sql, tab.caret)
+                        assert ed.text() == tab.sql
+                        assert ed.sel.caret == tab.caret
+                        sess.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "disconnected desktop refuses demo execution and prompts to connect" {
+    let store: engine.MemoryStore = empty_placeholder_store()
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-disc")
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("placeholder", .ClickHouse) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.pending_actions = []
+                        app.connection_state = "Disconnected"
+                        app.connection_open = false
+                        app.pending_actions.push(studio_ui.PendingAction {
+                            kind: "run_sql"
+                            sql: "SELECT 1"
+                        })
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        assert !sess.connected
+                        assert app.connection_open
+                        assert app.active_tab_view().is_error
+                        sess.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "drain_pending_actions runs SQL with trailing semicolon directly and records elapsed ms" {
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    store.set_canned_result(
+        "SELECT 1 AS ok",
+        domain.QueryResult {
+            columns: [domain.ColumnMeta { name: "ok", data_type: "UInt8", nullable: false }]
+            rows: [[domain.CellValue.Int64(1i64)]]
+            row_count: 1u64
+        },
+    )
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-run")
+    sess.connected = true
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("ch-direct-test", .ClickHouse) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.set_connection_field(3u64, "top-secret-password")
+                        app.pending_actions.push(studio_ui.PendingAction {
+                            kind: "copy"
+                            copy_text: "SELECT 1"
+                        })
+                        let clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        assert clip == .Some("SELECT 1")
+                        assert app.connection_epoch == 1u64
+
+                        app.pending_actions.push(studio_ui.PendingAction {
+                            kind: "run_sql"
+                            sql: "SELECT 1 AS ok;"
+                            expected_epoch: 1u64
+                        })
+                        let _clip2: Option<str> = drain_pending_actions(mut app, mut sess)
+                        let tab: studio_ui.QueryTab = app.active_tab_view()
+                        assert tab.result is .Some(_)
+                        assert tab.exec_ms is .Some(_)
+                        assert !tab.is_error
+                        sess.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv layer SigErrorQueriesRouter(move store: engine.MemoryStore): engine.ConnectionRouter {
+    defer engine.MemoryStore.release(move store)
+
+    fn status() -> engine.ConnectionStatus {
+        engine.ConnectionStatus {
+            mode: .ClickHouse
+            engine: .ClickHouse
+            epoch: 2u64
+            connection_id: "ch-live-mock"
+            target_summary: "http://127.0.0.1:8123/default (user=default)"
+            configured_profiles: []
+            runtime_dsn_allowed: true
+        }
+    }
+    fn test_connection(_target: engine.SwitchTarget) -> engine.ProbeReport fails { engine.ConnectionError } {
+        engine.ProbeReport { ok: true, engine: .ClickHouse, target_summary: "http://127.0.0.1:8123/default", latency_ms: 1u64 }
+    }
+    fn switch_connection(_req: engine.SwitchRequest) -> engine.ConnectionStatus fails { engine.ConnectionError } {
+        engine.ConnectionStatus {
+            mode: .ClickHouse
+            engine: .ClickHouse
+            epoch: 2u64
+            connection_id: "ch-live-mock"
+            target_summary: "http://127.0.0.1:8123/default (user=default)"
+            configured_profiles: []
+            runtime_dsn_allowed: true
+        }
+    }
+    fn list_services() -> Vec<engine.ServiceSummary> { [] }
+    fn save_service(_input: engine.ServiceCreateInput) -> engine.ServiceSummary fails { engine.ConnectionError } {
+        fail engine.ConnectionError.RuntimeDsnDisabled
+    }
+    fn delete_service(_id: str) fails { engine.ConnectionError } {
+        fail engine.ConnectionError.RuntimeDsnDisabled
+    }
+    fn acquire_pin() -> engine.ConnectionPin fails { engine.ConnectionError } {
+        engine.ConnectionPin.from_lease(1u64, engine.ConnectionScope { epoch: 2u64, engine: .ClickHouse, connection_id: "ch-live-mock" })
+    }
+    fn release_pin(move pin: engine.ConnectionPin) {
+        let _id: u64 = pin.consume()
+    }
+    fn introspect_schema(_pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        provide { engine.QueryEngine.Memory(store.share()) } {
+            engine.QueryEngine.introspect_schema()?
+        }
+    }
+    fn explain(_pin: engine.ConnectionPin, _sql: str, _params: [domain.ParamSpec]) fails { engine.Error } {}
+    fn save_query(_pin: engine.ConnectionPin, _input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
+        fail engine.Error.QueryFailed("unused")
+    }
+    fn get_query(_pin: engine.ConnectionPin, _name: str, _version: Option<u64>) -> domain.SavedQuery fails { engine.Error } {
+        fail engine.Error.QueryFailed("unused")
+    }
+    fn list_queries(_pin: engine.ConnectionPin) -> Vec<domain.SavedQuery> fails { engine.Error } {
+        fail engine.Error.SignatureError("saved query signed by another key")
+    }
+    fn execute_compiled(_pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)]) -> domain.QueryResult fails { engine.Error } {
+        provide { engine.QueryEngine.Memory(store.share()) } {
+            engine.QueryEngine.execute_compiled(compiled, bound)?
+        }
+    }
+}
+
+test "refresh_all loads schema cleanly even when saved_queries fails SignatureError" {
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-sig")
+    sess.connected = true
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { SigErrorQueriesRouter(move store) } {
+                    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                    let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                    assert app.active_workspace_view().tables.len() == 1u64
+                    assert !app.active_tab_view().is_error
+                    sess.cleanup()
+                }
+            }
+        }
+    }
+}
+
+test "A direct connection shows its optional name after connecting and refreshing" {
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/connection-name")
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.pending_actions = []
+    app.set_connection_engine(.ClickHouse)
+    app.set_save_as_service(false)
+    app.set_connection_field(5u64, "  Analytics West  ")
+    app.submit_connection()
+
+    provide { std.sys.Host, http.Client.Stub(.empty()), SigErrorQueriesRouter(move store) } {
+        let _ = drain_pending_actions(mut app, mut sess)
+        assert sess.connected
+        assert app.active_service_id.is_none()
+        assert app.active_workspace_view().label == "Analytics West"
+
+        app.pending_actions.push(studio_ui.PendingAction { kind: "load_status" })
+        let _ = drain_pending_actions(mut app, mut sess)
+        assert app.active_workspace_view().label == "Analytics West"
+
+        app.set_connection_field(5u64, "")
+        app.submit_connection()
+        let _ = drain_pending_actions(mut app, mut sess)
+        assert app.active_workspace_view().label == app.target_summary
+        sess.cleanup()
+    }
+}
+
+test "500k-row QueryResult renders, pages, and switches to JSON tab without hanging" {
+    let n: u64 = 500_000u64
+    let rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        rows.push([domain.CellValue.Int64(i.to_i64())])
+    }
+    let big: domain.QueryResult = domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "number", data_type: "UInt64", nullable: false }]
+        rows
+        row_count: n
+    }
+
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.pending_actions = []
+    app.connection_state = "Connected"
+    app.connection_open = false
+    app.set_viewport(1280.0, 820.0)
+    app.apply_result(move big)
+
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-500k")
+    sess.connected = true
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT * FROM numbers(500000)", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: sess
+        inspector: CellInspectorState.closed()
+    }
+    sync_editors_from_app(mut state)
+
+    // Render 20 consecutive frames + page forward + switch to JSON tab.
+    // Previously this cloned 500k rows ~15x per frame and OOM-crashed.
+    let v: ui.View<DesktopMsg> = ui.View.empty(1280.0, 820.0)
+    for _frame in 0u64..20u64 {
+        v.begin()
+        draw(WinId.Main, state, mut v)
+        v.finish_build()
+    }
+    state.app.dispatch(studio_ui.Msg.NextPage)
+    state.app.dispatch(studio_ui.Msg.SetResultTab(.Json))
+    sync_editors_from_app(mut state)
+    v.begin()
+    draw(WinId.Main, state, mut v)
+    v.finish_build()
+
+    let wi: u64 = state.app.active_ws
+    let ti: u64 = state.app.workspaces[wi].active_tab_idx
+    assert state.app.workspaces[wi].tabs[ti].row_page == 1u64
+    assert !state.app.workspaces[wi].tabs[ti].result_json.is_empty()
+}
+
+priv fn run_100mb_cell_inspector_scenario() fails { result_store.StoreError, std.sys.IoError } {
+    let total_size: u64 = 104_857_600u64
+    let spill_path: str = "/mem/spill-100mb/result-1.spill"
+    let export_path: str = "/mem/spill-100mb/export-cell-1.txt"
+
+    provide { std.sys.MemFs } {
+        let (bref, store): (domain.BlobRef, result_store.SpillStore) = {
+            let w: result_store.SpillWriter = result_store.SpillWriter.open(spill_path, result_store.DEFAULT_MAX_SPILL_BYTES)?
+            errdefer w.abort()
+            let b: result_store.BlobBuilder = w.begin_blob()
+            let head_marker: str = "HEAD-0000:"
+            let tail_marker: str = ":TAIL-100MB"
+            let chunk_sz: u64 = 1_048_576u64
+            let fill_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk_sz)
+            for _i in 0u64..chunk_sz {
+                fill_chunk.push_byte(88u8)
+            }
+            // Write 100 MiB total: head_marker + padding + tail_marker
+            w.write_blob_chunk(mut b, std.bytes.of_str(head_marker).view_of())?
+            let mid_total: u64 = total_size - head_marker.len() - tail_marker.len()
+            let written: u64 = 0u64
+            while written < mid_total {
+                let rem: u64 = mid_total - written
+                let take: u64 = if rem < chunk_sz { rem } else { chunk_sz }
+                w.write_blob_chunk(mut b, fill_chunk.view_of()[0..take])?
+                written += take
+            }
+            w.write_blob_chunk(mut b, std.bytes.of_str(tail_marker).view_of())?
+            let bref_inner: domain.BlobRef = w.finish_blob(move b)
+            let store_inner: result_store.SpillStore = w.finish()
+            (bref_inner, store_inner)
+        }
+        assert bref.byte_len == total_size
+        assert bref.preview.starts_with("HEAD-0000:")
+        assert std.sys.Fs.exists(spill_path)?
+
+        let res: domain.QueryResult = domain.QueryResult {
+            columns: [
+                domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false },
+                domain.ColumnMeta { name: "payload", data_type: "String", nullable: false },
+            ]
+            rows: [[domain.CellValue.Int64(42i64), domain.CellValue.Blob(bref)]]
+            row_count: 1u64
+        }
+
+        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+        app.pending_actions = []
+        app.connection_state = "Connected"
+        app.connection_open = false
+        app.set_viewport(1280.0, 820.0)
+        app.apply_result(move res)
+
+        let sess: DesktopSession = DesktopSession.new("/mem/spill-100mb")
+        sess.connected = true
+        sess.replace_spill(move store)
+
+        let state: DesktopState = DesktopState {
+            app
+            sql_editor: CodeEditor.new("SELECT 42 AS id, repeat('X', 104857600) AS payload", .Sql)
+            json_viewer: CodeEditor.new("", .JsonReadOnly)
+            session: sess
+            inspector: CellInspectorState.closed()
+        }
+        sync_editors_from_app(mut state)
+
+        let v: ui.View<DesktopMsg> = ui.View.empty(1280.0, 820.0)
+        for _frame in 0u64..10u64 {
+            v.begin()
+            draw(WinId.Main, state, mut v)
+            v.finish_build()
+        }
+
+        // Open Cell Inspector on the 100 MiB Blob cell
+        open_inspector_for_cell(mut state, 0u64, 1u64)
+        assert state.inspector.open
+        assert state.inspector.col_name == "payload"
+        assert state.inspector.row_num == 1u64
+        assert state.inspector.byte_len == total_size
+        assert state.inspector.window_offset == 0u64
+        assert state.inspector.viewer.text().len() == result_store.DEFAULT_WINDOW_BYTES
+        assert state.inspector.viewer.text().starts_with("HEAD-0000:")
+
+        // Render 5 frames with Cell Inspector modal open
+        for _frame in 0u64..5u64 {
+            v.begin()
+            draw(WinId.Main, state, mut v)
+            v.finish_build()
+        }
+
+        // Seek to final 64 KiB window and verify tail marker
+        let end_off: u64 = total_size - result_store.DEFAULT_WINDOW_BYTES
+        state.inspector.load_window(state.session.active_spill, end_off)
+        assert state.inspector.window_offset == end_off
+        assert state.inspector.viewer.text().len() == result_store.DEFAULT_WINDOW_BYTES
+        assert state.inspector.viewer.text().ends_with(":TAIL-100MB")
+
+        // Stream-export the full 100 MiB cell to disk
+        let exported_bytes: u64 = state.session.active_spill.export_blob_to_file(state.inspector.blob_id, export_path)?
+        assert exported_bytes == total_size
+        assert std.sys.Fs.exists(export_path)?
+
+        // Cleanup removes spill file cleanly
+        state.inspector.close()
+        state.session.cleanup()
+        assert !state.inspector.open
+        assert !std.sys.Fs.exists(spill_path)?
+    }
+}
+
+test "100 MB cell spills to disk, opens in Cell Inspector with 64 KB windowing, exports, and cleans up" {
+    let ok: bool = try {
+        run_100mb_cell_inspector_scenario()?
+        true
+    } catch {
+        result_store.StoreError.CapExceeded { .. } | result_store.StoreError.BlobNotFound(_) | result_store.StoreError.Io(_) | std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+test "desktop direct execution applies parameterized result view wrapper and strips trailing semicolon" {
+    let store: engine.MemoryStore = make_test_store(.Postgres)
+    let store_check: engine.MemoryStore = store.share()
+    defer engine.MemoryStore.release(move store_check)
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-view-direct")
+    sess.connected = true
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+        domain.ColumnMeta { name: "event_type", data_type: "String", nullable: false }
+    ]
+    let view: result_view.GridView = result_view.GridView {
+        sort: [result_view.SortSpec { column: 0u64, direction: .Desc }]
+        filters: [result_view.FilterSpec { column: 1u64, op: .Eq, value: "click" }]
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("view-direct-test", .Postgres) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.pending_actions = []
+                        app.connection_open = false
+                        app.pending_actions.push(studio_ui.PendingAction {
+                            kind: "run_sql"
+                            sql: "SELECT id, event_type FROM events WHERE id > :min_id;"
+                            param_pairs: [studio_ui.ParamDraft { name: "min_id", value: "5" }]
+                            view
+                            view_columns: cols
+                        })
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        assert !app.active_tab_view().is_error
+                        let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+                        assert execs.len() == 1u64
+                        assert execs[0].sql.contains("FROM (SELECT id, event_type FROM events WHERE id > $1\n) AS \"_bb\"(\"_c0\", \"_c1\")")
+                        assert execs[0].sql.contains("WHERE \"_bb\".\"_c1\" = $2")
+                        assert execs[0].sql.contains("ORDER BY \"_bb\".\"_c0\" DESC NULLS LAST")
+                        assert !execs[0].sql.contains("click")
+                        assert execs[0].bound.len() == 2u64
+                        assert execs[0].bound[0] == ("min_id", "5")
+                        assert execs[0].bound[1].0 == "__bb_f_0"
+                        assert execs[0].bound[1].1 == "click"
+                        sess.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "desktop ClickHouse streaming path uses result view wrapper and typed native parameters" {
+    let body: str = "[\"id\",\"event_type\"]\n[\"UInt64\",\"String\"]\n[\"1\",\"zeta\"]\n[\"2\",\"alpha\"]\n"
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(http.Method.Post, http.StubMatch.Any, 200u16, body),
+    )
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-stream-view")
+    sess.connected = true
+    sess.active_ch = .Some(engine_ch.Config {
+        base_url: "http://127.0.0.1:8123"
+        database: "default"
+        user: "default"
+    })
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+        domain.ColumnMeta { name: "event_type", data_type: "String", nullable: false }
+    ]
+    let view: result_view.GridView = result_view.GridView {
+        sort: [result_view.SortSpec { column: 0u64, direction: .Asc }]
+        filters: [result_view.FilterSpec { column: 1u64, op: .Eq, value: "alpha" }]
+        expressions: [result_view.ExpressionFilter { column: 1u64, expression: "startsWith({{col}}, 'al')" }]
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Stub(move cfg) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("ch-stream-view", .ClickHouse) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.pending_actions = []
+                        app.connection_open = false
+                        app.pending_actions.push(studio_ui.PendingAction {
+                            kind: "run_sql"
+                            sql: "SELECT id, event_type FROM events WHERE id > :min_id"
+                            param_pairs: [studio_ui.ParamDraft { name: "min_id", value: "1" }]
+                            view
+                            view_columns: cols
+                        })
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        let tab: studio_ui.QueryTab = app.active_tab_view()
+                        assert !tab.is_error
+                        let .Some(res) = tab.result else {
+                            assert false
+                            return
+                        }
+                        assert res.row_count == 2u64
+                        assert res.columns[0].name == "id"
+                        assert res.columns[1].name == "event_type"
+                        let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+                        assert requests.len() == 1u64
+                        let req: http.ClientRequest = requests[0].clone()
+                        let .Text { data: sql_body } = req.body else {
+                            assert false
+                            return
+                        }
+                        assert sql_body.contains("FROM (SELECT id, event_type FROM events WHERE id > {min_id:Int64}\n) AS \"_bb\"(\"_c0\", \"_c1\")")
+                        assert sql_body.contains("WHERE \"_bb\".\"_c1\" = {__bb_f_0:String}")
+                        assert sql_body.contains("AND (startsWith(\"_bb\".\"_c1\", 'al'))")
+                        assert sql_body.contains("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST")
+                        assert !sql_body.contains("alpha")
+                        assert req.url.contains("param_min_id=1")
+                        assert req.url.contains("param___bb_f_0=alpha")
+                        sess.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+test "Native expression filter dialog renders the native field and applies the expression through pending actions" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.dismiss_connection()
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+            domain.ColumnMeta { name: "status", data_type: "String", nullable: false }
+        ]
+        rows: [[domain.CellValue.Int64(1i64), domain.CellValue.Text("paid")]]
+        row_count: 1u64
+    }
+    app.apply_result(res)
+    app.set_sql("SELECT id, status FROM orders")
+    app.pending_actions = []
+    app.dispatch(studio_ui.Msg.OpenExpressionEditor(1u64))
+    assert app.expression_editor.is_some()
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT id, status FROM orders", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/expr-dialog")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let card = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
+        .child("expr_dialog_root").child("expr_dialog_pos").child("expr_dialog_card")
+    assert scene.rect_of(card).is_some()
+    assert scene.rect_of(card.child("expr_input").child("expr_input_field")).is_some()
+    assert scene.rect_of(card.child("expr_actions").child("expr_apply")).is_some()
+
+    state.app.dispatch(studio_ui.Msg.SetExpressionDraft("lower({{col}}) = 'paid'"))
+    let .Some(edited) = state.app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert edited.draft == "lower({{col}}) = 'paid'"
+    state.app.dispatch(studio_ui.Msg.ApplyExpressionFilter)
+    let tab: studio_ui.QueryTab = state.app.active_tab_view()
+    assert tab.view_expressions.len() == 1u64
+    assert tab.view_expressions[0].column == 1u64
+    assert tab.view_expressions[0].expression == "lower({{col}}) = 'paid'"
+    assert state.app.expression_editor.is_none()
+    let closed_scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let closed_window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = closed_scene.step_outline_with(state, mut closed_window, ui.OutlineText {}, layout_draw)
+    assert closed_scene.rect_of(card).is_none()
+    let payload: Option<str> = state.app.take_pending_action_json()
+    let .Some(json) = payload else {
+        assert false
+        return
+    }
+    assert json.contains("\"expressions\"")
+    assert json.contains("\"column\":1")
+    assert json.contains("lower({{col}}) = 'paid'")
+}
+
+test "Desktop EscapePressed closes expression editor and column menu overlays" {
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/escape-overlays")
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("ch-escape-test", .ClickHouse) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.dismiss_connection()
+                        app.pending_actions = []
+                        app.set_viewport(1280.0, 820.0)
+                        let res: domain.QueryResult = domain.QueryResult {
+                            columns: [
+                                domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+                                domain.ColumnMeta { name: "status", data_type: "String", nullable: false }
+                            ]
+                            rows: [[domain.CellValue.Int64(1i64), domain.CellValue.Text("paid")]]
+                            row_count: 1u64
+                        }
+                        app.apply_result(res)
+                        app.set_sql("SELECT id, status FROM orders")
+                        app.pending_actions = []
+                        app.dispatch(studio_ui.Msg.OpenColumnMenu(1u64, 100i32, 120i32))
+                        assert app.column_menu.is_some()
+                        let state: DesktopState = DesktopState {
+                            app
+                            sql_editor: CodeEditor.new("SELECT id, status FROM orders", .Sql)
+                            json_viewer: CodeEditor.new("", .JsonReadOnly)
+                            session: sess
+                            inspector: CellInspectorState.closed()
+                        }
+                        let cmds: ui.Cmds<DesktopMsg> = ui.Cmds.new()
+                        update(mut state, DesktopMsg.EscapePressed, mut cmds)
+                        assert state.app.column_menu.is_none()
+
+                        state.app.dispatch(studio_ui.Msg.OpenExpressionEditor(1u64))
+                        assert state.app.expression_editor.is_some()
+                        let cmds2: ui.Cmds<DesktopMsg> = ui.Cmds.new()
+                        update(mut state, DesktopMsg.EscapePressed, mut cmds2)
+                        assert state.app.expression_editor.is_none()
+                        state.session.cleanup()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Native cell menu renders above the grid and respects the title-bar inset" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.dismiss_connection()
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+            domain.ColumnMeta { name: "status", data_type: "String", nullable: false }
+        ]
+        rows: [[domain.CellValue.Int64(1i64), domain.CellValue.Text("paid")]]
+        row_count: 1u64
+    }
+    app.apply_result(res)
+    app.set_sql("SELECT id, status FROM orders")
+    app.dispatch(studio_ui.Msg.OpenCellMenu(0u64, 1u64, 420i32, 300i32))
+    assert app.cell_menu.is_some()
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT id, status FROM orders", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/cell-menu")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let menu_card = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
+        .child("cell_menu_root").child("cell_menu_pos").child("cell_menu_card")
+    let .Some(card_rect) = scene.rect_of(menu_card) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(card_rect.w - 228.0) < 1.0
+    assert std.f32.abs(card_rect.x - 420.0) < 1.0
+    assert std.f32.abs(card_rect.y - 300.0) < 1.0
+    let menu_items = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
+        .child("cell_menu_root").child("cell_menu_pos").child("cell_menu_card")
+    assert scene.rect_of(menu_items.child("cell_menu_item_0")).is_some()
+    assert scene.rect_of(menu_items.child("cell_menu_item_1")).is_some()
+}
+
+test "Native error toast renders with a dismiss control above the workspace" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.dismiss_connection()
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    app.set_sql("SELECT * FROM system.tables LIMIT 25")
+    app.set_error("Result view rejected: ViewError.UnsupportedQuery")
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT * FROM system.tables LIMIT 25", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/error-toast")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let toast_card = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
+        .child("error_toast_root").child("error_toast_pos").child("error_toast_card")
+    let .Some(card) = scene.rect_of(toast_card) else {
+        assert false
+        return
+    }
+    assert card.w > 300.0 && card.w < 380.0
+    assert scene.rect_of(toast_card.child("error_toast_dismiss")).is_some()
+}

@@ -1,0 +1,168 @@
+namespace sql_intel
+
+// Public types intentionally mirror a small, transport-agnostic subset of LSP:
+// immutable document snapshots, completion items, text edits, and trigger kinds.
+// Positions in the core are UTF-8 byte offsets into the document text. An LSP
+// adapter converts to/from UTF-16 line/character positions at its boundary.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Dialect {
+    ClickHouse
+    Postgres
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogColumn {
+    pub name: str
+    pub data_type: str = ""
+    pub nullable: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogTable {
+    pub database: str
+    pub name: str
+    pub columns: Vec<CatalogColumn>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogSnapshot {
+    pub version: u64 = 0
+    pub connection_epoch: u64 = 0
+    pub default_database: str = ""
+    pub tables: Vec<CatalogTable>
+    pub functions: Vec<CatalogFunction> = []
+    pub types: Vec<str> = []
+    pub settings: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogFunction {
+    pub name: str
+    pub detail: str = "Function"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DocumentSnapshot {
+    pub id: str = ""
+    pub version: u64 = 0
+    pub text: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TriggerKind {
+    Invoked
+    Typing
+    TriggerCharacter
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionTrigger {
+    pub kind: TriggerKind
+    pub character: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompletionKind {
+    Keyword
+    Function
+    Table
+    Column
+    Database
+    Type
+    Alias
+    Setting
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TextEdit {
+    pub start: u64
+    pub end: u64
+    pub new_text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionItem {
+    pub label: str
+    pub kind: CompletionKind
+    pub detail: str = ""
+    pub documentation: str = ""
+    pub filter_text: str = ""
+    pub sort_text: str = ""
+    pub text_edit: TextEdit
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionList {
+    pub is_incomplete: bool = false
+    pub items: Vec<CompletionItem>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionRequest {
+    pub document: DocumentSnapshot
+    pub offset: u64
+    pub dialect: Dialect
+    pub trigger: CompletionTrigger
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionCapabilities {
+    pub trigger_characters: Vec<str>
+    pub resolve_support: bool = false
+    pub insert_replace_support: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExpectedToken {
+    Keyword
+    Relation
+    Expression
+    Type
+    Function
+    Database
+    Setting
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClauseKind {
+    None
+    Select
+    From
+    Join
+    Where
+    Prewhere
+    GroupBy
+    OrderBy
+    Having
+    Limit
+    Offset
+    On
+    Using
+    With
+    Union
+    Settings
+    Insert
+    Other
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RelationBinding {
+    pub database: str = ""
+    pub table: str
+    pub alias: str
+}
+
+// Editor-independent analysis result. The ClickHouse scanner fills this today;
+// a later semantic analyzer can populate the same structure without changing
+// the completion engine or its consumers.
+@derive(Eq, Show, std.Json)
+pub struct SqlContext {
+    pub clause: ClauseKind
+    pub expected: ExpectedToken
+    pub qualifier: Vec<str>
+    pub prefix: str
+    pub replacement_start: u64
+    pub replacement_end: u64
+    pub relations: Vec<RelationBinding>
+}

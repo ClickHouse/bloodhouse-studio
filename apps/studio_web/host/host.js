@@ -9,11 +9,17 @@ const EV_DOWN = 4;
 const EV_UP = 5;
 const EV_SCROLL = 6;
 
+const KEY_ENTER = 3;
+const KEY_TAB = 4;
+const KEY_UP = 7;
+const KEY_DOWN = 8;
 const KEY_ESCAPE = 11;
 const KEY_RUN_SHORTCUT = 12;
 const KEY_SAVE_SHORTCUT = 13;
 const KEY_SIDEBAR_SHORTCUT = 15;
 const KEY_NEW_QUERY_SHORTCUT = 16;
+const KEY_PAGE_UP = 17;
+const KEY_PAGE_DOWN = 18;
 
 const MAX_QUADS = 8192;
 const MAX_RUNS = 8192;
@@ -43,10 +49,21 @@ function linToSrgb(c) {
 
 function unpackBloodQuads(memBuf, ptr, count, stride) {
   const dv = new DataView(memBuf, ptr, count * stride);
-  const out = new Float32Array(count * QUAD_F32_FLOATS);
+  let baseCount = 0;
+  let overlayCount = 0;
+  for (let i = 0; i < count; i++) {
+    if ((dv.getUint32(i * stride + 36, true) & 4) !== 0) overlayCount++;
+    else baseCount++;
+  }
+  const base = new Float32Array(baseCount * QUAD_F32_FLOATS);
+  const overlay = new Float32Array(overlayCount * QUAD_F32_FLOATS);
+  let bi = 0;
+  let oi = 0;
   for (let i = 0; i < count; i++) {
     const b = i * stride;
-    const o = i * QUAD_F32_FLOATS;
+    const isOverlay = (dv.getUint32(b + 36, true) & 4) !== 0;
+    const out = isOverlay ? overlay : base;
+    const o = (isOverlay ? oi++ : bi++) * QUAD_F32_FLOATS;
     out[o + 0] = dv.getFloat32(b + 0, true);
     out[o + 1] = dv.getFloat32(b + 4, true);
     out[o + 2] = dv.getFloat32(b + 8, true);
@@ -72,10 +89,10 @@ function unpackBloodQuads(memBuf, ptr, count, stride) {
     out[o + 18] = linToSrgb(f16ToF32(dv.getUint16(b + 68, true)) * invBa);
     out[o + 19] = ba;
   }
-  return out;
+  return { base, baseCount, overlay, overlayCount };
 }
 
-function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride, textPtr, textBytes, vw, vh, dpr) {
+function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride, textPtr, textBytes, vw, vh, dpr, wantOverlay) {
   const pw = Math.max(1, Math.round(vw * dpr));
   const ph = Math.max(1, Math.round(vh * dpr));
   if (offscreen.width !== pw || offscreen.height !== ph) {
@@ -84,13 +101,14 @@ function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, vw, vh);
-  if (runCount === 0 || textBytes === 0) return;
+  if (runCount === 0 || textBytes === 0) return 0;
 
   const dv = new DataView(memBuf, runsPtr, runCount * runStride);
   const txtSlice = new Uint8Array(memBuf, textPtr, textBytes);
   const snapScale = dpr > 0 ? dpr : 1;
   const capMetricsCache = new Map();
   ctx.textBaseline = "top";
+  let drawn = 0;
   for (let i = 0; i < runCount; i++) {
     const b = i * runStride;
     const shiftX = dv.getFloat32(b + 48, true) || 0;
@@ -107,7 +125,9 @@ function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride
     const byteLen = dv.getUint32(b + 36, true);
     const sizePt = Math.max(9, dv.getUint16(b + 40, true) / 16.0);
     const face = dv.getUint8(b + 42);
-    const align = dv.getUint8(b + 43) & 3;
+    const alignRaw = dv.getUint8(b + 43);
+    if (((alignRaw & 0x80) !== 0) !== wantOverlay) continue;
+    const align = alignRaw & 3;
     const r = dv.getUint8(b + 44);
     const g = dv.getUint8(b + 45);
     const bl = dv.getUint8(b + 46);
@@ -178,7 +198,9 @@ function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride
       ctx.fillText(text, drawX, drawY);
     }
     ctx.restore();
+    drawn++;
   }
+  return drawn;
 }
 
 async function initWebGPU(canvas) {
@@ -308,37 +330,47 @@ async function initWebGPU(canvas) {
   });
 
   const uniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const quadBuf = device.createBuffer({ size: MAX_QUADS * QUAD_F32_FLOATS * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const quadBufBase = device.createBuffer({ size: MAX_QUADS * QUAD_F32_FLOATS * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  const quadBufOverlay = device.createBuffer({ size: MAX_QUADS * QUAD_F32_FLOATS * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   const uniformBG = device.createBindGroup({
     layout: quadPipeline.getBindGroupLayout(0),
     entries: [{ binding: 0, resource: { buffer: uniformBuf } }],
   });
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-  let textTex = null;
-  let textBG = null;
+  const textTargets = [null, null];
+
+  function ensureTextTarget(slot, textCanvas) {
+    let target = textTargets[slot];
+    if (!target || target.tex.width !== textCanvas.width || target.tex.height !== textCanvas.height) {
+      if (target) target.tex.destroy();
+      const tex = device.createTexture({
+        size: [textCanvas.width, textCanvas.height],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      const bg = device.createBindGroup({
+        layout: textPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: sampler },
+          { binding: 1, resource: tex.createView() },
+        ],
+      });
+      target = { tex, bg };
+      textTargets[slot] = target;
+    }
+    // Match the premultiplied blend factors so antialiased glyph edges stay thin.
+    device.queue.copyExternalImageToTexture({ source: textCanvas }, { texture: target.tex, premultipliedAlpha: true }, [textCanvas.width, textCanvas.height]);
+    return target;
+  }
 
   return {
     name: "webgpu",
-    draw(quadData, quadCount, textCanvas, vw, vh) {
+    draw(layers, vw, vh) {
       device.queue.writeBuffer(uniformBuf, 0, new Float32Array([vw, vh, 0, 0]));
-      if (quadCount > 0) device.queue.writeBuffer(quadBuf, 0, quadData);
-      if (!textTex || textTex.width !== textCanvas.width || textTex.height !== textCanvas.height) {
-        if (textTex) textTex.destroy();
-        textTex = device.createTexture({
-          size: [textCanvas.width, textCanvas.height],
-          format: "rgba8unorm",
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        textBG = device.createBindGroup({
-          layout: textPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: sampler },
-            { binding: 1, resource: textTex.createView() },
-          ],
-        });
-      }
-      // Match the premultiplied blend factors so antialiased glyph edges stay thin.
-      device.queue.copyExternalImageToTexture({ source: textCanvas }, { texture: textTex, premultipliedAlpha: true }, [textCanvas.width, textCanvas.height]);
+      if (layers.baseCount > 0) device.queue.writeBuffer(quadBufBase, 0, layers.baseData);
+      if (layers.overlayCount > 0) device.queue.writeBuffer(quadBufOverlay, 0, layers.overlayData);
+      const baseText = layers.baseTextCount > 0 ? ensureTextTarget(0, layers.baseText) : null;
+      const overlayText = layers.overlayTextCount > 0 ? ensureTextTarget(1, layers.overlayText) : null;
       const encCmd = device.createCommandEncoder();
       const pass = encCmd.beginRenderPass({
         colorAttachments: [{
@@ -348,15 +380,28 @@ async function initWebGPU(canvas) {
           clearValue: { r: 0.078, g: 0.078, b: 0.078, a: 1.0 },
         }],
       });
-      if (quadCount > 0) {
+      if (layers.baseCount > 0) {
         pass.setPipeline(quadPipeline);
         pass.setBindGroup(0, uniformBG);
-        pass.setVertexBuffer(0, quadBuf);
-        pass.draw(6, quadCount, 0, 0);
+        pass.setVertexBuffer(0, quadBufBase);
+        pass.draw(6, layers.baseCount, 0, 0);
       }
-      pass.setPipeline(textPipeline);
-      pass.setBindGroup(0, textBG);
-      pass.draw(6, 1, 0, 0);
+      if (baseText) {
+        pass.setPipeline(textPipeline);
+        pass.setBindGroup(0, baseText.bg);
+        pass.draw(6, 1, 0, 0);
+      }
+      if (layers.overlayCount > 0) {
+        pass.setPipeline(quadPipeline);
+        pass.setBindGroup(0, uniformBG);
+        pass.setVertexBuffer(0, quadBufOverlay);
+        pass.draw(6, layers.overlayCount, 0, 0);
+      }
+      if (overlayText) {
+        pass.setPipeline(textPipeline);
+        pass.setBindGroup(0, overlayText.bg);
+        pass.draw(6, 1, 0, 0);
+      }
       pass.end();
       device.queue.submit([encCmd.finish()]);
     },
@@ -459,29 +504,36 @@ function initWebGL2(canvas) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
   const uViewport = gl.getUniformLocation(quadProg, "u_viewport");
+  function drawQuads(quadData, quadCount, vw, vh) {
+    if (quadCount <= 0) return;
+    gl.useProgram(quadProg);
+    gl.uniform2f(uViewport, vw, vh);
+    gl.bindVertexArray(quadVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, quadData);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, quadCount);
+  }
+  function drawText(textCanvas) {
+    gl.useProgram(textProg);
+    gl.bindVertexArray(textVao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, textTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, textCanvas);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
   return {
     name: "webgl2",
-    draw(quadData, quadCount, textCanvas, vw, vh) {
+    draw(layers, vw, vh) {
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.clearColor(0.078, 0.078, 0.078, 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      if (quadCount > 0) {
-        gl.useProgram(quadProg);
-        gl.uniform2f(uViewport, vw, vh);
-        gl.bindVertexArray(quadVao);
-        gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, quadData);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, quadCount);
-      }
-      gl.useProgram(textProg);
-      gl.bindVertexArray(textVao);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, textTex);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, textCanvas);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      drawQuads(layers.baseData, layers.baseCount, vw, vh);
+      if (layers.baseTextCount > 0) drawText(layers.baseText);
+      drawQuads(layers.overlayData, layers.overlayCount, vw, vh);
+      if (layers.overlayTextCount > 0) drawText(layers.overlayText);
     },
   };
 }
@@ -534,6 +586,39 @@ async function boot() {
   const editPtr = alloc(editCap);
   const editors = new Map();
 
+  const completionPopup = document.createElement("div");
+  completionPopup.id = "completion-popup";
+  completionPopup.className = "completion-popup";
+  completionPopup.setAttribute("role", "listbox");
+  completionPopup.setAttribute("aria-label", "SQL completions");
+  completionPopup.hidden = true;
+  const completionList = document.createElement("div");
+  completionList.className = "completion-list";
+  completionPopup.append(completionList);
+  completionPopup.addEventListener("mousedown", (e) => {
+    const target = e.target;
+    if (target instanceof Element && target.closest(".completion-item")) e.preventDefault();
+  });
+  document.body.append(completionPopup);
+
+  const caretMirror = document.createElement("div");
+  Object.assign(caretMirror.style, {
+    position: "fixed",
+    left: "-10000px",
+    top: "0",
+    visibility: "hidden",
+    pointerEvents: "none",
+    zIndex: "-1",
+    whiteSpace: "pre",
+    overflow: "hidden",
+    margin: "0",
+  });
+  document.body.append(caretMirror);
+
+  let completionOpen = false;
+  let completionSignature = "";
+  let completionSelected = -1;
+
   const dpr = () => Math.max(1, window.devicePixelRatio || 1);
   const measureViewport = () => {
     const vv = window.visualViewport;
@@ -550,6 +635,8 @@ async function boot() {
   ex.studio_set_mac_shortcuts?.(handle, macShortcuts ? 1 : 0);
   const textCanvas = document.createElement("canvas");
   const textCtx = textCanvas.getContext("2d");
+  const overlayTextCanvas = document.createElement("canvas");
+  const overlayTextCtx = overlayTextCanvas.getContext("2d");
 
   const dialog = document.getElementById("connection-dialog");
   const form = document.getElementById("connection-form");
@@ -794,28 +881,108 @@ async function boot() {
     } catch {}
   }
 
-  async function writeClipboard(text) {
+  function copyClipboardSync(text) {
+    if (typeof document.execCommand !== "function") return false;
+    const container = (dialog && dialog.open) ? dialog : (document.body || document.documentElement);
+    if (!container) return false;
+
+    const activeEl = document.activeElement;
+    let savedInputSelection = null;
+    if (activeEl && typeof activeEl.setSelectionRange === "function") {
+      try {
+        if (typeof activeEl.selectionStart === "number" && typeof activeEl.selectionEnd === "number") {
+          savedInputSelection = {
+            start: activeEl.selectionStart,
+            end: activeEl.selectionEnd,
+            direction: activeEl.selectionDirection || "none",
+          };
+        }
+      } catch {}
+    }
+
+    const selection = window.getSelection ? window.getSelection() : null;
+    const savedRanges = [];
+    if (selection) {
+      try {
+        for (let i = 0; i < selection.rangeCount; i++) {
+          savedRanges.push(selection.getRangeAt(i).cloneRange());
+        }
+      } catch {}
+    }
+
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.readOnly = true;
+    ta.setAttribute("readonly", "");
+    ta.setAttribute("aria-hidden", "true");
+    ta.tabIndex = -1;
+    Object.assign(ta.style, {
+      position: "fixed",
+      left: "0",
+      top: "0",
+      width: "1px",
+      height: "1px",
+      padding: "0",
+      border: "0",
+      margin: "0",
+      outline: "none",
+      boxShadow: "none",
+      background: "transparent",
+      opacity: "0",
+      pointerEvents: "none",
+      fontSize: "16px",
+    });
+
+    try {
+      container.appendChild(ta);
+      try {
+        ta.focus({ preventScroll: true });
+      } catch {
+        ta.focus();
+      }
+      ta.select();
+      try {
+        ta.setSelectionRange(0, ta.value.length);
+      } catch {}
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+      if (activeEl && activeEl !== document.body && activeEl.isConnected && typeof activeEl.focus === "function") {
+        try {
+          activeEl.focus({ preventScroll: true });
+        } catch {
+          try { activeEl.focus(); } catch {}
+        }
+      }
+      if (savedInputSelection && activeEl && activeEl.isConnected) {
+        try {
+          activeEl.setSelectionRange(
+            savedInputSelection.start,
+            savedInputSelection.end,
+            savedInputSelection.direction,
+          );
+        } catch {}
+      } else if (selection) {
+        try {
+          selection.removeAllRanges();
+          for (const range of savedRanges) {
+            try { selection.addRange(range); } catch {}
+          }
+        } catch {}
+      }
+    }
+  }
+
+  async function writeClipboardFallback(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       try {
         await navigator.clipboard.writeText(text);
         return true;
       } catch {}
     }
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.left = "-9999px";
-      ta.style.top = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
+    return false;
   }
 
   function engineVariant(slug) {
@@ -979,16 +1146,45 @@ async function boot() {
             const pairs = Array.isArray(act.param_pairs) && act.param_pairs.length > 0
               ? act.param_pairs
               : (act.param_name ? [{ name: act.param_name, value: act.param_value }] : []);
-            const query = pairs
-              .filter((p) => p && p.name)
-              .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(p.value ?? "")}`)
-              .join("&");
-            const qs = query ? `?${query}` : "";
+            const view = act.view || { sort: [], filters: [], expressions: [] };
+            const hasView = (Array.isArray(view.sort) && view.sort.length > 0) ||
+              (Array.isArray(view.filters) && view.filters.length > 0) ||
+              (Array.isArray(view.expressions) && view.expressions.length > 0);
             const t0 = performance.now();
-            const r = await fetch(`/q/${encodeURIComponent(act.engine)}/${encodeURIComponent(act.name)}${qs}`, {
-              headers: authHeaders(),
-              redirect: "error",
-            });
+            let r;
+            if (hasView) {
+              const values = pairs.filter((p) => p && p.name).map(({ name, value }) => ({ name, value: value ?? "" }));
+              const params = values.map(({ name, value }) => ({
+                name,
+                ty: /^-?\d+$/.test(value) ? "Int64" : "Text",
+                required: true,
+              }));
+              r = await fetch("/api/v1/queries/execute", {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                redirect: "error",
+                body: JSON.stringify({
+                  sql: "",
+                  params,
+                  values,
+                  expected_epoch: act.expected_epoch,
+                  connection_id: act.connection_id,
+                  view,
+                  view_columns: act.view_columns || [],
+                  saved_query_name: act.name,
+                }),
+              });
+            } else {
+              const query = pairs
+                .filter((p) => p && p.name)
+                .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(p.value ?? "")}`)
+                .join("&");
+              const qs = query ? `?${query}` : "";
+              r = await fetch(`/q/${encodeURIComponent(act.engine)}/${encodeURIComponent(act.name)}${qs}`, {
+                headers: authHeaders(),
+                redirect: "error",
+              });
+            }
             const body = await r.text();
             const ms = Math.max(0, Math.round(performance.now() - t0));
             if (r.ok) {
@@ -1015,6 +1211,8 @@ async function boot() {
                 values,
                 expected_epoch: act.expected_epoch,
                 connection_id: act.connection_id,
+                view: act.view || { sort: [], filters: [], expressions: [] },
+                view_columns: act.view_columns || [],
               }),
             });
             const ms = Math.max(0, Math.round(performance.now() - t0));
@@ -1062,7 +1260,11 @@ async function boot() {
           } else if (act.kind === "copy" || act.kind === "copy_result_json") {
             const text = act.kind === "copy_result_json"
               ? document.getElementById("result-json")?.value : act.copy_text;
-            const ok = text && await writeClipboard(text);
+            let ok = false;
+            if (text) {
+              ok = copyClipboardSync(text);
+              if (!ok) ok = await writeClipboardFallback(text);
+            }
             if (!ok) writeBytes(ex.studio_set_error, "Clipboard copy blocked by browser");
           }
         } catch (err) {
@@ -1101,9 +1303,21 @@ async function boot() {
     const copiedR = rCount > 0 ? (ex.studio_copy_runs(handle, runsPtr, rCount) >>> 0) : 0;
     const copiedT = tBytes > 0 ? (ex.studio_copy_text(handle, textPtr, tBytes) >>> 0) : 0;
 
-    const quadData = copiedQ > 0 ? unpackBloodQuads(ex.memory.buffer, quadsPtr, copiedQ, quadStride) : new Float32Array(0);
-    rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr());
-    renderer.draw(quadData, copiedQ, textCanvas, vw, vh);
+    const quads = copiedQ > 0
+      ? unpackBloodQuads(ex.memory.buffer, quadsPtr, copiedQ, quadStride)
+      : { base: new Float32Array(0), baseCount: 0, overlay: new Float32Array(0), overlayCount: 0 };
+    const baseTextCount = rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), false);
+    const overlayTextCount = rasterizeTextLayer(overlayTextCanvas, overlayTextCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), true);
+    renderer.draw({
+      baseData: quads.base,
+      baseCount: quads.baseCount,
+      overlayData: quads.overlay,
+      overlayCount: quads.overlayCount,
+      baseText: textCanvas,
+      baseTextCount,
+      overlayText: overlayTextCanvas,
+      overlayTextCount,
+    }, vw, vh);
     const focusCode = ex.studio_focus_state ? (ex.studio_focus_state(handle) >>> 0) : 0;
     const cursorCode = ex.studio_cursor_code ? (ex.studio_cursor_code(handle) >>> 0) : (focusCode === 1 ? 2 : 0);
     const cursorStyle = cursorCode === 1 ? "pointer" : cursorCode === 2 ? "text" : "default";
@@ -1118,6 +1332,7 @@ async function boot() {
     canvas.dataset.wasmBytes = String(wasmBytes.byteLength);
     canvas.style.cursor = cursorStyle;
     syncEditors();
+    syncCompletion();
     syncDialog();
     window.__bloodbaas = {
       renderer: renderer.name,
@@ -1129,6 +1344,9 @@ async function boot() {
       runs: copiedR,
       textBytes: copiedT,
       wasmBytes: wasmBytes.byteLength,
+      completionOpen: completionOpen,
+      completionCount: Number(completionPopup.dataset.count || 0),
+      completionSelected: Number(completionPopup.dataset.selected || -1),
     };
   }
 
@@ -1178,6 +1396,253 @@ async function boot() {
     } finally { ex.blood_free(p, n); }
   }
 
+  function utf8ByteToJsIndex(text, byteOffset) {
+    let bytes = 0;
+    let i = 0;
+    const target = Math.max(0, Number(byteOffset) || 0);
+    while (i < text.length && bytes < target) {
+      const cp = text.codePointAt(i);
+      const units = cp > 0xffff ? 2 : 1;
+      const len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      if (bytes + len > target) break;
+      bytes += len;
+      i += units;
+    }
+    return i;
+  }
+
+  function currentSqlEdit() {
+    let found = null;
+    for (const edit of editors.values()) {
+      if (edit.kind === 1 && edit.box.isConnected) found = edit;
+    }
+    return found;
+  }
+
+  function focusedSqlEdit() {
+    const edit = currentSqlEdit();
+    return edit && document.activeElement === edit.control ? edit : null;
+  }
+
+  function readCompletionState() {
+    if (!ex.studio_completion_state) return null;
+    const n = ex.studio_completion_state(handle, editPtr, editCap) >>> 0;
+    if (!n) return null;
+    if (n <= editCap) {
+      try {
+        return JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, editPtr, n)));
+      } catch {
+        return null;
+      }
+    }
+    const p = alloc(n);
+    try {
+      ex.studio_completion_state(handle, p, n);
+      return JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, p, n)));
+    } catch {
+      return null;
+    } finally { ex.blood_free(p, n); }
+  }
+
+  function caretPoint(control, byteOffset) {
+    const style = window.getComputedStyle(control);
+    const props = [
+      "boxSizing", "width", "height",
+      "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth",
+      "paddingTop", "paddingRight", "paddingBottom", "paddingLeft",
+      "fontStyle", "fontVariant", "fontWeight", "fontStretch", "fontSize",
+      "lineHeight", "fontFamily", "textAlign", "textTransform", "textIndent",
+      "letterSpacing", "wordSpacing", "tabSize",
+    ];
+    for (const prop of props) caretMirror.style[prop] = style[prop];
+    caretMirror.style.whiteSpace = "pre";
+    caretMirror.style.overflow = "hidden";
+    const jsIndex = utf8ByteToJsIndex(control.value, byteOffset);
+    caretMirror.replaceChildren();
+    caretMirror.append(document.createTextNode(control.value.slice(0, jsIndex)));
+    const marker = document.createElement("span");
+    marker.textContent = "\u200b";
+    caretMirror.append(marker);
+    const controlRect = control.getBoundingClientRect();
+    const markerRect = marker.getBoundingClientRect();
+    const mirrorRect = caretMirror.getBoundingClientRect();
+    const relX = markerRect.left - mirrorRect.left;
+    const relY = markerRect.top - mirrorRect.top;
+    const lineH = markerRect.height || parseFloat(style.lineHeight) || 20;
+    const y = controlRect.top + relY - control.scrollTop;
+    return {
+      x: controlRect.left + relX - control.scrollLeft,
+      y,
+      bottom: y + lineH,
+    };
+  }
+
+  function positionCompletion(control, caretByte) {
+    const point = caretPoint(control, caretByte);
+    const margin = 8;
+    const width = Math.min(420, Math.max(220, window.innerWidth - margin * 2));
+    completionPopup.style.width = `${width}px`;
+    completionPopup.style.maxHeight = `${Math.max(120, Math.min(280, window.innerHeight - margin * 2))}px`;
+    completionPopup.hidden = false;
+    const popupH = completionPopup.offsetHeight;
+    let left = point.x;
+    if (left + width > window.innerWidth - margin) left = window.innerWidth - margin - width;
+    if (left < margin) left = margin;
+    let top = point.bottom + 4;
+    if (top + popupH > window.innerHeight - margin) {
+      top = point.y - popupH - 4;
+    }
+    if (top < margin) top = margin;
+    completionPopup.style.left = `${Math.round(left)}px`;
+    completionPopup.style.top = `${Math.round(top)}px`;
+    completionPopup.style.maxHeight = `${Math.max(60, Math.min(280, Math.floor(window.innerHeight - top - margin)))}px`;
+    completionPopup.dataset.caret = String(caretByte);
+  }
+
+  function hideCompletion() {
+    completionOpen = false;
+    if (!completionPopup.hidden) completionPopup.hidden = true;
+    if (completionSignature) {
+      completionSignature = "";
+      completionList.replaceChildren();
+    }
+    completionSelected = -1;
+    completionPopup.dataset.open = "0";
+    completionPopup.dataset.count = "0";
+    delete completionPopup.dataset.selected;
+    delete completionPopup.dataset.caret;
+  }
+
+  function selectCompletion(index) {
+    if (completionSelected === index || !ex.studio_completion_select) return;
+    ex.studio_completion_select(handle, index);
+    render(EV_TICK, 0, 0, 0);
+  }
+
+  function acceptCompletion(index) {
+    if (!ex.studio_completion_accept) return;
+    ex.studio_completion_accept(handle, index);
+    render(EV_TICK, 0, 0, 0);
+    const sqlEdit = currentSqlEdit();
+    if (sqlEdit && document.activeElement !== sqlEdit.control) {
+      try {
+        sqlEdit.control.focus({ preventScroll: true });
+      } catch {
+        try { sqlEdit.control.focus(); } catch {}
+      }
+      render(EV_TICK, 0, 0, 0);
+    }
+    drainActions();
+  }
+
+  function syncCompletion() {
+    const state = readCompletionState();
+    const open = Boolean(state && state.open && Array.isArray(state.items) && state.items.length > 0);
+    if (!open) {
+      hideCompletion();
+      return;
+    }
+    const items = state.items;
+    const sig = items.map((it) =>
+      `${it.label || ""}\u0001${it.kind || ""}\u0001${it.detail || ""}\u0001${it.new_text || ""}`
+    ).join("\u0002");
+    if (sig !== completionSignature) {
+      completionSignature = sig;
+      completionList.replaceChildren();
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const row = document.createElement("div");
+        row.className = "completion-item";
+        row.setAttribute("role", "option");
+        row.dataset.index = String(i);
+        const kind = document.createElement("span");
+        kind.className = "completion-kind";
+        kind.dataset.kind = item.kind || "";
+        kind.textContent = item.kind || "";
+        const label = document.createElement("span");
+        label.className = "completion-label";
+        label.textContent = item.label || item.new_text || "";
+        const detail = document.createElement("span");
+        detail.className = "completion-detail";
+        detail.textContent = item.detail || "";
+        row.append(kind, label, detail);
+        row.addEventListener("pointermove", () => selectCompletion(i));
+        row.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          acceptCompletion(i);
+        });
+        completionList.append(row);
+      }
+      completionSelected = -1;
+    }
+    const selected = Math.max(0, Math.min(items.length - 1, Math.trunc(Number(state.selected) || 0)));
+    for (let i = 0; i < completionList.children.length; i++) {
+      completionList.children[i].setAttribute("aria-selected", i === selected ? "true" : "false");
+    }
+    const sqlEdit = currentSqlEdit();
+    if (!sqlEdit) {
+      hideCompletion();
+      return;
+    }
+    completionOpen = true;
+    completionPopup.dataset.open = "1";
+    completionPopup.dataset.count = String(items.length);
+    completionPopup.dataset.selected = String(selected);
+    positionCompletion(sqlEdit.control, Number(state.caret) || 0);
+    if (selected !== completionSelected) {
+      const row = completionList.children[selected];
+      if (row) {
+        const rr = row.getBoundingClientRect();
+        const lr = completionList.getBoundingClientRect();
+        if (rr.top < lr.top) completionList.scrollTop -= (lr.top - rr.top);
+        else if (rr.bottom > lr.bottom) completionList.scrollTop += (rr.bottom - lr.bottom);
+      }
+      completionSelected = selected;
+    }
+  }
+
+  function highlightResultJson(box, control) {
+    if (!ex.studio_json_tones) return;
+    const text = control.value;
+    const count = withText(text, (p, len) => ex.studio_json_tones(p, len, editPtr, editCap));
+    if (!count) return;
+    const tones = new Uint8Array(ex.memory.buffer, editPtr, count);
+    const classes = ["", "string", "number", "boolean", "null"];
+    const colors = document.createElement("pre");
+    colors.className = "json-colors";
+    colors.setAttribute("aria-hidden", "true");
+    const token = (tone, value) => {
+      const span = document.createElement("span");
+      span.className = tone;
+      span.textContent = value;
+      colors.append(span);
+    };
+    // Blood emits one property per line. Only an unescaped quote ends a key.
+    const lines = text.split("\n");
+    if (lines.length !== count) return;
+    for (let i = 0; i < count; i++) {
+      const line = lines[i];
+      if (i) colors.append("\n");
+      if (!tones[i]) {
+        colors.append(line);
+        continue;
+      }
+      const key = /^\s*"(?:[^"\\]|\\.)*"(?=: )/.exec(line)?.[0];
+      if (!key) return;
+      token("key", key);
+      colors.append(": ");
+      const comma = line.endsWith(",");
+      token(classes[tones[i]], line.slice(key.length + 2, comma ? -1 : undefined));
+      if (comma) colors.append(",");
+    }
+    box.append(colors);
+    control.addEventListener("scroll", () => {
+      colors.scrollTop = control.scrollTop;
+      colors.scrollLeft = control.scrollLeft;
+    });
+  }
+
   function createEditor(field) {
     const {kind, index} = field;
     const box = document.createElement("div");
@@ -1191,11 +1656,12 @@ async function boot() {
       control.readOnly = true;
       control.spellcheck = false;
       control.value = readResultJson();
+      highlightResultJson(box, control);
       box.append(control);
       document.body.append(box);
       return edit;
     }
-    const labels = {1:"SQL editor", 2:"Query name", 3:`Parameter ${field.name || index + 1}`, 5:"Search resources", 6:"Search results"};
+    const labels = {1:"SQL editor", 2:"Query name", 3:`Parameter ${field.name || index + 1}`, 5:"Search resources", 6:"Search results", 8:"Filter expression"};
     control.setAttribute("aria-label", labels[kind]);
     control.spellcheck = false;
     control.autocomplete = "off";
@@ -1216,25 +1682,36 @@ async function boot() {
         edit.colors.scrollLeft = control.scrollLeft;
       };
       control.addEventListener("scroll", edit.scroll);
+      control.addEventListener("scroll", () => {
+        if (completionOpen) syncCompletion();
+      });
     } else if (kind === 3 && field.name) {
       const label = document.createElement("span");
       label.className = "param-name";
       label.textContent = `:${field.name} =`;
       box.append(label);
-    } else if (kind >= 5) {
+    } else if (kind === 5 || kind === 6) {
       control.type = "search";
       control.placeholder = labels[kind];
+    } else if (kind === 8) {
+      control.type = "text";
+      control.placeholder = "toDate({{col}}) >= today() - 7";
     }
     const caret = () => enc.encode(control.value.slice(0,
       control.selectionDirection === "backward" ? control.selectionStart : control.selectionEnd)).length;
     const focus = () => {
-      if (document.activeElement === control && !dialog.open)
+      if (document.activeElement === control && !dialog.open) {
         ex.studio_edit_focus(handle, kind, index, caret());
+        syncCompletion();
+      }
     };
     control.addEventListener("focus", focus);
     control.addEventListener("selectionchange", focus);
     control.addEventListener("blur", () => {
-      if (!dialog.open && box.isConnected) ex.studio_edit_focus(handle, 0, 0, 0);
+      if (!dialog.open && box.isConnected) {
+        ex.studio_edit_focus(handle, 0, 0, 0);
+        syncCompletion();
+      }
     });
     control.addEventListener("input", () => {
       const ok = withText(control.value, (p, len) => ex.studio_edit_value(handle, kind, index, caret(), p, len));
@@ -1262,10 +1739,20 @@ async function boot() {
       const {x,y,w,h} = field;
       Object.assign(box.style, {left:`${x}px`, top:`${y}px`, width:`${w}px`, height:`${h}px`});
       if (field.kind === 7) continue;
+      const previousValue = control.value;
       if (control.value !== field.value) control.value = field.value;
       paintEditor(edit);
-      if (created && field.kind === 1 && !dialog.open && ex.studio_focus_state(handle) === 1) {
-        control.focus({preventScroll: true});
+      if (field.kind === 1) {
+        const desiredByte = Number(field.caret) || 0;
+        const caretIndex = utf8ByteToJsIndex(control.value, desiredByte);
+        if (created && !dialog.open && ex.studio_focus_state(handle) === 1) {
+          control.focus({preventScroll: true});
+          try { control.setSelectionRange(caretIndex, caretIndex); } catch {}
+          if (ex.studio_edit_focus) ex.studio_edit_focus(handle, 1, 0, desiredByte);
+        } else if (previousValue !== control.value && document.activeElement === control) {
+          try { control.setSelectionRange(caretIndex, caretIndex); } catch {}
+          if (ex.studio_edit_focus) ex.studio_edit_focus(handle, 1, 0, desiredByte);
+        }
       }
     }
     for (const [key, edit] of editors) {
@@ -1309,7 +1796,48 @@ async function boot() {
       dispatchKeyCode(KEY_SAVE_SHORTCUT, mods);
       return;
     }
-    if (e.key === "Escape") dispatchKeyCode(KEY_ESCAPE, mods);
+    const sqlEdit = focusedSqlEdit();
+    if (sqlEdit && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
+        (e.code === "Space" || e.key === " ")) {
+      e.preventDefault();
+      if (!e.repeat) {
+        if (ex.studio_completion_invoke) ex.studio_completion_invoke(handle);
+        render(EV_TICK, 0, 0, 0);
+        drainActions();
+      }
+      return;
+    }
+    if (completionOpen && sqlEdit && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const navKey = e.key === "ArrowDown" ? KEY_DOWN
+        : e.key === "ArrowUp" ? KEY_UP
+        : e.key === "PageDown" ? KEY_PAGE_DOWN
+        : e.key === "PageUp" ? KEY_PAGE_UP
+        : 0;
+      if (navKey && !e.shiftKey) {
+        e.preventDefault();
+        dispatchKeyCode(navKey, mods);
+        return;
+      }
+      if (!e.shiftKey && e.key === "Enter") {
+        e.preventDefault();
+        dispatchKeyCode(KEY_ENTER, mods);
+        return;
+      }
+      if (!e.shiftKey && e.key === "Tab") {
+        e.preventDefault();
+        dispatchKeyCode(KEY_TAB, mods);
+        return;
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End" || e.shiftKey) {
+        if (ex.studio_completion_dismiss) ex.studio_completion_dismiss(handle);
+        render(EV_TICK, 0, 0, 0);
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      if (completionOpen) e.preventDefault();
+      dispatchKeyCode(KEY_ESCAPE, mods);
+    }
   }
 
   window.addEventListener("keydown", handleKeyDown);
@@ -1391,6 +1919,7 @@ async function boot() {
   const pt16 = (v) => Math.round(v * 16);
   let touchDrag = null;
   canvas.addEventListener("pointerdown", (e) => {
+    if (e.button === 2) return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -1398,8 +1927,9 @@ async function boot() {
       touchDrag = { id: e.pointerId, startX: x, startY: y, lastX: x, lastY: y, scrolled: false };
       try { canvas.setPointerCapture(e.pointerId); } catch {}
     }
-    render(EV_MOVE, 0, pt16(x), pt16(y));
-    render(EV_DOWN, 0, pt16(x), pt16(y));
+    const mods = e.shiftKey ? 2 : 0;
+    render(EV_MOVE, mods, pt16(x), pt16(y));
+    render(EV_DOWN, mods, pt16(x), pt16(y));
   });
   canvas.addEventListener("pointermove", (e) => {
     const rect = canvas.getBoundingClientRect();
@@ -1421,6 +1951,7 @@ async function boot() {
     render(EV_MOVE, 0, pt16(x), pt16(y));
   });
   canvas.addEventListener("pointerup", (e) => {
+    if (e.button === 2) return;
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -1429,9 +1960,21 @@ async function boot() {
     if (wasScroll) {
       render(EV_UP, 0, pt16(-100), pt16(-100));
     } else {
-      render(EV_UP, 0, pt16(x), pt16(y));
+      render(EV_UP, e.shiftKey ? 2 : 0, pt16(x), pt16(y));
       drainActions();
     }
+  });
+  canvas.addEventListener("contextmenu", (e) => {
+    if (dialog.open) return;
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const x = pt16(e.clientX - rect.left);
+    const y = pt16(e.clientY - rect.top);
+    const rightMods = 1 << 16;
+    render(EV_MOVE, 0, x, y);
+    render(EV_DOWN, rightMods, x, y);
+    render(EV_UP, rightMods, x, y);
+    drainActions();
   });
   canvas.addEventListener("pointercancel", () => { touchDrag = null; });
   canvas.addEventListener("wheel", (e) => {

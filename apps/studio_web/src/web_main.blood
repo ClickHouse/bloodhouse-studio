@@ -517,3 +517,28 @@ pub fn studio_edit_value(handle: u64, kind: u32, index: u32, caret: u32, raw: [u
 pub fn studio_edit_focus(handle: u64, kind: u32, index: u32, caret: u32) -> u32 {
     edit_focus_session(handle, kind, index, caret)
 }
+
+@export("studio_completion_state")
+pub fn studio_completion_state(handle: u64, mut out: [u8]) -> u32 {
+    completion_state_bytes(handle, mut out)
+}
+
+@export("studio_completion_invoke")
+pub fn studio_completion_invoke(handle: u64) -> u32 {
+    completion_invoke_session(handle)
+}
+
+@export("studio_completion_select")
+pub fn studio_completion_select(handle: u64, index: u32) -> u32 {
+    completion_select_session(handle, index)
+}
+
+@export("studio_completion_accept")
+pub fn studio_completion_accept(handle: u64, index: u32) -> u32 {
+    completion_accept_session(handle, index)
+}
+
+@export("studio_completion_dismiss")
+pub fn studio_completion_dismiss(handle: u64) -> u32 {
+    completion_dismiss_session(handle)
+}

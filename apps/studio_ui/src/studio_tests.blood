@@ -186,6 +186,31 @@ test "running unsaved queries emits run_sql and running unmodified saved queries
     assert run_saved.contains("\"name\":\"query_1\"")
 }
 
+test "saving keeps a human-readable query title while using the canonical endpoint name" {
+    let app: StudioApp = StudioApp.seeded()
+    let _ = drain_all_actions(mut app)
+    assert app.apply_connection_json("{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":5,\"connection_id\":\"pg-1\",\"target_summary\":\"127.0.0.1:5432/app\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true}")
+    let _ = drain_all_actions(mut app)
+
+    app.set_query_name("")
+    app.focus = .QueryName
+    app.insert_text("Monthly Revenue")
+    assert app.active_tab_view().title == "Monthly Revenue"
+    app.set_sql("SELECT 1")
+    app.dispatch(Msg.SaveQuery)
+    let .Some(save_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert save_act.contains("\"name\":\"monthly_revenue\"")
+    let saved_json: str = "{\"id\":\"pg:monthly_revenue:v1\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"monthly_revenue\",\"description\":\"\",\"sql\":\"SELECT 1\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"studio\",\"updated_at_ms\":1}"
+    assert app.apply_saved_query_json(saved_json)
+    assert app.active_tab_view().title == "Monthly Revenue"
+    assert app.active_tab_view().saved_query_name == .Some("monthly_revenue")
+    assert app.active_tab_view().status_text.contains("Monthly Revenue")
+    assert query_display_title(app.workspaces[0], "monthly_revenue") == "Monthly Revenue"
+}
+
 test "multi-column (20 cols) and multi-row (120 rows) grid pages cleanly and renders without overflow" {
     let app: StudioApp = StudioApp.seeded()
     app.dismiss_connection()
@@ -500,4 +525,836 @@ test "resource search and results search filter tables, queries, and result rows
     app.dispatch(Msg.ClearResultSearch)
     assert app.active_tab_view().result_search.is_empty()
     assert app.focus == .None
+}
+
+test "grid sort and cell filter actions stack, preserve editor SQL, and carry view metadata" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: true },
+            domain.ColumnMeta { name: "label", data_type: "String", nullable: false },
+            domain.ColumnMeta { name: "created_at", data_type: "DateTime64(3)", nullable: true },
+        ]
+        rows: [
+            [domain.CellValue.Int64(10i64), domain.CellValue.Text("alpha"), domain.CellValue.Text("2026-01-02 03:04:05")]
+            [domain.CellValue.Null, domain.CellValue.Text("beta"), domain.CellValue.Null]
+            [domain.CellValue.Int64(20i64), domain.CellValue.Text("gamma"), domain.CellValue.Text("2026-01-03 03:04:05")]
+        ]
+        row_count: 3u64
+    }
+    app.apply_result(res)
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let sql_before: str = app.active_tab_view().sql
+
+    // Repeated clicks cycle direction, then another header stacks a secondary sort.
+    app.dispatch(Msg.SortColumn(0u64))
+    let .Some(sort_act) = app.take_pending_action_json() else { assert false; return }
+    assert sort_act.contains("\"kind\":\"run_sql\"")
+    assert sort_act.contains("\"sort\":[{\"column\":0,\"direction\":\"Asc\"}]")
+    assert app.active_tab_view().view_sorts.len() == 1u64
+    assert app.active_tab_view().view_sorts[0] == result_view.SortSpec { column: 0u64, direction: .Asc }
+
+    app.dispatch(Msg.SortColumn(0u64))
+    let .Some(desc_act) = app.take_pending_action_json() else { assert false; return }
+    assert desc_act.contains("\"direction\":\"Desc\"")
+    assert app.active_tab_view().view_sorts[0].direction == .Desc
+
+    app.dispatch(Msg.SortColumn(1u64))
+    let .Some(stacked_act) = app.take_pending_action_json() else { assert false; return }
+    assert stacked_act.contains("\"sort\":[{\"column\":0,\"direction\":\"Desc\"},{\"column\":1,\"direction\":\"Asc\"}]")
+    assert app.active_tab_view().view_sorts.len() == 2u64
+    assert app.active_tab_view().view_sorts[1] == result_view.SortSpec { column: 1u64, direction: .Asc }
+
+    // Filters stack on top of stacked sorts without touching editor SQL.
+    app.dispatch(Msg.OpenCellMenu(0u64, 0u64, 120i32, 80i32))
+    assert app.cell_menu.is_some()
+    app.dispatch(Msg.ApplyCellFilter(.Gt))
+    let .Some(filter_act) = app.take_pending_action_json() else { assert false; return }
+    assert filter_act.contains("\"op\":\"Gt\"")
+    assert filter_act.contains("\"value\":\"10\"")
+    assert filter_act.contains("\"column\":1,\"direction\":\"Asc\"")
+    assert app.active_tab_view().view_filters.len() == 1u64
+    assert app.active_tab_view().view_filters[0].column == 0u64
+    assert app.active_tab_view().view_sorts.len() == 2u64
+    assert app.active_tab_view().sql == sql_before
+
+    app.dispatch(Msg.OpenCellMenu(1u64, 0u64, 120i32, 120i32))
+    app.dispatch(Msg.ApplyCellFilter(.IsNotNull))
+    let .Some(null_act) = app.take_pending_action_json() else { assert false; return }
+    assert null_act.contains("\"op\":\"IsNotNull\"")
+    assert app.active_tab_view().view_filters.len() == 2u64
+    assert app.active_tab_view().view_sorts.len() == 2u64
+
+    // Removing the primary sort promotes the secondary one.
+    app.dispatch(Msg.RemoveSort(0u64))
+    let .Some(rm_sort_act) = app.take_pending_action_json() else { assert false; return }
+    assert rm_sort_act.contains("\"sort\":[{\"column\":1,\"direction\":\"Asc\"}]")
+    assert app.active_tab_view().view_sorts.len() == 1u64
+    assert app.active_tab_view().view_sorts[0].column == 1u64
+    assert app.active_tab_view().view_filters.len() == 2u64
+
+    app.dispatch(Msg.RemoveViewFilter(0u64))
+    let .Some(rm_filter_act) = app.take_pending_action_json() else { assert false; return }
+    assert rm_filter_act.contains("\"op\":\"IsNotNull\"")
+    assert !rm_filter_act.contains("\"op\":\"Gt\"")
+    assert rm_filter_act.contains("\"sort\":[{\"column\":1,\"direction\":\"Asc\"}]")
+
+    app.dispatch(Msg.ClearSort)
+    let .Some(clear_sort_act) = app.take_pending_action_json() else { assert false; return }
+    assert clear_sort_act.contains("\"sort\":[]")
+    assert clear_sort_act.contains("\"op\":\"IsNotNull\"")
+    assert app.active_tab_view().view_filters.len() == 1u64
+
+    app.dispatch(Msg.ClearView)
+    let .Some(clear_act) = app.take_pending_action_json() else { assert false; return }
+    assert clear_act.contains("\"filters\":[]")
+    assert app.active_tab_view().view_sorts.is_empty()
+    assert app.active_tab_view().view_filters.is_empty()
+
+    // Editing SQL invalidates active sort/filter view state immediately.
+    app.dispatch(Msg.SortColumn(0u64))
+    let _ = app.take_pending_action_json()
+    app.dispatch(Msg.OpenCellMenu(0u64, 0u64, 120i32, 80i32))
+    app.dispatch(Msg.ApplyCellFilter(.Eq))
+    let _ = app.take_pending_action_json()
+    assert app.active_tab_view().view_sorts.len() == 1u64
+    assert app.active_tab_view().view_filters.len() == 1u64
+    app.set_sql("SELECT 1")
+    assert app.active_tab_view().view_sorts.is_empty()
+    assert app.active_tab_view().view_filters.is_empty()
+}
+
+priv fn make_expression_test_result() -> domain.QueryResult {
+    domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: true },
+            domain.ColumnMeta { name: "label", data_type: "String", nullable: false },
+            domain.ColumnMeta { name: "created_at", data_type: "DateTime64(3)", nullable: true },
+        ]
+        rows: [
+            [domain.CellValue.Int64(10i64), domain.CellValue.Text("alpha"), domain.CellValue.Text("2026-01-02 03:04:05")]
+            [domain.CellValue.Null, domain.CellValue.Text("beta"), domain.CellValue.Null]
+            [domain.CellValue.Int64(20i64), domain.CellValue.Text("gamma"), domain.CellValue.Text("2026-01-03 03:04:05")]
+        ]
+        row_count: 3u64
+    }
+}
+
+priv fn add_test_expression(mut app: StudioApp, col: u64, expr: str) {
+    app.dispatch(Msg.OpenExpressionEditor(col))
+    app.set_expression_draft(expr)
+    app.dispatch(Msg.ApplyExpressionFilter)
+    let _ = app.take_pending_action_json()
+}
+
+test "header column menu opens, renders, and closes via message and Escape" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    let _ = drain_all_actions(mut app)
+
+    app.dispatch(Msg.OpenColumnMenu(0u64, 120i32, 80i32))
+    let .Some(menu) = app.column_menu else {
+        assert false
+        return
+    }
+    assert menu.col == 0u64
+    assert menu.x == 120.0
+    assert menu.y == 80.0
+    assert app.cell_menu.is_none()
+
+    let sh_d: ui.FakeShell = ui.FakeShell {}
+    let sc_d: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc_d.step(app, mut sh_d, ui.OutlineText {})
+    assert sh_d.quads > 0 && sh_d.runs > 0
+
+    app.set_viewport(390.0, 844.0)
+    app.mobile_tab = .Results
+    let sh_m: ui.FakeShell = ui.FakeShell {}
+    let sc_m: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    let _ = sc_m.step(app, mut sh_m, ui.OutlineText {})
+    assert sh_m.quads > 0 && sh_m.runs > 0
+
+    app.dispatch(Msg.CloseColumnMenu)
+    assert app.column_menu.is_none()
+
+    app.dispatch(Msg.OpenColumnMenu(1u64, 240i32, 120i32))
+    assert app.column_menu.is_some()
+    app.handle_key(KEY_ESCAPE, 0u32)
+    assert app.column_menu.is_none()
+}
+
+test "expression editor validates draft, appends trimmed expression, and stacks with sort and simple filter" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let sql_before: str = app.active_tab_view().sql
+    let _ = drain_all_actions(mut app)
+
+    app.dispatch(Msg.SortColumn(0u64))
+    let _ = drain_all_actions(mut app)
+    app.dispatch(Msg.OpenCellMenu(0u64, 0u64, 120i32, 80i32))
+    app.dispatch(Msg.ApplyCellFilter(.Eq))
+    let _ = drain_all_actions(mut app)
+
+    app.dispatch(Msg.OpenColumnMenu(0u64, 120i32, 80i32))
+    assert app.column_menu.is_some()
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    assert app.column_menu.is_none()
+    let .Some(ed) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert ed.column == 0u64
+    assert ed.edit_index.is_none()
+    assert ed.draft == "{{col}}"
+    assert ed.error.is_none()
+    assert app.active_tab_view().view_expressions.is_empty()
+
+    // Expression dialog renders in both desktop and mobile overlay stacks.
+    let sh_d: ui.FakeShell = ui.FakeShell {}
+    let sc_d: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc_d.step(app, mut sh_d, ui.OutlineText {})
+    assert sh_d.quads > 0 && sh_d.runs > 0
+    app.set_viewport(390.0, 844.0)
+    app.mobile_tab = .Editor
+    let sh_m: ui.FakeShell = ui.FakeShell {}
+    let sc_m: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    let _ = sc_m.step(app, mut sh_m, ui.OutlineText {})
+    assert sh_m.quads > 0 && sh_m.runs > 0
+    app.set_viewport(1280.0, 800.0)
+
+    app.dispatch(Msg.SetExpressionDraft("1 = 1"))
+    let .Some(ed2) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert ed2.draft == "1 = 1"
+    app.dispatch(Msg.ApplyExpressionFilter)
+    let .Some(ed_err) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    let .Some(err_msg) = ed_err.error else {
+        assert false
+        return
+    }
+    assert err_msg == "Include {{col}} to reference the column."
+    assert app.take_pending_action_json().is_none()
+    assert app.active_tab_view().view_expressions.is_empty()
+
+    app.set_expression_draft("  {{col}} > 10  ")
+    let .Some(ed3) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert ed3.draft == "  {{col}} > 10  "
+    assert ed3.error.is_none()
+    app.dispatch(Msg.ApplyExpressionFilter)
+    assert app.expression_editor.is_none()
+    assert app.column_menu.is_none()
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    assert app.active_tab_view().view_expressions[0].column == 0u64
+    assert app.active_tab_view().view_expressions[0].expression == "{{col}} > 10"
+    assert app.active_tab_view().sql == sql_before
+
+    let .Some(run_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert run_act.contains("\"kind\":\"run_sql\"")
+    assert run_act.contains("\"expressions\":[{\"column\":0,\"expression\":\"{{col}} > 10\"}]")
+    assert run_act.contains("\"sort\":[{\"column\":0,\"direction\":\"Asc\"}]")
+    assert run_act.contains("\"filters\":[{\"column\":0,\"op\":\"Eq\",\"value\":\"10\"}]")
+    assert app.take_pending_action_json().is_none()
+
+    // Expression chip renders in the view bar on desktop and mobile.
+    let sh_d: ui.FakeShell = ui.FakeShell {}
+    let sc_d: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc_d.step(app, mut sh_d, ui.OutlineText {})
+    assert sh_d.quads > 0 && sh_d.runs > 0
+    app.set_viewport(390.0, 844.0)
+    app.mobile_tab = .Results
+    let sh_m: ui.FakeShell = ui.FakeShell {}
+    let sc_m: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    let _ = sc_m.step(app, mut sh_m, ui.OutlineText {})
+    assert sh_m.quads > 0 && sh_m.runs > 0
+}
+
+test "expression chips edit existing expression and remove requeues" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    add_test_expression(mut app, 0u64, "{{col}} > 5")
+    assert app.active_tab_view().view_expressions.len() == 1u64
+
+    app.dispatch(Msg.EditExpressionFilter(0u64))
+    let .Some(ed) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert ed.column == 0u64
+    assert ed.edit_index == .Some(0u64)
+    assert ed.draft == "{{col}} > 5"
+    assert ed.error.is_none()
+
+    app.set_expression_draft("{{col}} < 15")
+    app.dispatch(Msg.ApplyExpressionFilter)
+    assert app.expression_editor.is_none()
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    assert app.active_tab_view().view_expressions[0].expression == "{{col}} < 15"
+    let .Some(edit_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert edit_act.contains("\"expressions\":[{\"column\":0,\"expression\":\"{{col}} < 15\"}]")
+
+    app.dispatch(Msg.EditExpressionFilter(0u64))
+    assert app.expression_editor.is_some()
+    app.dispatch(Msg.RemoveExpressionFilter(0u64))
+    assert app.expression_editor.is_none()
+    assert app.active_tab_view().view_expressions.is_empty()
+    let .Some(remove_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert remove_act.contains("\"expressions\":[]")
+    assert remove_act.contains("\"kind\":\"run_sql\"")
+}
+
+test "ClearView clears expressions, sorts, and simple filters" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    app.dispatch(Msg.SortColumn(0u64))
+    let _ = app.take_pending_action_json()
+    app.dispatch(Msg.OpenCellMenu(0u64, 0u64, 120i32, 80i32))
+    app.dispatch(Msg.ApplyCellFilter(.Eq))
+    let _ = app.take_pending_action_json()
+    add_test_expression(mut app, 0u64, "{{col}} > 0")
+    assert app.active_tab_view().view_sorts.len() == 1u64
+    assert app.active_tab_view().view_filters.len() == 1u64
+    assert app.active_tab_view().view_expressions.len() == 1u64
+
+    app.dispatch(Msg.ClearView)
+    assert app.active_tab_view().view_sorts.is_empty()
+    assert app.active_tab_view().view_filters.is_empty()
+    assert app.active_tab_view().view_expressions.is_empty()
+    let .Some(clear_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert clear_act.contains("\"sort\":[]")
+    assert clear_act.contains("\"filters\":[]")
+    assert clear_act.contains("\"expressions\":[]")
+}
+
+test "SQL edits invalidate expression filters and close expression overlays" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    add_test_expression(mut app, 0u64, "{{col}} > 0")
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    app.dispatch(Msg.OpenColumnMenu(0u64, 120i32, 80i32))
+    assert app.column_menu.is_some()
+    app.set_sql("SELECT 1")
+    assert app.active_tab_view().view_expressions.is_empty()
+    assert app.active_tab_view().view_sorts.is_empty()
+    assert app.active_tab_view().view_filters.is_empty()
+    assert app.column_menu.is_none()
+    assert app.expression_editor.is_none()
+
+    add_test_expression(mut app, 0u64, "{{col}} > 0")
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    app.focus = .SqlEditor
+    app.insert_text(" + 1")
+    assert app.active_tab_view().view_expressions.is_empty()
+    assert app.expression_editor.is_none()
+
+    add_test_expression(mut app, 0u64, "{{col}} > 0")
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    app.focus = .SqlEditor
+    app.handle_key(KEY_BACKSPACE, 0u32)
+    assert app.active_tab_view().view_expressions.is_empty()
+    assert app.expression_editor.is_none()
+
+    add_test_expression(mut app, 0u64, "{{col}} > 0")
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    app.set_sql_with_caret("SELECT 2", 3u64)
+    assert app.active_tab_view().view_expressions.is_empty()
+    assert app.expression_editor.is_none()
+}
+
+test "expression filters enforce MAX_EXPRESSIONS but still allow editing" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    for i in 0u64..result_view.MAX_EXPRESSIONS {
+        add_test_expression(mut app, 0u64, "{{col}} > $i")
+    }
+    assert app.active_tab_view().view_expressions.len() == result_view.MAX_EXPRESSIONS
+
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    app.set_expression_draft("{{col}} > 999")
+    app.dispatch(Msg.ApplyExpressionFilter)
+    let .Some(ed_err) = app.expression_editor.clone() else {
+        assert false
+        return
+    }
+    assert ed_err.error.is_some()
+    assert app.take_pending_action_json().is_none()
+    assert app.active_tab_view().view_expressions.len() == result_view.MAX_EXPRESSIONS
+
+    app.dispatch(Msg.CloseExpressionEditor)
+    app.dispatch(Msg.EditExpressionFilter(0u64))
+    app.set_expression_draft("{{col}} < 5")
+    app.dispatch(Msg.ApplyExpressionFilter)
+    assert app.active_tab_view().view_expressions.len() == result_view.MAX_EXPRESSIONS
+    assert app.active_tab_view().view_expressions[0].expression == "{{col}} < 5"
+    let .Some(edit_act) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert edit_act.contains("{{col}} < 5")
+}
+
+test "view state sanitization drops invalid expressions, caps expressions, and closes stale editor state" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    app.workspaces[0].tabs[0].view_expressions.push(result_view.ExpressionFilter {
+        column: 0u64
+        expression: "{{col}} > 0"
+    })
+    app.workspaces[0].tabs[0].view_expressions.push(result_view.ExpressionFilter {
+        column: 0u64
+        expression: "1 = 1"
+    })
+    app.workspaces[0].tabs[0].view_expressions.push(result_view.ExpressionFilter {
+        column: 9u64
+        expression: "{{col}} > 0"
+    })
+    app.dispatch(Msg.OpenExpressionEditor(9u64))
+    assert app.expression_editor.is_some()
+    app.apply_result(make_expression_test_result())
+    assert app.active_tab_view().view_expressions.len() == 1u64
+    assert app.active_tab_view().view_expressions[0].expression == "{{col}} > 0"
+    assert app.expression_editor.is_none()
+
+    for i in 0u64..12u64 {
+        app.workspaces[0].tabs[0].view_expressions.push(result_view.ExpressionFilter {
+            column: 0u64
+            expression: "{{col}} > $i"
+        })
+    }
+    app.apply_result(make_expression_test_result())
+    assert app.active_tab_view().view_expressions.len() == result_view.MAX_EXPRESSIONS
+}
+
+test "query errors are shown as a dismissable banner and toast" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.set_sql("SELECT * FROM system.tables LIMIT 25")
+    let message: str = "Result view rejected: ViewError.UnsupportedQuery"
+    app.set_error(message)
+    assert app.active_tab_view().is_error
+    assert app.active_tab_view().status_text == message
+    assert app.error_toast == .Some(message.clone())
+
+    // Dismissing the toast leaves the inline error banner intact.
+    app.dispatch(Msg.DismissErrorToast)
+    assert app.error_toast.is_none()
+    assert app.active_tab_view().is_error
+
+    // Dismissing the banner also closes any toast for the same error.
+    app.set_error(message)
+    app.dispatch(Msg.DismissError)
+    assert !app.active_tab_view().is_error
+    assert app.error_toast.is_none()
+    assert app.active_tab_view().status_text == "Ready"
+
+    // A new successful result clears any lingering error toast.
+    app.set_error("temporary failure")
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }]
+        rows: [[domain.CellValue.Int64(1i64)]]
+        row_count: 1u64
+    }
+    app.apply_result(res)
+    assert app.error_toast.is_none()
+    assert !app.active_tab_view().is_error
+}
+
+priv fn scene_has_input_handler_mark(scene: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let decl: ui.engine.Decl = scene.slab.v.decl
+    let node_opt: Option<u64> = for i in 0u64..decl.id.len() {
+        if decl.id[i] == id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(node) = node_opt else { return false }
+    for m in decl.marks {
+        if m.input_handler && m.node.to_u64() == node {
+            return true
+        }
+    }
+    false
+}
+
+test "grid header column containers carry input handlers for right-click and shift-click menus" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let sc: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    assert sh.quads > 0 && sh.runs > 0
+
+    let header_row = ui.key("desktop").child("desktop_overlay").child("desktop_layers")
+        .child("root_desktop").child("d_main").child("d_results")
+        .child("grid_hdr_row")
+    let .Some(gh0_rect) = sc.rect_of(header_row.child("gh_0")) else {
+        assert false
+        return
+    }
+    assert sc.rect_of(header_row.child("gh_1")).is_some()
+    assert scene_has_input_handler_mark(sc, header_row.child("gh_0"))
+    assert scene_has_input_handler_mark(sc, header_row.child("gh_1"))
+
+    // Plain left click on the header still sorts through the click handler.
+    let cx: f32 = gh0_rect.x + gh0_rect.w / 2.0
+    let cy: f32 = gh0_rect.y + gh0_rect.h / 2.0
+    sc.input(mut app, ui.Input.Down { x: cx, y: cy })
+    sc.input(mut app, ui.Input.Up { x: cx, y: cy })
+    assert app.active_tab_view().view_sorts.len() == 1u64
+    assert app.active_tab_view().view_sorts[0].column == 0u64
+    assert app.column_menu.is_none()
+
+    // Right-click on the header opens the column menu through the input handler.
+    let sh2: ui.FakeShell = ui.FakeShell {}
+    let sc2: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc2.step(app, mut sh2, ui.OutlineText {})
+    let .Some(gh0_rect2) = sc2.rect_of(header_row.child("gh_0")) else {
+        assert false
+        return
+    }
+    let cx2: f32 = gh0_rect2.x + gh0_rect2.w / 2.0
+    let cy2: f32 = gh0_rect2.y + gh0_rect2.h / 2.0
+    let meta: ui.engine.InputMeta = ui.engine.InputMeta {
+        button: .Right
+        mods: ui.Mods {}
+        time_ns: 0u64
+        text_scalar: 0u32
+        repeat: false
+        from_text: false
+    }
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut sc2, ui.Input.Down { x: cx2, y: cy2 }, 1u64, meta)
+    ui.pump_input_app(mut sc2, mut app, mut drv, move pump)
+    assert app.column_menu.is_some()
+    let .Some(menu) = app.column_menu else {
+        assert false
+        return
+    }
+    assert menu.col == 0u64
+    app.dispatch(Msg.CloseColumnMenu)
+    assert app.column_menu.is_none()
+
+    // Shift+left click also opens the column menu.
+    let sh3: ui.FakeShell = ui.FakeShell {}
+    let sc3: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc3.step(app, mut sh3, ui.OutlineText {})
+    let .Some(gh1_rect2) = sc3.rect_of(header_row.child("gh_1")) else {
+        assert false
+        return
+    }
+    let sx: f32 = gh1_rect2.x + gh1_rect2.w / 2.0
+    let sy: f32 = gh1_rect2.y + gh1_rect2.h / 2.0
+    let shift_meta: ui.engine.InputMeta = ui.engine.InputMeta {
+        button: .Left
+        mods: ui.Mods { shift: true }
+        time_ns: 0u64
+        text_scalar: 0u32
+        repeat: false
+        from_text: false
+    }
+    let (drv_s, pump_s) = ui.engine.InputDriver.begin_input_with_meta(mut sc3, ui.Input.Down { x: sx, y: sy }, 3u64, shift_meta)
+    ui.pump_input_app(mut sc3, mut app, mut drv_s, move pump_s)
+    let .Some(shift_menu) = app.column_menu else {
+        assert false
+        return
+    }
+    assert shift_menu.col == 1u64
+}
+
+test "tab and workspace changes clear expression and column overlays" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events")
+    let _ = drain_all_actions(mut app)
+    let queries_json: str = "{\"queries\":[{\"id\":\"pg:q1:v1\",\"version\":1,\"engine\":\"Postgres\",\"name\":\"saved_q\",\"description\":\"\",\"sql\":\"SELECT 1\",\"params\":[],\"policy\":\"Public\",\"created_by\":\"studio\",\"updated_at_ms\":1}]}"
+    assert app.apply_queries_json(queries_json)
+
+    // NewTab clears overlays and a stale expression draft cannot write into the new tab.
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    app.set_expression_draft("{{col}} > 5")
+    app.completion_open = true
+    assert app.expression_editor.is_some()
+    app.dispatch(Msg.NewTab)
+    assert app.expression_editor.is_none()
+    assert app.column_menu.is_none()
+    assert app.cell_menu.is_none()
+    assert !app.completion_open
+    let _ = drain_all_actions(mut app)
+    app.dispatch(Msg.ApplyExpressionFilter)
+    assert app.active_tab_view().view_expressions.is_empty()
+    assert app.workspaces[0].tabs[0].view_expressions.is_empty()
+    assert app.take_pending_action_json().is_none()
+
+    // SelectTab clears column/expression overlays and completion.
+    app.dispatch(Msg.OpenColumnMenu(0u64, 120i32, 80i32))
+    app.completion_open = true
+    assert app.column_menu.is_some()
+    app.dispatch(Msg.SelectTab(0u64))
+    assert app.column_menu.is_none()
+    assert app.expression_editor.is_none()
+    assert app.cell_menu.is_none()
+    assert !app.completion_open
+
+    // CloseTab clears expression overlay even when closing a non-active tab.
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    app.set_expression_draft("{{col}} > 1")
+    assert app.expression_editor.is_some()
+    app.dispatch(Msg.CloseTab(1u64))
+    assert app.expression_editor.is_none()
+    assert app.column_menu.is_none()
+    assert app.cell_menu.is_none()
+
+    // Selecting a saved query clears overlays and completion.
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    app.completion_open = true
+    assert app.expression_editor.is_some()
+    app.dispatch(Msg.SelectQuery(0u64))
+    assert app.expression_editor.is_none()
+    assert app.column_menu.is_none()
+    assert app.cell_menu.is_none()
+    assert !app.completion_open
+
+    // Switching connection workspace clears all overlays, including direct cell menu state.
+    app.expression_editor = .Some(ExpressionEditorState {
+        column: 0u64
+        edit_index: .None
+        draft: "{{col}} > 1"
+        error: .None
+    })
+    app.cell_menu = .Some(CellMenuState {
+        row: 0u64
+        col: 0u64
+        x: 10.0
+        y: 20.0
+        is_null: false
+        kind: .Numeric
+    })
+    app.column_menu = .Some(ColumnMenuState { col: 0u64, x: 10.0, y: 20.0 })
+    app.completion_open = true
+    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":1,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/app\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}"
+    assert app.apply_connection_json(pg_status)
+    assert app.expression_editor.is_none()
+    assert app.cell_menu.is_none()
+    assert app.column_menu.is_none()
+    assert !app.completion_open
+}
+
+test "OpenColumnMenu dismisses completion and closes other view overlays" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    let _ = drain_all_actions(mut app)
+
+    app.dispatch(Msg.OpenExpressionEditor(0u64))
+    app.completion_open = true
+    app.cell_menu = .Some(CellMenuState {
+        row: 0u64
+        col: 0u64
+        x: 10.0
+        y: 20.0
+        is_null: false
+        kind: .Numeric
+    })
+    assert app.expression_editor.is_some()
+    assert app.completion_open
+
+    app.dispatch(Msg.OpenColumnMenu(1u64, 140i32, 90i32))
+    assert !app.completion_open
+    assert app.expression_editor.is_none()
+    assert app.cell_menu.is_none()
+    assert app.column_menu.is_some()
+}
+
+test "view bar wraps many chips into bounded rows at desktop and mobile widths" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    app.apply_result(make_expression_test_result())
+    app.set_sql("SELECT id, label, created_at FROM events LIMIT 100")
+    let _ = drain_all_actions(mut app)
+
+    app.workspaces[0].tabs[0].view_sorts.push(result_view.SortSpec { column: 0u64, direction: .Asc })
+    app.workspaces[0].tabs[0].view_sorts.push(result_view.SortSpec { column: 1u64, direction: .Desc })
+    app.workspaces[0].tabs[0].view_sorts.push(result_view.SortSpec { column: 2u64, direction: .Asc })
+    let ops: Vec<result_view.FilterOp> = [
+        result_view.FilterOp.Eq,
+        result_view.FilterOp.Neq,
+        result_view.FilterOp.Gt,
+        result_view.FilterOp.Gte,
+        result_view.FilterOp.Lt,
+        result_view.FilterOp.Lte,
+        result_view.FilterOp.IsNull,
+        result_view.FilterOp.IsNotNull,
+    ]
+    for fi in 0u64..12u64 {
+        let op: result_view.FilterOp = ops[fi % 8u64]
+        let value: str = if op == .IsNull || op == .IsNotNull { "" } else { "$fi" }
+        app.workspaces[0].tabs[0].view_filters.push(result_view.FilterSpec {
+            column: fi % 3u64
+            op
+            value
+        })
+    }
+    for ei in 0u64..result_view.MAX_EXPRESSIONS {
+        app.workspaces[0].tabs[0].view_expressions.push(result_view.ExpressionFilter {
+            column: ei % 3u64
+            expression: "{{col}} > $ei"
+        })
+    }
+
+    let sh_d: ui.FakeShell = ui.FakeShell {}
+    let sc_d: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc_d.step(app, mut sh_d, ui.OutlineText {})
+    assert sh_d.quads > 0 && sh_d.runs > 0
+    let d_view_bar = ui.key("desktop").child("desktop_overlay").child("desktop_layers")
+        .child("root_desktop").child("d_main").child("d_results").child("view_bar")
+    let .Some(d_bar_rect) = sc_d.rect_of(d_view_bar) else {
+        assert false
+        return
+    }
+    assert d_bar_rect.h > 0.0 && d_bar_rect.h < 150.0
+    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_lbl")).is_some()
+    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_clear")).is_some()
+    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_some()
+    let d_chips = d_view_bar.child("view_chips_scroll").child("view_chips")
+    assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
+    assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_filter_0")).is_some()
+    let tab_v: QueryTab = app.active_tab_view()
+    let cols_v: Vec<domain.ColumnMeta> = match tab_v.result {
+        .Some(r) => r.columns.clone()
+        .None => []
+    }
+    let specs_v: Vec<ViewChipKind> = view_chip_specs(tab_v)
+    let rows_d: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), false, false, 1280.0 - app.sidebar_width() - 28.0)
+    assert rows_d[rows_d.len() - 1u64] + 1u64 > 3u64
+    let last_row_d: u64 = rows_d[rows_d.len() - 1u64]
+    assert sc_d.rect_of(d_chips.child("view_chip_row_$last_row_d").child("view_expr_x_${result_view.MAX_EXPRESSIONS - 1u64}")).is_some()
+
+    app.set_viewport(390.0, 844.0)
+    app.mobile_tab = .Results
+    let sh_m: ui.FakeShell = ui.FakeShell {}
+    let sc_m: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 390.0, 844.0)
+    let _ = sc_m.step(app, mut sh_m, ui.OutlineText {})
+    assert sh_m.quads > 0 && sh_m.runs > 0
+    let m_view_bar = ui.key("mobile_overlay").child("root_mobile").child("m_body")
+        .child("m_res").child("view_bar")
+    let .Some(m_bar_rect) = sc_m.rect_of(m_view_bar) else {
+        assert false
+        return
+    }
+    assert m_bar_rect.h > 0.0 && m_bar_rect.h < 140.0
+    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_clear")).is_some()
+    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_some()
+    let m_chips = m_view_bar.child("view_chips_scroll").child("view_chips")
+    assert sc_m.rect_of(m_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
+    let rows_m: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), true, false, 390.0 - 28.0)
+    assert rows_m[rows_m.len() - 1u64] + 1u64 > 2u64
+    let last_row_m: u64 = rows_m[rows_m.len() - 1u64]
+    assert sc_m.rect_of(m_chips.child("view_chip_row_$last_row_m").child("view_expr_x_${result_view.MAX_EXPRESSIONS - 1u64}")).is_some()
+}
+
+test "simple filters enforce MAX_FILTERS in cell menu and sanitize_view_state" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let _ = drain_all_actions(mut app)
+    let res: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+            domain.ColumnMeta { name: "label", data_type: "String", nullable: false }
+        ]
+        rows: [[domain.CellValue.Int64(999i64), domain.CellValue.Text("alpha")]]
+        row_count: 1u64
+    }
+    app.apply_result(res)
+    app.set_sql("SELECT id, label FROM events")
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let full: Vec<result_view.FilterSpec> = []
+    for i in 0u64..result_view.MAX_FILTERS {
+        full.push(result_view.FilterSpec { column: 0u64, op: .Gt, value: "$i" })
+    }
+    app.workspaces[wi].tabs[ti].view_filters = full
+    let _ = app.take_pending_action_json()
+    app.dispatch(Msg.OpenCellMenu(0u64, 0u64, 100i32, 100i32))
+    app.dispatch(Msg.ApplyCellFilter(.Eq))
+    assert app.active_tab_view().view_filters.len() == result_view.MAX_FILTERS
+    assert app.cell_menu.is_none()
+    assert app.active_tab_view().is_error
+    assert app.take_pending_action_json().is_none()
+
+    // A result refresh clamps an oversized filter list instead of sending TooManyFilters.
+    let oversized: Vec<result_view.FilterSpec> = []
+    for i in 0u64..result_view.MAX_FILTERS + 3u64 {
+        oversized.push(result_view.FilterSpec { column: 0u64, op: .Gt, value: "$i" })
+    }
+    app.workspaces[wi].tabs[ti].view_filters = oversized
+    let res2: domain.QueryResult = domain.QueryResult {
+        columns: [
+            domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+            domain.ColumnMeta { name: "label", data_type: "String", nullable: false }
+        ]
+        rows: [[domain.CellValue.Int64(999i64), domain.CellValue.Text("alpha")]]
+        row_count: 1u64
+    }
+    app.apply_result(res2)
+    assert app.active_tab_view().view_filters.len() == result_view.MAX_FILTERS
 }

@@ -255,6 +255,10 @@ pub struct ExecuteAdhocBody {
     pub values: Vec<ParamBinding> = []
     pub expected_epoch: Option<u64> = .None
     pub connection_id: Option<str> = .None
+    pub view: result_view.GridView = result_view.GridView {}
+    pub view_columns: Vec<domain.ColumnMeta> = []
+    pub saved_query_name: Option<str> = .None
+    pub saved_query_version: Option<u64> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -757,79 +761,16 @@ pub fn execute_saved_query_pinned(
     user_inputs: std.SecureMap<str, str>,
     principal: Option<domain.Principal>,
 ) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
-    try {
-        domain.validate_query_name(name)?
-    } catch {
-        e => fail .Domain(e)
-    }
-
-    let cached: Option<domain.SavedQuery> = cache.get_scoped(pin.scope, name, version)
-
-    let q: domain.SavedQuery = match cached {
-        .Some(found) => {
-            if found.engine != pin.scope.engine {
-                fail .EngineMismatch
-            }
-            found
-        }
-        .None => {
-            let loaded: domain.SavedQuery = try {
-                engine.ConnectionRouter.get_query(pin, name, version)?
-            } catch {
-                e => fail map_engine_error(e)
-            }
-            if loaded.engine != pin.scope.engine {
-                fail .EngineMismatch
-            }
-            verify_query_sig(cache, loaded)?
-            cache.put_scoped(pin.scope, loaded, version is .None)
-            loaded
-        }
-    }
-
-    try {
-        domain.authorize(q.policy, principal)?
-    } catch {
-        domain.Error.AccessDenied => {
-            if principal is .None {
-                fail .Unauthorized("authentication required")
-            } else {
-                fail .Forbidden("principal lacks required role")
-            }
-        }
-        e => fail .Domain(e)
-    }
-
-    let compiled: domain.CompiledSql = try {
-        domain.compile_sql(q.engine, q.sql, q.params.view_of())?
-    } catch {
-        e => fail .Domain(e)
-    }
-
-    let bound: Vec<(str, str)> = try {
-        domain.bind_params(
-            q.params.view_of(),
-            compiled.ordered_params.view_of(),
-            user_inputs,
-            principal,
-        )?
-    } catch {
-        domain.Error.ForbiddenParamSpoof => fail .Domain(.ForbiddenParamSpoof)
-        domain.Error.AccessDenied => {
-            if principal is .None {
-                fail .Unauthorized("authentication required for trusted _auth_* parameter")
-            } else {
-                fail .Forbidden("principal missing required claim for _auth_* parameter")
-            }
-        }
-        e => fail .Domain(e)
-    }
-
-    try {
-        engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())?
-    } catch {
-        e => fail map_engine_error(e)
-    }
+    execute_saved_query_view_pinned(
+        cache,
+        pin,
+        name,
+        version,
+        user_inputs,
+        principal,
+        result_view.GridView {},
+        [],
+    )?
 }
 
 pub fn execute_saved_query(
@@ -852,6 +793,43 @@ pub fn execute_adhoc_query_pinned(
     params: [domain.ParamSpec],
     user_inputs: std.SecureMap<str, str>,
     principal: Option<domain.Principal>,
+) -> domain.QueryResult needs { engine.ConnectionRouter } fails { Error } {
+    execute_adhoc_query_view_pinned(
+        pin,
+        sql_text,
+        params,
+        user_inputs,
+        principal,
+        result_view.GridView {},
+        [],
+    )?
+}
+
+priv fn validate_result_view_request(
+    engine_kind: domain.EngineKind,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+    view_columns: [domain.ColumnMeta],
+    view: result_view.GridView,
+) fails { Error } {
+    if view.is_empty() {
+        return
+    }
+    match result_view.prepare_query(engine_kind, compiled, bound, view_columns, view) {
+        .Ok(_) => ()
+        .Err(e) => fail .BadRequest("invalid result view: $e")
+    }
+}
+
+/// Ad-hoc execution with optional parameterized result filtering and sorting.
+pub fn execute_adhoc_query_view_pinned(
+    pin: engine.ConnectionPin,
+    sql_text: str,
+    params: [domain.ParamSpec],
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+    view: result_view.GridView,
+    view_columns: [domain.ColumnMeta],
 ) -> domain.QueryResult needs { engine.ConnectionRouter } fails { Error } {
     reject_multi_statement_sql(sql_text)?
 
@@ -880,10 +858,76 @@ pub fn execute_adhoc_query_pinned(
         e => fail .Domain(e)
     }
 
+    if view.is_empty() {
+        try {
+            engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+    } else {
+        validate_result_view_request(pin.scope.engine, compiled, bound.view_of(), view_columns, view)?
+        try {
+            engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), view_columns, view)?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+    }
+}
+
+/// Execute a signed Saved Query with optional parameterized result filtering/sorting.
+pub fn execute_saved_query_view_pinned(
+    cache: VerifiedCache,
+    pin: engine.ConnectionPin,
+    name: str,
+    version: Option<u64>,
+    user_inputs: std.SecureMap<str, str>,
+    principal: Option<domain.Principal>,
+    view: result_view.GridView,
+    view_columns: [domain.ColumnMeta],
+) -> domain.QueryResult needs { engine.ConnectionRouter, pqc.PqcCrypto } fails { Error } {
     try {
-        engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())?
+        domain.validate_query_name(name)?
+    } catch { e => fail .Domain(e) }
+
+    let cached: Option<domain.SavedQuery> = cache.get_scoped(pin.scope, name, version)
+    let q: domain.SavedQuery = match cached {
+        .Some(found) => {
+            if found.engine != pin.scope.engine { fail .EngineMismatch }
+            found
+        }
+        .None => {
+            let loaded: domain.SavedQuery = try {
+                engine.ConnectionRouter.get_query(pin, name, version)?
+            } catch { e => fail map_engine_error(e) }
+            if loaded.engine != pin.scope.engine { fail .EngineMismatch }
+            verify_query_sig(cache, loaded)?
+            cache.put_scoped(pin.scope, loaded, version is .None)
+            loaded
+        }
+    }
+    try { domain.authorize(q.policy, principal)? } catch {
+        domain.Error.AccessDenied => {
+            if principal is .None { fail .Unauthorized("authentication required") }
+            fail .Forbidden("principal lacks required role")
+        }
+        e => fail .Domain(e)
+    }
+    let compiled: domain.CompiledSql = try { domain.compile_sql(q.engine, q.sql, q.params.view_of())? } catch { e => fail .Domain(e) }
+    let bound: Vec<(str, str)> = try {
+        domain.bind_params(q.params.view_of(), compiled.ordered_params.view_of(), user_inputs, principal)?
     } catch {
-        e => fail map_engine_error(e)
+        domain.Error.ForbiddenParamSpoof => fail .Domain(.ForbiddenParamSpoof)
+        domain.Error.AccessDenied => {
+            if principal is .None { fail .Unauthorized("authentication required for trusted _auth_* parameter") }
+            fail .Forbidden("principal missing required claim for _auth_* parameter")
+        }
+        e => fail .Domain(e)
+    }
+    if view.is_empty() {
+        try { engine.ConnectionRouter.execute_compiled(pin, compiled, bound.view_of())? } catch { e => fail map_engine_error(e) }
+    } else {
+        validate_result_view_request(pin.scope.engine, compiled, bound.view_of(), view_columns, view)?
+        try { engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), view_columns, view)? } catch { e => fail map_engine_error(e) }
     }
 }
 
@@ -1196,6 +1240,7 @@ pub fn encode_result_ndjson(res: domain.QueryResult) -> str {
                         .Int64(n) => w.field_i64(col_name, n)
                         .Float64(f) => w.field_f64(col_name, f)
                         .Bool(b) => w.field_bool(col_name, b)
+                        .Blob(b) => w.field_str(col_name, b.preview)
                     }
                 } else {
                     w.field_null(col_name)
@@ -1515,18 +1560,18 @@ priv fn handle_execute_adhoc(
     cache: VerifiedCache,
     req: http.Request,
     security: SecurityConfig,
-) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier } {
+) -> http.Response needs { engine.ConnectionRouter, auth.AuthVerifier, pqc.PqcCrypto } {
     try {
         check_control_origin(req, security)?
         check_json_content_type(req)?
         let principal: Option<domain.Principal> = extract_optional_principal(req)?
-        if security.require_admin_for_switch && principal is .None {
-            fail Error.Unauthorized("authentication required for ad-hoc execution")
-        }
         let body: ExecuteAdhocBody = try {
             std.json.decode_bytes<ExecuteAdhocBody>(req.body_bytes())?
         } catch {
             std.json.Bad { .. } => fail Error.BadRequest("invalid JSON body for ad-hoc query execution")
+        }
+        if body.saved_query_name.is_none() && security.require_admin_for_switch && principal is .None {
+            fail Error.Unauthorized("authentication required for ad-hoc execution")
         }
         let user_inputs: std.SecureMap<str, str> = std.SecureMap.with_key(cache.sip_key())
         for pair in body.values {
@@ -1541,13 +1586,27 @@ priv fn handle_execute_adhoc(
             (body.connection_id is .Some(id) && id != pin.scope.connection_id) {
             fail Error.Conflict("The active connection changed. Refresh Studio before running SQL.")
         }
-        let res: domain.QueryResult = execute_adhoc_query_pinned(
-            pin,
-            body.sql,
-            body.params.view_of(),
-            user_inputs,
-            principal,
-        )?
+        let res: domain.QueryResult = match body.saved_query_name {
+            .Some(saved_name) => execute_saved_query_view_pinned(
+                cache,
+                pin,
+                saved_name,
+                body.saved_query_version,
+                user_inputs,
+                principal,
+                body.view,
+                body.view_columns.view_of(),
+            )?
+            .None => execute_adhoc_query_view_pinned(
+                pin,
+                body.sql,
+                body.params.view_of(),
+                user_inputs,
+                principal,
+                body.view,
+                body.view_columns.view_of(),
+            )?
+        }
         http.Response.json(200u16, res)
     } catch {
         e => error_response(e)

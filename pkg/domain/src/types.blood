@@ -84,12 +84,21 @@ pub struct TableMeta {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct BlobRef {
+    pub id: u64
+    pub byte_len: u64
+    pub preview: str
+    pub truncated: bool = true
+}
+
+@derive(Eq, Show, std.Json)
 pub enum CellValue {
     Null
     Text(str)
     Int64(i64)
     Float64(f64)
     Bool(bool)
+    Blob(BlobRef)
 }
 
 @derive(Eq, Show, std.Json)

@@ -1,0 +1,996 @@
+namespace studio_desktop
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+}
+
+@derive(Eq)
+pub enum DesktopMsg {
+    Studio(studio_ui.Msg)
+    Resize(f32, f32)
+    SqlInput(ui.InputEvent, f32)
+    JsonInput(ui.InputEvent, f32)
+    QueryNameChanged(str)
+    ParamValueChanged(u64, str)
+    ResourceSearchChanged(str)
+    ResultSearchChanged(str)
+    ExpressionChanged(str)
+    CompletionInvoke
+    CompletionSelect(u64)
+    CompletionAccept(u64)
+    CompletionDismiss
+    DialogEngine(domain.EngineKind)
+    DialogField(u64, str)
+    DialogToggleSaveService
+    DialogTest
+    DialogSubmit
+    DialogCancel
+    DialogConnectService(u64)
+    DialogDeleteService(u64)
+    InspectorInput(ui.InputEvent, f32)
+    InspectorSeekStart
+    InspectorStep(i64)
+    InspectorSeekEnd
+    InspectorCopyWindow
+    InspectorExport
+    InspectorClose
+    EscapePressed
+    Quit
+}
+
+pub struct CellInspectorState {
+    pub open: bool = false
+    pub blob_id: u64 = 0u64
+    pub col_name: str = ""
+    pub row_num: u64 = 0u64
+    pub byte_len: u64 = 0u64
+    pub window_offset: u64 = 0u64
+    pub window_end: u64 = 0u64
+    pub status: str = ""
+    pub status_is_error: bool = false
+    pub viewer: CodeEditor
+}
+
+pub fn CellInspectorState.closed() -> CellInspectorState {
+    CellInspectorState {
+        viewer: CodeEditor.new("", .JsonReadOnly)
+    }
+}
+
+pub fn CellInspectorState.close(mut insp: CellInspectorState) {
+    insp.open = false
+    insp.blob_id = 0u64
+    insp.col_name = ""
+    insp.row_num = 0u64
+    insp.byte_len = 0u64
+    insp.window_offset = 0u64
+    insp.window_end = 0u64
+    insp.status = ""
+    insp.status_is_error = false
+    insp.viewer.reset_text("", 0u64)
+}
+
+pub fn CellInspectorState.load_window(
+    mut insp: CellInspectorState,
+    store: result_store.SpillStore,
+    req_offset: u64,
+) needs { std.sys.Fs } {
+    let max_start: u64 = if insp.byte_len > result_store.DEFAULT_WINDOW_BYTES {
+        insp.byte_len - result_store.DEFAULT_WINDOW_BYTES
+    } else {
+        0u64
+    }
+    let clamped: u64 = if req_offset > max_start { max_start } else { req_offset }
+    try {
+        let (text, actual_start, total): (str, u64, u64) = store.read_utf8_window(
+            insp.blob_id,
+            clamped,
+            result_store.DEFAULT_WINDOW_BYTES,
+        )?
+        insp.byte_len = total
+        insp.window_offset = actual_start
+        insp.window_end = actual_start + text.len()
+        insp.status = ""
+        insp.status_is_error = false
+        insp.viewer.reset_text(text, 0u64)
+    } catch {
+        err => {
+            insp.status = format_store_error(err)
+            insp.status_is_error = true
+        }
+    }
+}
+
+pub fn CellInspectorState.open_blob(
+    mut insp: CellInspectorState,
+    store: result_store.SpillStore,
+    bref: domain.BlobRef,
+    col_name: str,
+    row_num: u64,
+) needs { std.sys.Fs } {
+    insp.open = true
+    insp.blob_id = bref.id
+    insp.col_name = col_name.clone()
+    insp.row_num = row_num
+    insp.byte_len = bref.byte_len
+    insp.window_offset = 0u64
+    insp.window_end = 0u64
+    insp.status = ""
+    insp.status_is_error = false
+    insp.load_window(store, 0u64)
+}
+
+pub struct DesktopState {
+    pub app: studio_ui.StudioApp
+    pub sql_editor: CodeEditor
+    pub json_viewer: CodeEditor
+    pub session: DesktopSession
+    pub inspector: CellInspectorState
+    pub clipboard_pending: Option<str> = .None
+    pub paste_requested: bool = false
+    pub focus_sql_requested: bool = false
+}
+
+priv struct DesktopHost {
+    resource_search: str
+    tab_title: str
+    params: Vec<studio_ui.ParamDraft>
+    result_search: str
+    expression_draft: str
+    modal_open: bool
+    sql_editor: CodeEditor
+    json_viewer: CodeEditor
+}
+
+priv fn c_bg() -> ui.Color { ui.Color.srgb(26u8, 26u8, 24u8, 1.0) }
+priv fn c_panel() -> ui.Color { ui.Color.srgb(30u8, 30u8, 28u8, 1.0) }
+priv fn c_surface() -> ui.Color { ui.Color.srgb(38u8, 38u8, 35u8, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.srgb(58u8, 58u8, 54u8, 1.0) }
+priv fn c_accent() -> ui.Color { ui.Color.srgb(250u8, 255u8, 105u8, 1.0) }
+priv fn c_accent_ink() -> ui.Color { ui.Color.srgb(18u8, 18u8, 16u8, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.srgb(238u8, 238u8, 232u8, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.srgb(152u8, 152u8, 146u8, 1.0) }
+priv fn c_ok() -> ui.Color { ui.Color.srgb(82u8, 204u8, 128u8, 1.0) }
+priv fn c_err() -> ui.Color { ui.Color.srgb(240u8, 96u8, 96u8, 1.0) }
+priv fn c_backdrop() -> ui.Color { ui.Color.srgb(10u8, 10u8, 10u8, 0.78) }
+
+priv fn panel_style(mut v: ui.View<DesktopMsg>, bg: ui.Color, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(c_border())
+        border_w: 1.0
+        radius
+    })
+}
+
+priv fn button_style(mut v: ui.View<DesktopMsg>, bg: ui.Color, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(fg)
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true }
+    })
+}
+
+priv fn inline_field_style(mut v: ui.View<DesktopMsg>, mono: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_bg())
+        color: .Some(c_text())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font { face: if mono { ui.FACE_MONO } else { ui.FACE_REGULAR }, size_pt: 12.0, explicit_face: true }
+    })
+}
+
+impl studio_ui.NativeHost<DesktopMsg> for DesktopHost {
+    fn wrap_msg(_h: DesktopHost, move msg: studio_ui.Msg) -> DesktopMsg {
+        DesktopMsg.Studio(msg)
+    }
+
+    fn content_inset_top(_h: DesktopHost) -> f32 {
+        titlebar_inset()
+    }
+
+    fn draw_slot(h: DesktopHost, slot: studio_ui.NativeSlot, mut v: ui.View<DesktopMsg>) {
+        if h.modal_open && !(slot is .ExpressionInput) {
+            return
+        }
+        match slot {
+            .ResourceSearch => {
+                let st: ui.StyleId = inline_field_style(mut v, false)
+                v.field(
+                    "res_search_field",
+                    "Search resources",
+                    h.resource_search,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: st },
+                    { move next => DesktopMsg.ResourceSearchChanged(next) },
+                )
+            }
+            .QueryName => {
+                let st: ui.StyleId = inline_field_style(mut v, false)
+                v.field(
+                    "qname_field",
+                    "Query name",
+                    h.tab_title,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: st },
+                    { move next => DesktopMsg.QueryNameChanged(next) },
+                )
+            }
+            .ParamValue(pi) => {
+                if pi < h.params.len() {
+                    let lbl_st: ui.StyleId = v.style(ui.Style {
+                        color: .Some(c_muted())
+                        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true }
+                    })
+                    let f_st: ui.StyleId = inline_field_style(mut v, true)
+                    v.row("param_wrap_$pi", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        v.text("param_lbl_$pi", ":${h.params[pi].name} =", lbl_st)
+                        v.field(
+                            "param_field_$pi",
+                            "Parameter ${h.params[pi].name}",
+                            h.params[pi].value,
+                            ui.FieldSpec { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 24.0 }, style: f_st },
+                            { move next => DesktopMsg.ParamValueChanged(pi, next) },
+                        )
+                    }
+                }
+            }
+            .SqlEditor { height, code_pt } => {
+                draw_code_editor(
+                    h.sql_editor,
+                    mut v,
+                    "sql_surface",
+                    .Fixed { pt: height },
+                    code_pt,
+                    false,
+                    { move ev, char_w => ui.Reply.Send(DesktopMsg.SqlInput(ev, char_w)) },
+                )
+            }
+            .ResultSearch { width } => {
+                let st: ui.StyleId = inline_field_style(mut v, false)
+                v.field(
+                    "result_search_field",
+                    "Search results",
+                    h.result_search,
+                    ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: 26.0 }, style: st },
+                    { move next => DesktopMsg.ResultSearchChanged(next) },
+                )
+            }
+            .ExpressionInput => {
+                let st: ui.StyleId = inline_field_style(mut v, true)
+                v.field(
+                    "expr_input_field",
+                    "Filter expression",
+                    h.expression_draft,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: st },
+                    { move next => DesktopMsg.ExpressionChanged(next) },
+                )
+            }
+            .JsonView => {
+                draw_code_editor(
+                    h.json_viewer,
+                    mut v,
+                    "json_view",
+                    .Fill,
+                    12.5,
+                    true,
+                    { move ev, char_w => ui.Reply.Send(DesktopMsg.JsonInput(ev, char_w)) },
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_completion_popup(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if !s.app.completion_open || s.app.completion_items.is_empty() || s.app.connection_open {
+        return
+    }
+    let (cx, cy): (f32, f32) = s.sql_editor.caret_screen_point()
+    let popup_w: f32 = 360.0
+    let limit: u64 = std.num.min(s.app.completion_items.len(), 8u64)
+    let popup_h: f32 = 30.0 + (limit.to_f32() * 26.0)
+    let margin: f32 = 10.0
+
+    let left: f32 = cx
+    if left + popup_w > s.app.viewport_w - margin {
+        left = s.app.viewport_w - margin - popup_w
+    }
+    if left < margin {
+        left = margin
+    }
+
+    let top: f32 = cy + EDITOR_LINE_H + 4.0
+    if top + popup_h > s.app.viewport_h - margin {
+        top = cy - popup_h - 4.0
+    }
+    let min_top: f32 = titlebar_inset() + margin
+    if top < min_top {
+        top = min_top
+    }
+
+    let wrap_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+    })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_panel())
+        border: .Some(c_accent())
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.45
+    })
+    let row_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_panel())
+        hover_bg: .Some(c_surface())
+        color: .Some(c_text())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true }
+    })
+    let sel_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_accent())
+        hover_bg: .Some(c_accent())
+        color: .Some(c_accent_ink())
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true }
+    })
+    let hdr_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.5, explicit_face: true }
+    })
+
+    v.col("comp_overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 }
+        style: wrap_st
+    }) { mut v =>
+        v.col("completion_popup", ui.Box { w: .Fixed { pt: popup_w }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+            v.row("comp_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("comp_title", "SQL Completions (${s.app.completion_items.len()}) • Tab/Enter", hdr_st)
+                v.button("comp_close", "×", DesktopMsg.CompletionDismiss)
+            }
+            for i in 0u64..limit {
+                let item: sql_intel.CompletionItem = s.app.completion_items[i].clone()
+                let active: bool = i == s.app.completion_selected
+                let item_st: ui.StyleId = if active { sel_st } else { row_st }
+                let label: str = if item.detail.is_empty() {
+                    item.label.clone()
+                } else {
+                    "${item.label}  —  ${item.detail}"
+                }
+                v.button_box("comp_item_$i", label, .Fill, .Hug, item_st, DesktopMsg.CompletionAccept(i))
+            }
+        }
+    }
+}
+
+priv fn draw_connection_dialog(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if !s.app.connection_open {
+        return
+    }
+    let backdrop_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let card_st: ui.StyleId = panel_style(mut v, c_panel(), 10.0)
+    let f_st: ui.StyleId = inline_field_style(mut v, false)
+    let btn_st: ui.StyleId = button_style(mut v, c_surface(), c_text())
+    let primary_st: ui.StyleId = button_style(mut v, c_accent(), c_accent_ink())
+    let title_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.0, explicit_face: true }
+    })
+    let sub_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.5, explicit_face: true }
+    })
+    let muted_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+    let ok_st: ui.StyleId = v.style(ui.Style { color: .Some(c_ok()) })
+    let err_st: ui.StyleId = v.style(ui.Style { color: .Some(c_err()) })
+    let is_pg: bool = s.app.draft_engine == .Postgres
+    let has_services: bool = !s.app.services.is_empty()
+    let max_card_w: f32 = if has_services { 680.0 } else { 520.0 }
+    let card_w: f32 = std.num.clamp(s.app.viewport_w - 32.0, 0.0, max_card_w)
+    let services_w: f32 = std.num.min(210.0, card_w * 0.34)
+
+    v.col("conn_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st, pad: titlebar_padding() }) { mut v =>
+        v.col("conn_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 12.0, pad: ui.Insets.all(18.0), style: card_st }) { mut v =>
+            v.row("conn_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("conn_title", "Connect Directly to a Database", title_st)
+                if s.app.can_dismiss_connection() {
+                    v.button_styled("conn_close", "Close", btn_st, DesktopMsg.DialogCancel)
+                }
+            }
+            v.row("conn_body", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                if has_services {
+                    v.col("svc_col", ui.Box { w: .Fixed { pt: services_w }, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("svc_hdr", "Saved Services (${s.app.services.len()})", muted_st)
+                        for i in 0u64..s.app.services.len() {
+                            let svc: studio_ui.ServiceInfo = s.app.services[i].clone()
+                            let is_active: bool = match s.app.active_service_id {
+                                .Some(id) => id == svc.id
+                                .None => false
+                            }
+                            let c_st: ui.StyleId = panel_style(mut v, c_surface(), 6.0)
+                            v.col("svc_card_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.all(8.0), style: c_st }) { mut v =>
+                                v.text("svc_name_$i", svc.name, sub_st)
+                                v.text("svc_tgt_$i", svc.target_summary, muted_st)
+                                v.row("svc_acts_$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                    let lbl: str = if is_active { "Connected" } else { "Connect" }
+                                    let b_st: ui.StyleId = if is_active { btn_st } else { primary_st }
+                                    v.button_styled("svc_conn_$i", lbl, b_st, DesktopMsg.DialogConnectService(i))
+                                    if !svc.builtin {
+                                        v.button_styled("svc_del_$i", "Delete", btn_st, DesktopMsg.DialogDeleteService(i))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.col("form_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.row("eng_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("eng_lbl", "Engine", muted_st)
+                        v.button_styled(
+                            "eng_pg",
+                            "PostgreSQL",
+                            if is_pg { primary_st } else { btn_st },
+                            DesktopMsg.DialogEngine(.Postgres),
+                        )
+                        v.button_styled(
+                            "eng_ch",
+                            "ClickHouse",
+                            if !is_pg { primary_st } else { btn_st },
+                            DesktopMsg.DialogEngine(.ClickHouse),
+                        )
+                    }
+                    v.row("host_port_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("host_lbl", "Host", muted_st)
+                        v.field("conn_host", "Host", s.app.connection_fields[0], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(0u64, next) })
+                        v.text("port_lbl", "Port", muted_st)
+                        v.field("conn_port", "Port", s.app.connection_fields[1], ui.FieldSpec { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(1u64, next) })
+                    }
+                    v.row("user_db_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("user_lbl", "User", muted_st)
+                        v.field("conn_user", "User", s.app.connection_fields[2], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(2u64, next) })
+                        v.text("db_lbl", "Database", muted_st)
+                        v.field("conn_db", "Database", s.app.connection_fields[4], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(4u64, next) })
+                    }
+                    v.row("pass_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("pass_lbl", "Password", muted_st)
+                        v.field("conn_pass", "Password (in-memory only)", s.app.connection_fields[3], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(3u64, next) })
+                    }
+                    v.row("svc_name_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("sn_lbl", "Connection name", muted_st)
+                        v.field("conn_svc_name", "Optional name", s.app.connection_fields[5], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(5u64, next) })
+                        let save_lbl: str = if s.app.save_as_service { "Save: ON" } else { "Save: OFF" }
+                        v.button_styled("conn_save_toggle", save_lbl, btn_st, DesktopMsg.DialogToggleSaveService)
+                    }
+                    if !s.app.test_status.is_empty() {
+                        let ts_st: ui.StyleId = match s.app.test_ok {
+                            .Some(true) => ok_st
+                            .Some(false) => err_st
+                            .None => muted_st
+                        }
+                        v.text("test_status", s.app.test_status, ts_st)
+                    }
+                    if !s.app.dialog_status.is_empty() {
+                        let ds_st: ui.StyleId = if s.app.dialog_is_error { err_st } else { muted_st }
+                        v.text("dialog_status", s.app.dialog_status, ds_st)
+                    }
+                    v.row("conn_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let test_lbl: str = if s.app.testing { "Testing..." } else { "Test Connection" }
+                        v.button_styled("conn_test", test_lbl, btn_st, DesktopMsg.DialogTest)
+                        let submit_lbl: str = if s.app.connecting {
+                            "Connecting..."
+                        } else if s.app.save_as_service {
+                            "Save & Connect"
+                        } else {
+                            "Connect"
+                        }
+                        v.button_styled("conn_submit", submit_lbl, primary_st, DesktopMsg.DialogSubmit)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_cell_inspector(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    if !s.inspector.open {
+        return
+    }
+    let backdrop_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_backdrop())
+        overlay: true
+        blocks_input: true
+    })
+    let card_st: ui.StyleId = panel_style(mut v, c_panel(), 10.0)
+    let btn_st: ui.StyleId = button_style(mut v, c_surface(), c_text())
+    let primary_st: ui.StyleId = button_style(mut v, c_accent(), c_accent_ink())
+    let title_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_text())
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 14.0, explicit_face: true }
+    })
+    let badge_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(c_surface())
+        color: .Some(c_accent())
+        border: .Some(c_border())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true }
+    })
+    let muted_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_muted())
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true }
+    })
+    let ok_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_ok())
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+    let err_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(c_err())
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+
+    let card_w: f32 = if s.app.viewport_w > 980.0 { 920.0 } else if s.app.viewport_w > 400.0 { s.app.viewport_w - 60.0 } else { 340.0 }
+    let card_h: f32 = if s.app.viewport_h > 680.0 { 620.0 } else if s.app.viewport_h > 360.0 { s.app.viewport_h - 60.0 } else { 300.0 }
+    let size_lbl: str = studio_ui.format_byte_size(s.inspector.byte_len)
+    let range_lbl: str = "Window ${s.inspector.window_offset}..${s.inspector.window_end} of ${s.inspector.byte_len} bytes (64 KB page)"
+
+    v.col("insp_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop_st, pad: titlebar_padding() }) { mut v =>
+        v.col("insp_card", ui.Box {
+            w: .Fixed { pt: card_w }
+            h: .Fixed { pt: card_h }
+            gap: 10.0
+            pad: ui.Insets.all(16.0)
+            style: card_st
+        }) { mut v =>
+            v.row("insp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("insp_hdr_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("insp_title", "Cell Inspector — ${s.inspector.col_name} (row ${s.inspector.row_num})", title_st)
+                    v.text("insp_size", size_lbl, badge_st)
+                }
+                v.button_styled("insp_close", "Close", btn_st, DesktopMsg.InspectorClose)
+            }
+            v.row("insp_nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("insp_range", range_lbl, muted_st)
+                v.row("insp_nav_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("insp_start", "Start", btn_st, DesktopMsg.InspectorSeekStart)
+                    v.button_styled("insp_prev_mb", "-1 MB", btn_st, DesktopMsg.InspectorStep(-1_048_576i64))
+                    v.button_styled("insp_prev_kb", "-64 KB", btn_st, DesktopMsg.InspectorStep(-65_536i64))
+                    v.button_styled("insp_next_kb", "+64 KB", btn_st, DesktopMsg.InspectorStep(65_536i64))
+                    v.button_styled("insp_next_mb", "+1 MB", btn_st, DesktopMsg.InspectorStep(1_048_576i64))
+                    v.button_styled("insp_end", "End", btn_st, DesktopMsg.InspectorSeekEnd)
+                }
+            }
+            draw_code_editor(
+                s.inspector.viewer,
+                mut v,
+                "insp_editor",
+                .Fill,
+                12.5,
+                true,
+                { move ev, char_w => ui.Reply.Send(DesktopMsg.InspectorInput(ev, char_w)) },
+            )
+            v.row("insp_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                if !s.inspector.status.is_empty() {
+                    let st_style: ui.StyleId = if s.inspector.status_is_error { err_st } else { ok_st }
+                    v.text("insp_status", s.inspector.status, st_style)
+                } else {
+                    v.text("insp_hint", "Spilled on disk • Select & Cmd+C or export full cell", muted_st)
+                }
+                v.row("insp_foot_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("insp_copy", "Copy Window", btn_st, DesktopMsg.InspectorCopyWindow)
+                    v.button_styled("insp_export", "Export Full Cell", primary_st, DesktopMsg.InspectorExport)
+                }
+            }
+        }
+    }
+}
+
+priv fn titlebar_inset() -> f32 {
+    // macOS Standard windows use a transparent title bar over the full content view.
+    if std.os.macos() { 32.0 } else { 0.0 }
+}
+
+priv fn titlebar_padding() -> ui.Insets {
+    ui.Insets { left: 0.0, top: titlebar_inset(), right: 0.0, bottom: 0.0 }
+}
+
+fn draw(_id: WinId, s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    // Global Studio shortcuts matching the WebAssembly host
+    v.key(.Enter, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.RunQuery))
+    v.key(.Enter, ui.Mods { ctrl: true }, DesktopMsg.Studio(studio_ui.Msg.RunQuery))
+    v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.SaveQuery))
+    v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true }, DesktopMsg.Studio(studio_ui.Msg.SaveQuery))
+    v.key(.Char { ch: 98u32 }, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.ToggleExplorer))
+    v.key(.Char { ch: 98u32 }, ui.Mods { ctrl: true }, DesktopMsg.Studio(studio_ui.Msg.ToggleExplorer))
+    v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, opt: true }, DesktopMsg.Studio(studio_ui.Msg.NewTab))
+    v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true, opt: true }, DesktopMsg.Studio(studio_ui.Msg.NewTab))
+    v.key(.Space, ui.Mods { ctrl: true }, DesktopMsg.CompletionInvoke)
+    v.key(.Escape, ui.Mods {}, DesktopMsg.EscapePressed)
+
+    let wi: u64 = if s.app.active_ws < s.app.workspaces.len() { s.app.active_ws } else { 0u64 }
+    let ti: u64 = if s.app.workspaces[wi].active_tab_idx < s.app.workspaces[wi].tabs.len() {
+        s.app.workspaces[wi].active_tab_idx
+    } else {
+        0u64
+    }
+    let expression_draft: str = match s.app.expression_editor.clone() {
+        .Some(ed) => ed.draft.clone()
+        .None => ""
+    }
+    let host: DesktopHost = DesktopHost {
+        resource_search: s.app.workspaces[wi].resource_search.clone()
+        tab_title: s.app.workspaces[wi].tabs[ti].title.clone()
+        params: s.app.workspaces[wi].tabs[ti].params.clone()
+        result_search: s.app.workspaces[wi].tabs[ti].result_search.clone()
+        expression_draft
+        modal_open: s.app.expression_editor.is_some()
+        sql_editor: s.sql_editor.clone()
+        json_viewer: s.json_viewer.clone()
+    }
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let frame_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(c_bg())
+            pad: titlebar_padding()
+        })
+        v.col("studio_content", ui.Box { w: .Fill, h: .Fill, style: frame_st }) { mut v =>
+            s.app.draw_native(mut v, host)
+        }
+        draw_completion_popup(s, mut v)
+        draw_cell_inspector(s, mut v)
+        draw_connection_dialog(s, mut v)
+    }
+}
+
+pub fn sync_editors_from_app(mut s: DesktopState) {
+    let wi: u64 = if s.app.active_ws < s.app.workspaces.len() { s.app.active_ws } else { 0u64 }
+    let ti: u64 = if s.app.workspaces[wi].active_tab_idx < s.app.workspaces[wi].tabs.len() {
+        s.app.workspaces[wi].active_tab_idx
+    } else {
+        0u64
+    }
+    let tab_id: u64 = s.app.workspaces[wi].tabs[ti].id
+    let tab_caret: u64 = s.app.workspaces[wi].tabs[ti].caret
+    let tab_json_rev: u64 = s.app.workspaces[wi].tabs[ti].json_revision
+    if s.sql_editor.synced_ws != s.app.active_ws || s.sql_editor.synced_tab_id != tab_id {
+        s.sql_editor.synced_ws = s.app.active_ws
+        s.sql_editor.synced_tab_id = tab_id
+        s.sql_editor.reset_text(s.app.workspaces[wi].tabs[ti].sql, tab_caret)
+    } else {
+        s.sql_editor.sync_external_text(s.app.workspaces[wi].tabs[ti].sql, tab_caret)
+    }
+    if s.json_viewer.synced_ws != s.app.active_ws
+        || s.json_viewer.synced_tab_id != tab_id
+        || s.json_viewer.synced_json_rev != tab_json_rev
+    {
+        s.json_viewer.synced_ws = s.app.active_ws
+        s.json_viewer.synced_tab_id = tab_id
+        s.json_viewer.synced_json_rev = tab_json_rev
+        s.json_viewer.reset_text(s.app.workspaces[wi].tabs[ti].result_json, 0u64)
+    }
+}
+
+priv fn open_inspector_for_cell(mut s: DesktopState, ri: u64, ci: u64) needs { std.sys.Fs } {
+    let wi: u64 = if s.app.active_ws < s.app.workspaces.len() { s.app.active_ws } else { 0u64 }
+    let ti: u64 = if s.app.workspaces[wi].active_tab_idx < s.app.workspaces[wi].tabs.len() {
+        s.app.workspaces[wi].active_tab_idx
+    } else {
+        0u64
+    }
+    if s.app.workspaces[wi].tabs[ti].result is .Some(res) {
+        if ri < res.rows.len() && ci < res.rows[ri].len() {
+            let col_name: str = if ci < res.columns.len() {
+                res.columns[ci].name.clone()
+            } else {
+                "col_${ci}"
+            }
+            if res.rows[ri][ci] is .Blob(bref) {
+                s.inspector.open_blob(s.session.active_spill, bref.clone(), col_name, ri + 1u64)
+            }
+        }
+    }
+}
+
+fn update(
+    mut s: DesktopState,
+    move msg: DesktopMsg,
+    mut cmds: ui.Cmds<DesktopMsg>,
+) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match move msg {
+        DesktopMsg.Studio(inner) => {
+            match inner {
+                studio_ui.Msg.InspectCell(ri, ci) => open_inspector_for_cell(mut s, ri, ci)
+                studio_ui.Msg.RunQuery | studio_ui.Msg.RunStarterQuery | studio_ui.Msg.SelectTab(_) | studio_ui.Msg.NewTab | studio_ui.Msg.CloseTab(_) | studio_ui.Msg.Connect | studio_ui.Msg.ConnectService(_) => {
+                    s.inspector.close()
+                    s.app.dispatch(inner)
+                }
+                other => s.app.dispatch(other)
+            }
+        }
+        DesktopMsg.Resize(w, h) => s.app.set_viewport(w, h)
+        DesktopMsg.SqlInput(ev, char_w) => {
+            s.sql_editor.char_w = char_w
+            match s.sql_editor.handle_input(ev, s.app.completion_open) {
+                .None => ()
+                .TextChanged(text, caret) => s.app.set_sql_with_caret(text, caret)
+                .CaretMoved(caret) => s.app.set_sql_caret(caret)
+                .Copy(text) => s.clipboard_pending = .Some(text)
+                .RequestPaste => s.paste_requested = true
+                .InvokeCompletion => {
+                    let _ok: bool = s.app.invoke_completion()
+                }
+                .CompletionMove(delta) => {
+                    let _ok: bool = s.app.move_completion_selection(delta)
+                }
+                .CompletionAccept => {
+                    let _ok: bool = s.app.accept_completion()
+                }
+                .CompletionDismiss => s.app.dismiss_completion()
+                .RunQuery => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.RunQuery)
+                }
+                .SaveQuery => s.app.dispatch(studio_ui.Msg.SaveQuery)
+                .ToggleSidebar => s.app.dispatch(studio_ui.Msg.ToggleExplorer)
+                .NewTab => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.NewTab)
+                }
+            }
+        }
+        DesktopMsg.JsonInput(ev, char_w) => {
+            s.json_viewer.char_w = char_w
+            match s.json_viewer.handle_input(ev, false) {
+                .Copy(text) => s.clipboard_pending = .Some(text)
+                .RunQuery => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.RunQuery)
+                }
+                .SaveQuery => s.app.dispatch(studio_ui.Msg.SaveQuery)
+                .ToggleSidebar => s.app.dispatch(studio_ui.Msg.ToggleExplorer)
+                .NewTab => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.NewTab)
+                }
+                _ => ()
+            }
+        }
+        DesktopMsg.QueryNameChanged(text) => s.app.set_query_name(text)
+        DesktopMsg.ParamValueChanged(idx, text) => s.app.set_param_value_at(idx, text)
+        DesktopMsg.ResourceSearchChanged(text) => s.app.set_resource_search(text)
+        DesktopMsg.ResultSearchChanged(text) => s.app.set_result_search(text)
+        DesktopMsg.ExpressionChanged(text) => s.app.set_expression_draft(text)
+        DesktopMsg.CompletionInvoke => {
+            let _ok: bool = s.app.invoke_completion()
+        }
+        DesktopMsg.CompletionSelect(idx) => {
+            let _ok: bool = s.app.select_completion(idx)
+        }
+        DesktopMsg.CompletionAccept(idx) => {
+            let _ok: bool = s.app.accept_completion_index(idx)
+            s.focus_sql_requested = true
+        }
+        DesktopMsg.CompletionDismiss => s.app.dismiss_completion()
+        DesktopMsg.DialogEngine(kind) => s.app.set_connection_engine(kind)
+        DesktopMsg.DialogField(idx, val) => s.app.set_connection_field(idx, val)
+        DesktopMsg.DialogToggleSaveService => s.app.set_save_as_service(!s.app.save_as_service)
+        DesktopMsg.DialogTest => s.app.test_draft_connection()
+        DesktopMsg.DialogSubmit => {
+            s.inspector.close()
+            s.app.submit_connection()
+        }
+        DesktopMsg.DialogCancel => s.app.dismiss_connection()
+        DesktopMsg.DialogConnectService(idx) => {
+            if idx < s.app.services.len() {
+                s.inspector.close()
+                let id: str = s.app.services[idx].id.clone()
+                s.app.connect_to_service(id)
+            }
+        }
+        DesktopMsg.DialogDeleteService(idx) => {
+            if idx < s.app.services.len() {
+                let id: str = s.app.services[idx].id.clone()
+                s.app.delete_service(id)
+            }
+        }
+        DesktopMsg.InspectorInput(ev, char_w) => {
+            s.inspector.viewer.char_w = char_w
+            if s.inspector.viewer.handle_input(ev, false) is .Copy(text) {
+                s.clipboard_pending = .Some(text)
+            }
+        }
+        DesktopMsg.InspectorSeekStart => {
+            if s.inspector.open {
+                s.inspector.load_window(s.session.active_spill, 0u64)
+            }
+        }
+        DesktopMsg.InspectorStep(delta) => {
+            if s.inspector.open {
+                let next_off: u64 = if delta < 0i64 {
+                    let step: u64 = (0i64 - delta).to_u64()
+                    if s.inspector.window_offset > step { s.inspector.window_offset - step } else { 0u64 }
+                } else {
+                    s.inspector.window_offset + delta.to_u64()
+                }
+                s.inspector.load_window(s.session.active_spill, next_off)
+            }
+        }
+        DesktopMsg.InspectorSeekEnd => {
+            if s.inspector.open {
+                let end_off: u64 = if s.inspector.byte_len > result_store.DEFAULT_WINDOW_BYTES {
+                    s.inspector.byte_len - result_store.DEFAULT_WINDOW_BYTES
+                } else {
+                    0u64
+                }
+                s.inspector.load_window(s.session.active_spill, end_off)
+            }
+        }
+        DesktopMsg.InspectorCopyWindow => {
+            if s.inspector.open {
+                s.clipboard_pending = .Some(s.inspector.viewer.text())
+                s.inspector.status = "Copied ${studio_ui.format_byte_size(s.inspector.viewer.text().len())} window to clipboard"
+                s.inspector.status_is_error = false
+            }
+        }
+        DesktopMsg.InspectorExport => {
+            if s.inspector.open {
+                let dest: str = "${s.session.spill_dir}/export-cell-${s.inspector.blob_id}.txt"
+                try {
+                    let written: u64 = s.session.active_spill.export_blob_to_file(s.inspector.blob_id, dest)?
+                    s.inspector.status = "Exported ${studio_ui.format_byte_size(written)} to $dest"
+                    s.inspector.status_is_error = false
+                } catch {
+                    err => {
+                        s.inspector.status = format_store_error(err)
+                        s.inspector.status_is_error = true
+                    }
+                }
+            }
+        }
+        DesktopMsg.InspectorClose => s.inspector.close()
+        DesktopMsg.EscapePressed => {
+            if s.app.expression_editor.is_some() {
+                s.app.expression_editor = .None
+            } else if s.app.column_menu.is_some() {
+                s.app.column_menu = .None
+            } else if s.app.cell_menu.is_some() {
+                s.app.cell_menu = .None
+            } else if s.inspector.open {
+                s.inspector.close()
+            } else if s.app.completion_open {
+                s.app.dismiss_completion()
+            } else if s.app.error_toast.is_some() {
+                s.app.dismiss_error_toast()
+            } else if s.app.connection_open && s.app.can_dismiss_connection() {
+                s.app.dismiss_connection()
+            } else if s.app.service_menu_open {
+                s.app.service_menu_open = false
+            }
+        }
+        DesktopMsg.Quit => {
+            s.inspector.close()
+            cmds.quit()
+            return
+        }
+    }
+    let clip: Option<str> = drain_pending_actions(mut s.app, mut s.session)
+    if clip is .Some(text) {
+        s.clipboard_pending = .Some(text)
+    }
+    sync_editors_from_app(mut s)
+}
+
+fn configure_shell(_s: DesktopState, mut sh: ui.app.Shell<WinId, DesktopMsg>) {
+    sh.window(WinId.Main, "BloodBaas Studio", 1280.0, 820.0)
+    sh.on_change(|info| DesktopMsg.Resize(info.w, info.h))
+    sh.on_close(DesktopMsg.Quit)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pqc.PqcCrypto.OpenSsl } {
+        let reactor_cfg: http.ClientReactorConfig = http.ClientReactorConfig {
+            allow_http: true
+            allow_private_ips: true
+            max_stream_body_bytes: .Some(result_store.DEFAULT_MAX_SPILL_BYTES * 2u64)
+        }
+        provide { http.Client.Reactor(reactor_cfg) } {
+            provide { http.Call.FromClient } {
+                let raw_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "desktop") catch {
+                    err => {
+                        std.sys.Stdio.eprintln("BloodBaas Studio keypair init failed: $err")
+                        return 1u8
+                    }
+                }
+                let kid: str = pqc.derive_key_id(.Level3, raw_kp.public_key.bytes.view_of())
+                let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(raw_kp.with_key_id(kid))
+                let profiles: engine_router.ConfiguredProfiles = engine_router.ConfiguredProfiles {}
+                let manager: engine_router.RuntimeConnectionManager = engine_router.RuntimeConnectionManager.from_memory(
+                    move keys,
+                    empty_placeholder_store(),
+                    .ClickHouse,
+                    profiles,
+                    true,
+                )
+                provide { engine_router.DynamicRouter(move manager) } {
+                    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                    app.mac_shortcuts = true
+                    app.set_viewport(1280.0, 820.0)
+                    app.pending_actions = []
+                    app.connection_state = "Disconnected"
+                    app.connection_id = ""
+                    app.connection_epoch = 0u64
+                    app.runtime_dsn_allowed = true
+                    app.connection_open = true
+                    app.set_connection_engine(.ClickHouse)
+                    if !app.workspaces.is_empty() {
+                        app.workspaces[0].label = "Not connected"
+                    }
+
+                    let init_tab: studio_ui.QueryTab = app.active_tab_view()
+                    let sql_editor: CodeEditor = CodeEditor.new(init_tab.sql, .Sql)
+                    let json_viewer: CodeEditor = CodeEditor.new(init_tab.result_json, .JsonReadOnly)
+
+                    let state: DesktopState = DesktopState {
+                        app
+                        sql_editor
+                        json_viewer
+                        session: DesktopSession.new(resolve_spill_dir())
+                        inspector: CellInspectorState.closed()
+                    }
+                    sync_editors_from_app(mut state)
+
+                    provide { ui.WindowHost } {
+                        let runner: ui.app.Runner<WinId, DesktopMsg> = ui.app.Runner.open<WinId, DesktopMsg>()
+                        defer runner.close()
+                        while runner.next(
+                            mut state,
+                            configure_shell,
+                            draw,
+                            |mut st, move msg, mut cmds| update(mut st, move msg, mut cmds),
+                        ) {
+                            if std.mem.replace(mut state.clipboard_pending, .None) is .Some(text) {
+                                let _ok: bool = runner.with_window(WinId.Main) { mut w =>
+                                    let _wrote: bool = ui.Window.clipboard_write(w, text)
+                                }
+                            }
+                            if state.paste_requested {
+                                state.paste_requested = false
+                                let pasted: Option<str> = .None
+                                let _ok: bool = runner.with_window(WinId.Main) { mut w =>
+                                    pasted = ui.Window.clipboard_read(w)
+                                }
+                                if pasted is .Some(clip_text) {
+                                    if state.sql_editor.paste(clip_text) is .TextChanged(next_sql, next_caret) {
+                                        state.app.set_sql_with_caret(next_sql, next_caret)
+                                        sync_editors_from_app(mut state)
+                                        runner.invalidate(WinId.Main)
+                                    }
+                                }
+                            }
+                        }
+                        state.session.cleanup()
+                        0u8
+                    }
+                }
+            }
+        }
+    }
+}

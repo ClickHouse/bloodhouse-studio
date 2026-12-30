@@ -1,0 +1,581 @@
+namespace result_store
+
+pub const STREAM_STAGE_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub enum StreamError {
+    Store(StoreError)
+    Protocol(str)
+    Cancelled
+}
+
+@derive(Copy, Eq)
+priv enum RowState {
+    HeaderNames
+    HeaderTypes
+    SeekRow
+    ExpectValue
+    InString
+    InStringEscape
+    InStringUnicode
+    InPrimitive
+    InComposite
+    AfterValue
+}
+
+/// Incremental, O(64 KiB)-RAM streaming decoder for ClickHouse
+/// `JSONCompactEachRowWithNamesAndTypes` responses.
+/// Cells <= `inline_threshold` stay inline; larger cells (even 100+ MB)
+/// stream directly to `SpillWriter` on disk and materialize as `CellValue.Blob(BlobRef)`.
+pub struct ChStreamDecoder {
+    pub columns: Vec<domain.ColumnMeta>
+    pub rows: Vec<Vec<domain.CellValue>>
+    pub inline_threshold: u64
+    priv state: RowState
+    priv header_buf: std.bytes.Bytes
+    priv col_names: Vec<str>
+    priv cur_row: Vec<domain.CellValue>
+    priv cell_buf: std.bytes.Bytes
+    priv active_blob: Option<BlobBuilder>
+    priv unicode_buf: std.bytes.Bytes
+    priv composite_depth: u64
+    priv composite_in_str: bool
+    priv composite_esc: bool
+}
+
+pub fn ChStreamDecoder.new(inline_threshold: u64 = DEFAULT_INLINE_THRESHOLD) -> ChStreamDecoder {
+    ChStreamDecoder {
+        columns: []
+        rows: []
+        inline_threshold
+        state: .HeaderNames
+        header_buf: std.bytes.Bytes.with_capacity(4096u64)
+        col_names: []
+        cur_row: []
+        cell_buf: std.bytes.Bytes.with_capacity(4096u64)
+        active_blob: .None
+        unicode_buf: std.bytes.Bytes.with_capacity(4u64)
+        composite_depth: 0u64
+        composite_in_str: false
+        composite_esc: false
+    }
+}
+
+priv fn parse_header_str_array(line: [u8], label: str) -> Vec<str> fails { StreamError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(line)
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        e => fail StreamError.Protocol("invalid JSON in ClickHouse $label line: ${e.format()}")
+    }
+    if kind != .Array {
+        fail StreamError.Protocol("expected JSON array in ClickHouse $label line")
+    }
+    let items: Vec<str> = []
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            e => fail StreamError.Protocol("invalid element in ClickHouse $label line: ${e.format()}")
+        }
+        let .Some(elem) = next else {
+            break
+        }
+        let s: str = try {
+            elem.as_str()?
+        } catch {
+            e => fail StreamError.Protocol("expected string in ClickHouse $label line: ${e.format()}")
+        }
+        items.push(move s)
+    }
+    items
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8_codepoint(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn unwrap_ch_type(raw: str) -> str {
+    let cur: str = raw.trim()
+    loop {
+        if cur.starts_with("Nullable(") && cur.ends_with(")") && cur.len() > 10u64 {
+            cur = cur[9..cur.len() - 1u64].trim()
+        } else if cur.starts_with("LowCardinality(") && cur.ends_with(")") && cur.len() > 16u64 {
+            cur = cur[15..cur.len() - 1u64].trim()
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn is_ch_int(ty: str) -> bool {
+    ty == "Int8" || ty == "Int16" || ty == "Int32" || ty == "Int64"
+        || ty == "UInt8" || ty == "UInt16" || ty == "UInt32" || ty == "UInt64"
+}
+
+priv fn is_ch_float(ty: str) -> bool {
+    ty == "Float32" || ty == "Float64"
+}
+
+priv fn is_ch_bool(ty: str) -> bool {
+    ty == "Bool"
+}
+
+priv fn parse_inline_string_cell(s: str, ch_type: str) -> domain.CellValue {
+    let base: str = unwrap_ch_type(ch_type)
+    if is_ch_int(base) {
+        try {
+            return domain.CellValue.Int64(std.num.parse_i64(s)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return domain.CellValue.Text(s.clone())
+        }
+    }
+    if is_ch_float(base) {
+        try {
+            return domain.CellValue.Float64(std.num.parse_f64(s)?)
+        } catch {
+            std.Malformed { .. } => return domain.CellValue.Text(s.clone())
+        }
+    }
+    if is_ch_bool(base) {
+        if s == "true" { return domain.CellValue.Bool(true) }
+        if s == "false" { return domain.CellValue.Bool(false) }
+    }
+    domain.CellValue.Text(s.clone())
+}
+
+priv fn parse_primitive_cell(raw: str, ch_type: str) -> domain.CellValue {
+    let t: str = raw.trim()
+    if t == "null" {
+        return domain.CellValue.Null
+    }
+    if t == "true" {
+        return domain.CellValue.Bool(true)
+    }
+    if t == "false" {
+        return domain.CellValue.Bool(false)
+    }
+    let base: str = unwrap_ch_type(ch_type)
+    if is_ch_float(base) || t.contains(".") || t.contains("e") || t.contains("E") {
+        try {
+            return domain.CellValue.Float64(std.num.parse_f64(t)?)
+        } catch {
+            std.Malformed { .. } => return domain.CellValue.Text(t)
+        }
+    }
+    try {
+        domain.CellValue.Int64(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            try {
+                domain.CellValue.Float64(std.num.parse_f64(t)?)
+            } catch {
+                std.Malformed { .. } => domain.CellValue.Text(t)
+            }
+        }
+    }
+}
+
+priv fn ChStreamDecoder.flush_cell_stage(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+) needs { std.sys.Fs } fails { StreamError } {
+    if dec.cell_buf.is_empty() {
+        return
+    }
+    let b: BlobBuilder = match std.mem.replace(mut dec.active_blob, .None) {
+        .Some(existing) => move existing
+        .None => writer.begin_blob()
+    }
+    try {
+        writer.write_blob_chunk(mut b, dec.cell_buf.view_of())?
+    } catch {
+        err => {
+            dec.active_blob = .Some(move b)
+            fail StreamError.Store(err)
+        }
+    }
+    dec.cell_buf.clear()
+    dec.active_blob = .Some(move b)
+}
+
+priv fn ChStreamDecoder.push_cell_byte(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+    b: u8,
+) needs { std.sys.Fs } fails { StreamError } {
+    dec.cell_buf.push_byte(b)
+    let limit: u64 = if dec.active_blob.is_some() { STREAM_STAGE_BYTES } else { dec.inline_threshold }
+    if dec.cell_buf.len() > limit {
+        dec.flush_cell_stage(mut writer)?
+    }
+}
+
+priv fn ChStreamDecoder.push_cell_slice(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+    slice: [u8],
+) needs { std.sys.Fs } fails { StreamError } {
+    if slice.is_empty() {
+        return
+    }
+    if dec.active_blob.is_none() && dec.cell_buf.len() + slice.len() <= dec.inline_threshold {
+        dec.cell_buf.push_bytes(slice)
+        return
+    }
+    if dec.active_blob.is_some() && dec.cell_buf.len() + slice.len() <= STREAM_STAGE_BYTES {
+        dec.cell_buf.push_bytes(slice)
+        return
+    }
+    // Spill existing stage + new slice cleanly without exceeding STREAM_STAGE_BYTES.
+    dec.flush_cell_stage(mut writer)?
+    if slice.len() >= STREAM_STAGE_BYTES {
+        let b: BlobBuilder = match std.mem.replace(mut dec.active_blob, .None) {
+            .Some(existing) => move existing
+            .None => writer.begin_blob()
+        }
+        try {
+            writer.write_blob_chunk(mut b, slice)?
+        } catch {
+            err => {
+                dec.active_blob = .Some(move b)
+                fail StreamError.Store(err)
+            }
+        }
+        dec.active_blob = .Some(move b)
+    } else {
+        dec.cell_buf.push_bytes(slice)
+    }
+}
+
+priv fn ChStreamDecoder.current_col_type(dec: ChStreamDecoder) -> str {
+    let ci: u64 = dec.cur_row.len()
+    if ci < dec.columns.len() {
+        dec.columns[ci].data_type.clone()
+    } else {
+        "String"
+    }
+}
+
+priv fn ChStreamDecoder.finish_string_or_composite(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+    is_string: bool,
+) needs { std.sys.Fs } fails { StreamError } {
+    if dec.active_blob.is_some() {
+        dec.flush_cell_stage(mut writer)?
+        let .Some(b) = std.mem.replace(mut dec.active_blob, .None) else {
+            fail StreamError.Protocol("missing active blob builder")
+        }
+        let bref: domain.BlobRef = writer.finish_blob(move b)
+        dec.cur_row.push(domain.CellValue.Blob(bref))
+    } else {
+        let s: str = std.text.from_utf8_lossy(dec.cell_buf.view_of())
+        dec.cell_buf.clear()
+        if is_string {
+            let ty: str = dec.current_col_type()
+            dec.cur_row.push(parse_inline_string_cell(s, ty))
+        } else {
+            dec.cur_row.push(domain.CellValue.Text(move s))
+        }
+    }
+}
+
+priv fn ChStreamDecoder.finish_primitive(mut dec: ChStreamDecoder) {
+    let s: str = std.text.from_utf8_lossy(dec.cell_buf.view_of())
+    dec.cell_buf.clear()
+    let ty: str = dec.current_col_type()
+    dec.cur_row.push(parse_primitive_cell(s, ty))
+}
+
+priv fn ChStreamDecoder.finish_row(mut dec: ChStreamDecoder) {
+    let finished: Vec<domain.CellValue> = std.mem.replace(mut dec.cur_row, [])
+    dec.rows.push(move finished)
+    dec.state = .SeekRow
+}
+
+pub fn ChStreamDecoder.feed_chunk(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+    chunk: [u8],
+) needs { std.sys.Fs } fails { StreamError } {
+    let n: u64 = chunk.len()
+    let i: u64 = 0u64
+    while i < n {
+        match dec.state {
+            .HeaderNames => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if b == 10u8 {
+                    let trimmed: str = std.text.from_utf8_lossy(dec.header_buf.view_of()).trim()
+                    dec.header_buf.clear()
+                    if !trimmed.is_empty() {
+                        dec.col_names = parse_header_str_array(std.bytes.of_str(trimmed).view_of(), "column names")?
+                        dec.state = .HeaderTypes
+                    }
+                } else {
+                    dec.header_buf.push_byte(b)
+                }
+            }
+            .HeaderTypes => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if b == 10u8 {
+                    let trimmed: str = std.text.from_utf8_lossy(dec.header_buf.view_of()).trim()
+                    dec.header_buf.clear()
+                    if !trimmed.is_empty() {
+                        let types: Vec<str> = parse_header_str_array(std.bytes.of_str(trimmed).view_of(), "column types")?
+                        if types.len() != dec.col_names.len() {
+                            fail StreamError.Protocol("ClickHouse header column/type count mismatch")
+                        }
+                        for ci in 0u64..types.len() {
+                            let ty: str = types[ci].clone()
+                            let nullable: bool = ty.starts_with("Nullable(")
+                            dec.columns.push(domain.ColumnMeta {
+                                name: dec.col_names[ci].clone()
+                                data_type: move ty
+                                nullable
+                            })
+                        }
+                        dec.state = .SeekRow
+                    }
+                } else {
+                    dec.header_buf.push_byte(b)
+                }
+            }
+            .SeekRow => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if is_ws(b) {
+                    continue
+                }
+                if b == 91u8 {
+                    dec.cur_row = Vec.with_capacity(dec.columns.len())
+                    dec.state = .ExpectValue
+                } else {
+                    fail StreamError.Protocol("expected '[' at start of ClickHouse row")
+                }
+            }
+            .ExpectValue => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if is_ws(b) {
+                    continue
+                }
+                if b == 93u8 {
+                    dec.finish_row()
+                } else if b == 34u8 {
+                    dec.cell_buf.clear()
+                    dec.state = .InString
+                } else if b == 91u8 || b == 123u8 {
+                    dec.cell_buf.clear()
+                    dec.composite_depth = 1u64
+                    dec.composite_in_str = false
+                    dec.composite_esc = false
+                    dec.push_cell_byte(mut writer, b)?
+                    dec.state = .InComposite
+                } else {
+                    dec.cell_buf.clear()
+                    dec.cell_buf.push_byte(b)
+                    dec.state = .InPrimitive
+                }
+            }
+            .InString => {
+                // Fast-path scan to the next quote or backslash so 100 MB strings fly at memcpy speed.
+                let start: u64 = i
+                while i < n {
+                    let c: u8 = chunk[i]
+                    if c == 34u8 || c == 92u8 {
+                        break
+                    }
+                    i += 1u64
+                }
+                if i > start {
+                    dec.push_cell_slice(mut writer, chunk[start..i])?
+                }
+                if i < n {
+                    let delim: u8 = chunk[i]
+                    i += 1u64
+                    if delim == 34u8 {
+                        dec.finish_string_or_composite(mut writer, true)?
+                        dec.state = .AfterValue
+                    } else {
+                        dec.state = .InStringEscape
+                    }
+                }
+            }
+            .InStringEscape => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if b == 34u8 || b == 92u8 || b == 47u8 {
+                    dec.push_cell_byte(mut writer, b)?
+                    dec.state = .InString
+                } else if b == 98u8 {
+                    dec.push_cell_byte(mut writer, 8u8)?
+                    dec.state = .InString
+                } else if b == 102u8 {
+                    dec.push_cell_byte(mut writer, 12u8)?
+                    dec.state = .InString
+                } else if b == 110u8 {
+                    dec.push_cell_byte(mut writer, 10u8)?
+                    dec.state = .InString
+                } else if b == 114u8 {
+                    dec.push_cell_byte(mut writer, 13u8)?
+                    dec.state = .InString
+                } else if b == 116u8 {
+                    dec.push_cell_byte(mut writer, 9u8)?
+                    dec.state = .InString
+                } else if b == 117u8 {
+                    dec.unicode_buf.clear()
+                    dec.state = .InStringUnicode
+                } else {
+                    dec.push_cell_byte(mut writer, b)?
+                    dec.state = .InString
+                }
+            }
+            .InStringUnicode => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                dec.unicode_buf.push_byte(b)
+                if dec.unicode_buf.len() == 4u64 {
+                    let h0: u32 = hex_val(dec.unicode_buf.view_of()[0]) ?? 0u32
+                    let h1: u32 = hex_val(dec.unicode_buf.view_of()[1]) ?? 0u32
+                    let h2: u32 = hex_val(dec.unicode_buf.view_of()[2]) ?? 0u32
+                    let h3: u32 = hex_val(dec.unicode_buf.view_of()[3]) ?? 0u32
+                    let cp: u32 = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+                    push_utf8_codepoint(mut tmp, cp)
+                    dec.push_cell_slice(mut writer, tmp.view_of())?
+                    dec.unicode_buf.clear()
+                    dec.state = .InString
+                }
+            }
+            .InPrimitive => {
+                let b: u8 = chunk[i]
+                if b == 44u8 {
+                    i += 1u64
+                    dec.finish_primitive()
+                    dec.state = .ExpectValue
+                } else if b == 93u8 {
+                    i += 1u64
+                    dec.finish_primitive()
+                    dec.finish_row()
+                } else if is_ws(b) {
+                    i += 1u64
+                    dec.finish_primitive()
+                    dec.state = .AfterValue
+                } else {
+                    i += 1u64
+                    dec.cell_buf.push_byte(b)
+                }
+            }
+            .InComposite => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                dec.push_cell_byte(mut writer, b)?
+                if dec.composite_in_str {
+                    if dec.composite_esc {
+                        dec.composite_esc = false
+                    } else if b == 92u8 {
+                        dec.composite_esc = true
+                    } else if b == 34u8 {
+                        dec.composite_in_str = false
+                    }
+                } else if b == 34u8 {
+                    dec.composite_in_str = true
+                } else if b == 91u8 || b == 123u8 {
+                    dec.composite_depth += 1u64
+                } else if b == 93u8 || b == 125u8 {
+                    dec.composite_depth -= 1u64
+                    if dec.composite_depth == 0u64 {
+                        dec.finish_string_or_composite(mut writer, false)?
+                        dec.state = .AfterValue
+                    }
+                }
+            }
+            .AfterValue => {
+                let b: u8 = chunk[i]
+                i += 1u64
+                if is_ws(b) {
+                    continue
+                }
+                if b == 44u8 {
+                    dec.state = .ExpectValue
+                } else if b == 93u8 {
+                    dec.finish_row()
+                } else {
+                    fail StreamError.Protocol("expected ',' or ']' after ClickHouse cell value")
+                }
+            }
+        }
+    }
+}
+
+pub fn ChStreamDecoder.finish(
+    mut dec: ChStreamDecoder,
+    mut writer: SpillWriter,
+) -> domain.QueryResult needs { std.sys.Fs } fails { StreamError } {
+    // Handle trailing header line without final newline (0-row result).
+    if dec.state == .HeaderTypes && !dec.header_buf.is_empty() {
+        let trimmed: str = std.text.from_utf8_lossy(dec.header_buf.view_of()).trim()
+        dec.header_buf.clear()
+        if !trimmed.is_empty() {
+            let types: Vec<str> = parse_header_str_array(std.bytes.of_str(trimmed).view_of(), "column types")?
+            if types.len() != dec.col_names.len() {
+                fail StreamError.Protocol("ClickHouse header column/type count mismatch")
+            }
+            for ci in 0u64..types.len() {
+                let ty: str = types[ci].clone()
+                let nullable: bool = ty.starts_with("Nullable(")
+                dec.columns.push(domain.ColumnMeta {
+                    name: dec.col_names[ci].clone()
+                    data_type: move ty
+                    nullable
+                })
+            }
+            dec.state = .SeekRow
+        }
+    }
+    if dec.active_blob.is_some() {
+        dec.finish_string_or_composite(mut writer, true)?
+    }
+    let row_count: u64 = dec.rows.len()
+    let cols: Vec<domain.ColumnMeta> = std.mem.replace(mut dec.columns, [])
+    let rows: Vec<Vec<domain.CellValue>> = std.mem.replace(mut dec.rows, [])
+    domain.QueryResult {
+        columns: move cols
+        rows: move rows
+        row_count
+    }
+}

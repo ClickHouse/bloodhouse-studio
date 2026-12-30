@@ -1,0 +1,377 @@
+namespace result_store
+
+pub const DEFAULT_INLINE_THRESHOLD: u64 = 4096u64
+pub const DEFAULT_PREVIEW_BYTES: u64 = 256u64
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 536_870_912u64
+pub const DEFAULT_WINDOW_BYTES: u64 = 65_536u64
+pub const EXPORT_CHUNK_BYTES: u64 = 262_144u64
+
+@derive(Eq, Show)
+pub enum StoreError {
+    CapExceeded { limit: u64, attempted: u64 }
+    BlobNotFound(u64)
+    Io(std.sys.IoError)
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlobEntry {
+    pub id: u64
+    pub file_offset: u64
+    pub byte_len: u64
+}
+
+pub struct BlobBuilder {
+    pub id: u64
+    pub start_offset: u64
+    pub byte_len: u64
+    pub preview_buf: std.bytes.Bytes
+}
+
+/// Storable index handle to a disk-backed spill file for oversized query cells.
+/// Holds only a compact `Vec<BlobEntry>` in memory; cell bytes are read on demand
+/// via positional `pread` (`std.sys.Fs.read_at`) and unlinked automatically via `cleanup`.
+pub struct SpillStore {
+    pub path: str
+    pub write_cursor: u64
+    pub max_spill_bytes: u64
+    pub blobs: Vec<BlobEntry>
+}
+
+/// Linear streaming writer keeping one open file descriptor for the duration of a query ingestion.
+pub linear struct SpillWriter {
+    priv fd: std.os.Fd
+    pub store: SpillStore
+}
+
+priv fn make_utf8_preview(raw: [u8], max_bytes: u64) -> str {
+    let cap: u64 = if raw.len() < max_bytes { raw.len() } else { max_bytes }
+    let end: u64 = cap
+    if end > 0u64 && end < raw.len() {
+        while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+            end -= 1u64
+        }
+    }
+    let slice_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            slice_bytes.push_byte(32u8)
+        } else {
+            slice_bytes.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(slice_bytes.view_of())
+}
+
+pub fn SpillStore.empty() -> SpillStore {
+    SpillStore {
+        path: ""
+        write_cursor: 0u64
+        max_spill_bytes: DEFAULT_MAX_SPILL_BYTES
+        blobs: []
+    }
+}
+
+pub fn SpillStore.total_spilled_bytes(store: SpillStore) -> u64 {
+    store.write_cursor
+}
+
+pub fn SpillStore.blob_count(store: SpillStore) -> u64 {
+    store.blobs.len()
+}
+
+pub fn SpillWriter.open(
+    path: str,
+    max_spill_bytes: u64 = DEFAULT_MAX_SPILL_BYTES,
+) -> SpillWriter needs { std.sys.Fs } fails { StoreError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() && dir != "/" {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                err => fail StoreError.Io(err)
+            }
+        }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    SpillWriter {
+        fd
+        store: SpillStore {
+            path: path.clone()
+            write_cursor: 0u64
+            max_spill_bytes
+            blobs: []
+        }
+    }
+}
+
+pub fn SpillWriter.begin_blob(w: SpillWriter) -> BlobBuilder {
+    let next_id: u64 = w.store.blobs.len() + 1u64
+    BlobBuilder {
+        id: next_id
+        start_offset: w.store.write_cursor
+        byte_len: 0u64
+        preview_buf: std.bytes.Bytes.with_capacity(DEFAULT_PREVIEW_BYTES)
+    }
+}
+
+pub fn SpillWriter.write_blob_chunk(
+    mut w: SpillWriter,
+    mut b: BlobBuilder,
+    chunk: [u8],
+) needs { std.sys.Fs } fails { StoreError } {
+    if chunk.is_empty() {
+        return
+    }
+    let n: u64 = chunk.len()
+    if w.store.max_spill_bytes > 0u64 && w.store.write_cursor + n > w.store.max_spill_bytes {
+        fail StoreError.CapExceeded {
+            limit: w.store.max_spill_bytes
+            attempted: w.store.write_cursor + n
+        }
+    }
+    try {
+        let _written: u64 = std.sys.Fs.write_at(w.fd, w.store.write_cursor, chunk)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    w.store.write_cursor += n
+    b.byte_len += n
+
+    if b.preview_buf.len() < DEFAULT_PREVIEW_BYTES {
+        let want: u64 = DEFAULT_PREVIEW_BYTES - b.preview_buf.len()
+        let take: u64 = if n < want { n } else { want }
+        b.preview_buf.push_bytes(chunk[0..take])
+    }
+}
+
+pub fn SpillWriter.finish_blob(mut w: SpillWriter, move b: BlobBuilder) -> domain.BlobRef {
+    let entry: BlobEntry = BlobEntry {
+        id: b.id
+        file_offset: b.start_offset
+        byte_len: b.byte_len
+    }
+    w.store.blobs.push(entry)
+    let preview: str = make_utf8_preview(b.preview_buf.view_of(), DEFAULT_PREVIEW_BYTES)
+    let truncated: bool = b.byte_len > preview.len()
+    domain.BlobRef {
+        id: b.id
+        byte_len: b.byte_len
+        preview
+        truncated
+    }
+}
+
+pub fn SpillWriter.put_blob(
+    mut w: SpillWriter,
+    bytes: [u8],
+) -> domain.BlobRef needs { std.sys.Fs } fails { StoreError } {
+    let b: BlobBuilder = w.begin_blob()
+    w.write_blob_chunk(mut b, bytes)?
+    w.finish_blob(move b)
+}
+
+pub fn SpillWriter.finish(move w: SpillWriter) -> SpillStore needs { std.sys.Fs } {
+    let SpillWriter { fd, store } = w
+    std.sys.Fs.close_quiet(move fd)
+    store
+}
+
+pub fn SpillWriter.abort(move w: SpillWriter) needs { std.sys.Fs } {
+    let SpillWriter { fd, store } = w
+    std.sys.Fs.close_quiet(move fd)
+    store.cleanup()
+}
+
+pub fn SpillStore.lookup(store: SpillStore, blob_id: u64) -> Option<BlobEntry> {
+    if blob_id == 0u64 || blob_id > store.blobs.len() {
+        return .None
+    }
+    let idx: u64 = blob_id - 1u64
+    if store.blobs[idx].id == blob_id {
+        return .Some(store.blobs[idx])
+    }
+    for e in store.blobs {
+        if e.id == blob_id {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+pub fn SpillStore.read_window(
+    store: SpillStore,
+    blob_id: u64,
+    offset: u64,
+    max_len: u64 = DEFAULT_WINDOW_BYTES,
+) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(entry) = store.lookup(blob_id) else {
+        fail StoreError.BlobNotFound(blob_id)
+    }
+    if offset >= entry.byte_len || max_len == 0u64 || store.path.is_empty() {
+        return []
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(store.path, .Read)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let avail: u64 = entry.byte_len - offset
+    let want: u64 = if max_len < avail { max_len } else { avail }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    try {
+        let _n: u64 = std.sys.Fs.read_at(fd, entry.file_offset + offset, want, mut out)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads a UTF-8-safe text window from a spilled blob at `offset`, returning `(text, start_offset, total_bytes)`.
+pub fn SpillStore.read_utf8_window(
+    store: SpillStore,
+    blob_id: u64,
+    offset: u64,
+    max_len: u64 = DEFAULT_WINDOW_BYTES,
+) -> (str, u64, u64) needs { std.sys.Fs } fails { StoreError } {
+    let .Some(entry) = store.lookup(blob_id) else {
+        fail StoreError.BlobNotFound(blob_id)
+    }
+    let raw: Vec<u8> = store.read_window(blob_id, offset, max_len)?
+    if raw.is_empty() {
+        return ("", offset, entry.byte_len)
+    }
+    let start_trim: u64 = 0u64
+    while start_trim < raw.len() && start_trim < 3u64 && (raw[start_trim] & 0xC0u8) == 0x80u8 {
+        start_trim += 1u64
+    }
+    let end_trim: u64 = raw.len()
+    if offset + raw.len() < entry.byte_len && end_trim > start_trim {
+        let back: u64 = end_trim - 1u64
+        let steps: u64 = 0u64
+        while back > start_trim && steps < 3u64 && (raw[back] & 0xC0u8) == 0x80u8 {
+            back -= 1u64
+            steps += 1u64
+        }
+        let lead: u8 = raw[back]
+        let expected_len: u64 = if (lead & 0x80u8) == 0u8 {
+            1u64
+        } else if (lead & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (lead & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (lead & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if end_trim - back < expected_len {
+            end_trim = back
+        }
+    }
+    let text: str = std.text.from_utf8_lossy(raw.view_of()[start_trim..end_trim])
+    (text, offset + start_trim, entry.byte_len)
+}
+
+/// Streams a spilled blob straight to `dest_path` in 256 KiB chunks (O(256 KiB) RAM).
+pub fn SpillStore.export_blob_to_file(
+    store: SpillStore,
+    blob_id: u64,
+    dest_path: str,
+) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let .Some(entry) = store.lookup(blob_id) else {
+        fail StoreError.BlobNotFound(blob_id)
+    }
+    let src_fd: std.os.Fd = try {
+        std.sys.Fs.open(store.path, .Read)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    defer std.sys.Fs.close_quiet(move src_fd)
+
+    let dst_fd: std.os.Fd = try {
+        std.sys.Fs.open(dest_path, .ReadWriteCreateTrunc)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    defer std.sys.Fs.close_quiet(move dst_fd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EXPORT_CHUNK_BYTES)
+    let copied: u64 = 0u64
+    while copied < entry.byte_len {
+        buf.clear()
+        let rem: u64 = entry.byte_len - copied
+        let want: u64 = if EXPORT_CHUNK_BYTES < rem { EXPORT_CHUNK_BYTES } else { rem }
+        let n: u64 = try {
+            std.sys.Fs.read_at(src_fd, entry.file_offset + copied, want, mut buf)?
+        } catch {
+            err => fail StoreError.Io(err)
+        }
+        if n == 0u64 {
+            break
+        }
+        try {
+            let _w: u64 = std.sys.Fs.write_at(dst_fd, copied, buf.view_of())?
+        } catch {
+            err => fail StoreError.Io(err)
+        }
+        copied += n
+    }
+    copied
+}
+
+pub fn SpillStore.cleanup(mut store: SpillStore) needs { std.sys.Fs } {
+    if !store.path.is_empty() {
+        let _ignored: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(store.path)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        store.path = ""
+    }
+    store.blobs.clear()
+    store.write_cursor = 0u64
+}
+
+/// Converts any inline `CellValue.Text` larger than `inline_threshold` into a disk-spilled `BlobRef`.
+pub fn spill_large_cells(
+    mut w: SpillWriter,
+    move res: domain.QueryResult,
+    inline_threshold: u64 = DEFAULT_INLINE_THRESHOLD,
+) -> domain.QueryResult needs { std.sys.Fs } fails { StoreError } {
+    let out_rows: Vec<Vec<domain.CellValue>> = Vec.with_capacity(res.rows.len())
+    for ri in 0u64..res.rows.len() {
+        let out_row: Vec<domain.CellValue> = Vec.with_capacity(res.rows[ri].len())
+        for ci in 0u64..res.rows[ri].len() {
+            match res.rows[ri][ci] {
+                .Text(s) => {
+                    if s.len() > inline_threshold {
+                        let bref: domain.BlobRef = w.put_blob(std.bytes.of_str(s).view_of())?
+                        out_row.push(domain.CellValue.Blob(bref))
+                    } else {
+                        out_row.push(domain.CellValue.Text(s.clone()))
+                    }
+                }
+                other => out_row.push(other.clone())
+            }
+        }
+        out_rows.push(move out_row)
+    }
+    domain.QueryResult {
+        columns: res.columns
+        rows: out_rows
+        row_count: res.row_count
+    }
+}

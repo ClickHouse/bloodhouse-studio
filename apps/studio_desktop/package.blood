@@ -1,0 +1,33 @@
+Package {
+    name: "studio_desktop"
+    version: "0.1.0"
+    entry: "studio_desktop.main"
+    src: "src"
+    deps: [
+        Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "result_view", source: .Path { path: "../../pkg/result_view" } }
+        Dep { name: "result_store", source: .Path { path: "../../pkg/result_store" } }
+        Dep { name: "engine", source: .Path { path: "../../pkg/engine" } }
+        Dep { name: "pqc", source: .Path { path: "../../pkg/pqc" }, allow_ffi: true }
+        Dep { name: "engine_pg", source: .Path { path: "../../pkg/engine_pg" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "engine_ch", source: .Path { path: "../../pkg/engine_ch" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "engine_router", source: .Path { path: "../../pkg/engine_router" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql_intel", source: .Path { path: "../../pkg/sql_intel" } }
+        Dep { name: "studio_ui", source: .Path { path: "../studio_ui" } }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: []
+        macos: Link {
+            c_sources: ["native/right_click.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    }
+}

@@ -7,6 +7,7 @@ pub const EDIT_KIND_PARAM_VALUE: u32 = 3u32
 pub const EDIT_KIND_RESOURCE_SEARCH: u32 = 5u32
 pub const EDIT_KIND_RESULT_SEARCH: u32 = 6u32
 pub const VIEW_KIND_JSON: u32 = 7u32
+pub const EDIT_KIND_EXPRESSION: u32 = 8u32
 
 priv const SINGLE_LINE_MAX_BYTES: u64 = 64u64
 
@@ -22,6 +23,7 @@ pub struct EditField {
     pub key: str
     @std.Json(omit_empty)
     pub name: str = ""
+    pub caret: u64 = 0u64
 }
 
 priv fn clamp_utf8_caret(s: str, pos: u64) -> u64 {
@@ -42,6 +44,29 @@ priv fn strip_line_breaks(raw: str) -> str {
         let b: u8 = raw.byte(i)
         if b != '\n' && b != '\r' {
             out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn replace_line_breaks_with_spaces(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '\r' {
+            out.push_byte(' ')
+            if i + 1u64 < raw.len() && raw.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if b == '\n' {
+            out.push_byte(' ')
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
         }
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -180,12 +205,14 @@ priv fn collect_visible_edit_fields_from(
     let tab_id: u64 = app.workspaces[wi].tabs[ti].id
     let params_len: u64 = app.workspaces[wi].tabs[ti].params.len()
 
+    let expression_modal: bool = app.expression_editor.is_some()
     let sql_node: Option<u64> = .None
     let sql_fallback: Option<u64> = .None
     let seen_name: bool = false
     let seen_params: Vec<u64> = []
     let seen_res_search: bool = false
     let seen_result_search: bool = false
+    let seen_expression: bool = false
 
     for i in 0u64..live_len {
         if shown.id[i] != decl.id[i] {
@@ -194,7 +221,7 @@ priv fn collect_visible_edit_fields_from(
         if sql_node.is_none() && node_matches_key(decl, i, "sql_surface") {
             sql_node = .Some(i)
         }
-        if app.workspaces[wi].tabs[ti].result_tab == .Json && node_matches_key(decl, i, "json_view") {
+        if !expression_modal && app.workspaces[wi].tabs[ti].result_tab == .Json && node_matches_key(decl, i, "json_view") {
             if visible_rect(shown, vp_rect, i) is .Some(r) {
                 let revision: u64 = app.workspaces[wi].tabs[ti].json_revision
                 fields.push(EditField {
@@ -231,7 +258,7 @@ priv fn collect_visible_edit_fields_from(
                 }
             }
             .FocusQueryName => {
-                if !seen_name {
+                if !expression_modal && !seen_name {
                     if visible_rect(shown, vp_rect, i) is .Some(r) {
                         seen_name = true
                         fields.push(EditField {
@@ -249,7 +276,7 @@ priv fn collect_visible_edit_fields_from(
                 }
             }
             .FocusParamValue(pi) => {
-                if pi < params_len && !vec_contains_u64(seen_params, pi) {
+                if !expression_modal && pi < params_len && !vec_contains_u64(seen_params, pi) {
                     if visible_rect(shown, vp_rect, i) is .Some(r) {
                         seen_params.push(pi)
                         let pname: str = app.workspaces[wi].tabs[ti].params[pi].name.clone()
@@ -269,7 +296,7 @@ priv fn collect_visible_edit_fields_from(
                 }
             }
             .FocusResourceSearch => {
-                if !seen_res_search {
+                if !expression_modal && !seen_res_search {
                     if visible_rect(shown, vp_rect, i) is .Some(r) {
                         seen_res_search = true
                         fields.push(EditField {
@@ -287,7 +314,7 @@ priv fn collect_visible_edit_fields_from(
                 }
             }
             .FocusResultSearch => {
-                if !seen_result_search {
+                if !expression_modal && !seen_result_search {
                     if visible_rect(shown, vp_rect, i) is .Some(r) {
                         seen_result_search = true
                         fields.push(EditField {
@@ -304,8 +331,30 @@ priv fn collect_visible_edit_fields_from(
                     }
                 }
             }
+            .FocusExpressionInput => {
+                if !seen_expression && app.expression_editor is .Some(ed) {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_expression = true
+                        fields.push(EditField {
+                            kind: EDIT_KIND_EXPRESSION
+                            index: 0u32
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: ed.draft.clone()
+                            key: "${ws_key}:tab:${tab_id}:expr"
+                            name: ""
+                        })
+                    }
+                }
+            }
             _ => ()
         }
+    }
+
+    if expression_modal {
+        return fields
     }
 
     let chosen_sql: Option<u64> = if sql_node.is_some() { sql_node } else { sql_fallback }
@@ -321,6 +370,10 @@ priv fn collect_visible_edit_fields_from(
                 value: app.workspaces[wi].tabs[ti].sql.clone()
                 key: "${ws_key}:tab:${tab_id}:sql"
                 name: ""
+                caret: clamp_utf8_caret(
+                    app.workspaces[wi].tabs[ti].sql,
+                    app.workspaces[wi].tabs[ti].caret,
+                )
             })
         }
     }
@@ -386,6 +439,9 @@ pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [
     let ti: u64 = indices.1
     let text: str = std.text.from_utf8_lossy(raw)
 
+    if kind != EDIT_KIND_SQL {
+        sess.app.dismiss_completion()
+    }
     let ok: u32 = if kind == EDIT_KIND_SQL {
         if index != 0u32 {
             0u32
@@ -397,7 +453,11 @@ pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [
                 sess.app.workspaces[wi].tabs[ti].caret = clamped
                 sess.app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
                 sess.app.workspaces[wi].tabs[ti].is_error = false
+                sess.app.update_completion_for_typing()
             } else {
+                if sess.app.completion_open && sess.app.workspaces[wi].tabs[ti].caret != clamped {
+                    sess.app.dismiss_completion()
+                }
                 sess.app.workspaces[wi].tabs[ti].caret = clamped
             }
             1u32
@@ -453,6 +513,14 @@ pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [
             sess.app.set_result_search(clean)
             1u32
         }
+    } else if kind == EDIT_KIND_EXPRESSION {
+        if index != 0u32 || sess.app.expression_editor.is_none() {
+            0u32
+        } else {
+            let clean: str = replace_line_breaks_with_spaces(text)
+            sess.app.set_expression_draft(clean)
+            1u32
+        }
     } else {
         0u32
     }
@@ -478,6 +546,54 @@ pub fn studio_result_json(handle: u64, mut out: [u8]) -> u32 {
     n.to_u32()
 }
 
+pub fn completion_state_bytes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let raw: Vec<u8> = std.bytes.of_str(sess.app.completion_state_json())
+    let n: u64 = raw.len()
+    if n <= out.len() {
+        for i in 0u64..n { out[i] = raw[i] }
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n.to_u32()
+}
+
+pub fn completion_command_session(handle: u64, command: u32, arg: u32) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let ok: bool = if command == 1u32 {
+        sess.app.select_completion(arg.to_u64())
+    } else if command == 2u32 {
+        sess.app.accept_completion_index(arg.to_u64())
+    } else if command == 3u32 {
+        sess.app.dismiss_completion()
+        true
+    } else if command == 4u32 {
+        sess.app.invoke_completion()
+    } else {
+        false
+    }
+    if ok {
+        sess.surface.win.invalidate()
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    if ok { 1u32 } else { 0u32 }
+}
+
+pub fn completion_invoke_session(handle: u64) -> u32 {
+    completion_command_session(handle, 4u32, 0u32)
+}
+
+pub fn completion_select_session(handle: u64, index: u32) -> u32 {
+    completion_command_session(handle, 1u32, index)
+}
+
+pub fn completion_accept_session(handle: u64, index: u32) -> u32 {
+    completion_command_session(handle, 2u32, index)
+}
+
+pub fn completion_dismiss_session(handle: u64) -> u32 {
+    completion_command_session(handle, 3u32, 0u32)
+}
+
 pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32 {
     let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
         return 0u32
@@ -498,6 +614,7 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
         if index != 0u32 {
             0u32
         } else {
+            sess.app.dismiss_completion()
             if sess.app.focus != .None {
                 sess.app.focus = .None
                 changed = true
@@ -509,6 +626,9 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
             0u32
         } else {
             let clamped: u64 = clamp_utf8_caret(sess.app.workspaces[wi].tabs[ti].sql, caret.to_u64())
+            if sess.app.completion_open && sess.app.workspaces[wi].tabs[ti].caret != clamped {
+                sess.app.dismiss_completion()
+            }
             if sess.app.focus != .SqlEditor || sess.app.workspaces[wi].tabs[ti].caret != clamped {
                 sess.app.focus = .SqlEditor
                 sess.app.workspaces[wi].tabs[ti].caret = clamped
@@ -520,6 +640,7 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
         if index != 0u32 {
             0u32
         } else {
+            sess.app.dismiss_completion()
             if sess.app.focus != .QueryName {
                 sess.app.focus = .QueryName
                 changed = true
@@ -531,6 +652,7 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
         if pi >= sess.app.workspaces[wi].tabs[ti].params.len() {
             0u32
         } else {
+            sess.app.dismiss_completion()
             if sess.app.focus != .ParamValue || sess.app.workspaces[wi].tabs[ti].focused_param != pi {
                 sess.app.workspaces[wi].tabs[ti].focused_param = pi
                 sess.app.focus = .ParamValue
@@ -542,6 +664,7 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
         if index != 0u32 {
             0u32
         } else {
+            sess.app.dismiss_completion()
             if sess.app.focus != .ResourceSearch {
                 sess.app.focus = .ResourceSearch
                 changed = true
@@ -552,8 +675,20 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
         if index != 0u32 {
             0u32
         } else {
+            sess.app.dismiss_completion()
             if sess.app.focus != .ResultSearch {
                 sess.app.focus = .ResultSearch
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_EXPRESSION {
+        if index != 0u32 || sess.app.expression_editor.is_none() {
+            0u32
+        } else {
+            let had_completion: bool = sess.app.completion_open || !sess.app.completion_items.is_empty()
+            sess.app.dismiss_completion()
+            if had_completion {
                 changed = true
             }
             1u32

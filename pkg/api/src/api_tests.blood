@@ -1388,3 +1388,67 @@ test "services REST endpoints (GET, POST, DELETE) and SwitchTarget.Service over 
         }
     }
 }
+
+test "ad-hoc and saved-query view execution wraps query with parameterized filters and sort" {
+    provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
+        let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-view-k1")?
+        let cache: VerifiedCache = VerifiedCache.from_keypair(move kp)
+        let store: engine.MemoryStore = setup_orders_store()
+        let store_check: engine.MemoryStore = store.share()
+        defer engine.MemoryStore.release(move store_check)
+        provide { engine.QueryEngine.Memory(move store), auth.AuthVerifier.Fake(.None) } {
+            provide { engine.ConnectionRouter.FromQueryEngine("memory:postgres", .Memory) } {
+                provide { Gateway(move cache, SecurityConfig.for_local_test(), .None) } {
+                    provide { http.Call.Loopback } {
+                        let adhoc_body: str = """
+                            {"sql":"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount","params":[{"name":"status","ty":"Text","required":true},{"name":"min_amount","ty":"Int64","required":true}],"values":[{"name":"status","value":"paid"},{"name":"min_amount","value":"500"}],"view":{"sort":[{"column":2,"direction":"Desc"}],"filters":[{"column":1,"op":"Neq","value":"refund"}]},"view_columns":[{"name":"id","data_type":"bigint","nullable":false},{"name":"status","data_type":"text","nullable":false},{"name":"amount","data_type":"bigint","nullable":false}]}
+                            """
+                        let adhoc_resp: http.ClientResponse = loopback_post(
+                            "http://localhost/api/v1/queries/execute",
+                            adhoc_body,
+                        )?
+                        assert adhoc_resp.status == 200u16
+
+                        let save_body: str = """
+                            {"name":"orders_view","description":"View test","sql":"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount","params":[{"name":"status","ty":"Text","required":true},{"name":"min_amount","ty":"Int64","required":true}],"policy":"Public"}
+                            """
+                        let saved: http.ClientResponse = loopback_post("http://localhost/api/v1/queries", save_body)?
+                        assert saved.status == 201u16
+
+                        let saved_view_body: str = """
+                            {"sql":"","values":[{"name":"status","value":"paid"},{"name":"min_amount","value":"500"}],"saved_query_name":"orders_view","view":{"sort":[{"column":2,"direction":"Desc"}],"filters":[{"column":1,"op":"Neq","value":"refund"}]},"view_columns":[{"name":"id","data_type":"bigint","nullable":false},{"name":"status","data_type":"text","nullable":false},{"name":"amount","data_type":"bigint","nullable":false}]}
+                            """
+                        let saved_resp: http.ClientResponse = loopback_post(
+                            "http://localhost/api/v1/queries/execute",
+                            saved_view_body,
+                        )?
+                        assert saved_resp.status == 200u16
+
+                        let bad_view_body: str = """
+                            {"sql":"SELECT id, status, amount FROM orders WHERE status = :status AND amount >= :min_amount","params":[{"name":"status","ty":"Text","required":true},{"name":"min_amount","ty":"Int64","required":true}],"values":[{"name":"status","value":"paid"},{"name":"min_amount","value":"500"}],"view":{"sort":[],"filters":[{"column":9,"op":"Eq","value":"x"}]},"view_columns":[{"name":"id","data_type":"bigint","nullable":false}]}
+                            """
+                        let bad_view_resp: http.ClientResponse = loopback_post(
+                            "http://localhost/api/v1/queries/execute",
+                            bad_view_body,
+                        )?
+                        assert bad_view_resp.status == 400u16
+
+                        let execs: Vec<engine.ExecutedRecord> = store_check.executions()
+                        assert execs.len() == 2u64
+                        for rec in execs {
+                            assert rec.sql.contains("FROM (SELECT id, status, amount FROM orders WHERE status = $1 AND amount >= $2\n) AS \"_bb\"(\"_c0\", \"_c1\", \"_c2\")")
+                            assert rec.sql.contains("WHERE (\"_bb\".\"_c1\" IS NULL OR \"_bb\".\"_c1\" <> $3)")
+                            assert rec.sql.contains("ORDER BY \"_bb\".\"_c2\" DESC NULLS LAST")
+                            assert !rec.sql.contains("refund")
+                            assert rec.bound.len() == 3u64
+                            assert rec.bound[0] == ("status", "paid")
+                            assert rec.bound[1] == ("min_amount", "500")
+                            assert rec.bound[2].0 == "__bb_f_0"
+                            assert rec.bound[2].1 == "refund"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,883 @@
+namespace studio_desktop
+
+pub const EDITOR_GUTTER_W: f32 = 44.0
+pub const EDITOR_PAD_X: f32 = 10.0
+pub const EDITOR_PAD_Y: f32 = 8.0
+pub const EDITOR_LINE_H: f32 = 20.0
+
+@derive(Copy, Eq)
+pub struct LineSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq)
+pub enum EditorOutcome {
+    None
+    TextChanged(str, u64)
+    CaretMoved(u64)
+    Copy(str)
+    RequestPaste
+    InvokeCompletion
+    CompletionMove(i64)
+    CompletionAccept
+    CompletionDismiss
+    RunQuery
+    SaveQuery
+    ToggleSidebar
+    NewTab
+}
+
+@derive(Copy, Eq)
+pub enum CodeEditorMode {
+    Sql
+    JsonReadOnly
+}
+
+pub struct CodeEditor {
+    pub doc: ui.doc.Document
+    pub sel: ui.doc.Selection
+    pub read_only: bool
+    pub show_gutter: bool
+    pub focused: bool = false
+    pub dragging: bool = false
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub preferred_col: Option<u64> = .None
+    pub composing: str = ""
+    pub last_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 240.0 }
+    pub char_w: f32 = 7.8
+    pub code_pt: f32 = 13.0
+    pub synced_ws: u64 = 0u64
+    pub synced_tab_id: u64 = 0u64
+    pub synced_json_rev: u64 = 0u64
+}
+
+pub fn CodeEditor.new(text: str, mode: CodeEditorMode) -> CodeEditor {
+    let n: u64 = text.len()
+    let read_only: bool = mode == .JsonReadOnly
+    let show_gutter: bool = mode == .Sql
+    CodeEditor {
+        doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { edits: 256u64, bytes: 4_194_304u64 })
+        sel: ui.doc.Selection { anchor: n, caret: n }
+        read_only
+        show_gutter
+    }
+}
+
+pub fn CodeEditor.text(ed: CodeEditor) -> str {
+    ed.doc.to_str()
+}
+
+pub fn CodeEditor.reset_text(mut ed: CodeEditor, text: str, caret: u64) {
+    let c: u64 = clamp_utf8(text, caret)
+    ed.doc = ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { edits: 256u64, bytes: 4_194_304u64 })
+    ed.sel = ui.doc.Selection { anchor: c, caret: c }
+    ed.preferred_col = .None
+    ed.composing = ""
+    ed.dragging = false
+    ed.scroll_x = 0.0
+    ed.scroll_y = 0.0
+}
+
+pub fn CodeEditor.sync_external_text(mut ed: CodeEditor, text: str, caret: u64) {
+    let cur: str = ed.doc.to_str()
+    let c: u64 = clamp_utf8(text, caret)
+    if cur == text {
+        if ed.sel.anchor == ed.sel.caret && ed.sel.caret != c {
+            ed.sel = ui.doc.Selection { anchor: c, caret: c }
+        }
+        return
+    }
+    let full: ui.doc.Selection = ui.doc.Selection { anchor: 0u64, caret: cur.len() }
+    let _delta: Option<ui.doc.EditDelta> = ed.doc.apply(ed.doc.rev(), ui.doc.Edit.Replace { selection: full, text: text.clone() })
+    ed.sel = ui.doc.Selection { anchor: c, caret: c }
+    ed.preferred_col = .None
+    ed.ensure_caret_visible()
+}
+
+pub fn clamp_utf8(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = if pos > n { n } else { pos }
+    while p > 0u64 && p < n {
+        if (s.byte(p) & 0xC0u8) != 0x80u8 {
+            break
+        }
+        p -= 1u64
+    }
+    p
+}
+
+pub fn prev_char_boundary(s: str, pos: u64) -> u64 {
+    let p: u64 = clamp_utf8(s, pos)
+    if p == 0u64 {
+        return 0u64
+    }
+    let q: u64 = p - 1u64
+    while q > 0u64 && (s.byte(q) & 0xC0u8) == 0x80u8 {
+        q -= 1u64
+    }
+    q
+}
+
+pub fn next_char_boundary(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = clamp_utf8(s, pos)
+    if p >= n {
+        return n
+    }
+    let q: u64 = p + 1u64
+    while q < n && (s.byte(q) & 0xC0u8) == 0x80u8 {
+        q += 1u64
+    }
+    q
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b >= 128u8
+}
+
+pub fn prev_word_boundary(s: str, pos: u64) -> u64 {
+    let p: u64 = clamp_utf8(s, pos)
+    if p == 0u64 {
+        return 0u64
+    }
+    while p > 0u64 && !is_word_byte(s.byte(p - 1u64)) {
+        p = prev_char_boundary(s, p)
+    }
+    while p > 0u64 && is_word_byte(s.byte(p - 1u64)) {
+        p = prev_char_boundary(s, p)
+    }
+    p
+}
+
+pub fn next_word_boundary(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let p: u64 = clamp_utf8(s, pos)
+    if p >= n {
+        return n
+    }
+    while p < n && !is_word_byte(s.byte(p)) {
+        p = next_char_boundary(s, p)
+    }
+    while p < n && is_word_byte(s.byte(p)) {
+        p = next_char_boundary(s, p)
+    }
+    p
+}
+
+pub fn word_range_at(s: str, pos: u64) -> (u64, u64) {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return (0u64, 0u64)
+    }
+    let p: u64 = clamp_utf8(s, pos)
+    let probe: u64 = if p < n { p } else { prev_char_boundary(s, n) }
+    let want_word: bool = is_word_byte(s.byte(probe))
+    let lo: u64 = probe
+    while lo > 0u64 {
+        let prev: u64 = prev_char_boundary(s, lo)
+        if is_word_byte(s.byte(prev)) != want_word || s.byte(prev) == 10u8 {
+            break
+        }
+        lo = prev
+    }
+    let hi: u64 = next_char_boundary(s, probe)
+    while hi < n {
+        if is_word_byte(s.byte(hi)) != want_word || s.byte(hi) == 10u8 {
+            break
+        }
+        hi = next_char_boundary(s, hi)
+    }
+    (lo, hi)
+}
+
+pub fn compute_lines(s: str) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == 10u8 {
+            out.push(LineSpan { start, end: i })
+            start = i + 1u64
+        }
+    }
+    out.push(LineSpan { start, end: n })
+    out
+}
+
+pub fn line_index_for_offset(lines: [LineSpan], offset: u64) -> u64 {
+    if lines.is_empty() {
+        return 0u64
+    }
+    for i in 0u64..lines.len() {
+        if offset <= lines[i].end {
+            return i
+        }
+    }
+    lines.len() - 1u64
+}
+
+priv fn char_count_in_slice(s: str, start: u64, end: u64) -> u64 {
+    let lo: u64 = clamp_utf8(s, start)
+    let hi: u64 = clamp_utf8(s, end)
+    if hi <= lo {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let p: u64 = lo
+    while p < hi {
+        p = next_char_boundary(s, p)
+        count += 1u64
+    }
+    count
+}
+
+priv fn byte_offset_for_col(s: str, line: LineSpan, target_col: u64) -> u64 {
+    let p: u64 = line.start
+    let col: u64 = 0u64
+    while p < line.end && col < target_col {
+        p = next_char_boundary(s, p)
+        col += 1u64
+    }
+    p
+}
+
+pub fn CodeEditor.selection_bounds(ed: CodeEditor) -> (u64, u64) {
+    if ed.sel.anchor <= ed.sel.caret {
+        (ed.sel.anchor, ed.sel.caret)
+    } else {
+        (ed.sel.caret, ed.sel.anchor)
+    }
+}
+
+pub fn CodeEditor.selected_text(ed: CodeEditor) -> str {
+    let text: str = ed.doc.to_str()
+    let (lo, hi): (u64, u64) = ed.selection_bounds()
+    let clo: u64 = clamp_utf8(text, lo)
+    let chi: u64 = clamp_utf8(text, hi)
+    if chi <= clo { "" } else { text[clo..chi].clone() }
+}
+
+pub fn CodeEditor.gutter_width(ed: CodeEditor) -> f32 {
+    if ed.show_gutter { EDITOR_GUTTER_W } else { 0.0 }
+}
+
+pub fn CodeEditor.point_to_offset(ed: CodeEditor, x: f32, y: f32) -> u64 {
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    if lines.is_empty() {
+        return 0u64
+    }
+    let content_y: f32 = y + ed.scroll_y - EDITOR_PAD_Y
+    let line_idx: u64 = if content_y <= 0.0 {
+        0u64
+    } else {
+        let raw: u64 = (content_y / EDITOR_LINE_H).to_u64()
+        if raw >= lines.len() { lines.len() - 1u64 } else { raw }
+    }
+    let gw: f32 = ed.gutter_width()
+    if x < gw { return lines[line_idx].start }
+    let content_x: f32 = x + ed.scroll_x - gw - EDITOR_PAD_X
+    let cw: f32 = if ed.char_w > 1.0 { ed.char_w } else { 7.8 }
+    let col: u64 = if content_x <= 0.0 {
+        0u64
+    } else {
+        ((content_x + cw * 0.45) / cw).to_u64()
+    }
+    byte_offset_for_col(text, lines[line_idx], col)
+}
+
+pub fn CodeEditor.caret_screen_point(ed: CodeEditor) -> (f32, f32) {
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    let caret: u64 = clamp_utf8(text, ed.sel.caret)
+    let li: u64 = line_index_for_offset(lines.view_of(), caret)
+    let col: u64 = char_count_in_slice(text, lines[li].start, caret)
+    let cw: f32 = if ed.char_w > 1.0 { ed.char_w } else { 7.8 }
+    let gw: f32 = ed.gutter_width()
+    let local_x: f32 = gw + EDITOR_PAD_X + (col.to_f32() * cw) - ed.scroll_x
+    let local_y: f32 = EDITOR_PAD_Y + (li.to_f32() * EDITOR_LINE_H) - ed.scroll_y
+    (ed.last_rect.x + local_x, ed.last_rect.y + local_y)
+}
+
+pub fn CodeEditor.ensure_caret_visible(mut ed: CodeEditor) {
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    let caret: u64 = clamp_utf8(text, ed.sel.caret)
+    let li: u64 = line_index_for_offset(lines.view_of(), caret)
+    let col: u64 = char_count_in_slice(text, lines[li].start, caret)
+    let cw: f32 = if ed.char_w > 1.0 { ed.char_w } else { 7.8 }
+    let view_w: f32 = ed.text_view_width()
+    let view_h: f32 = if ed.last_rect.h > 32.0 { ed.last_rect.h - EDITOR_PAD_Y * 2.0 } else { 140.0 }
+
+    let caret_y: f32 = li.to_f32() * EDITOR_LINE_H
+    if caret_y < ed.scroll_y {
+        ed.scroll_y = caret_y
+    } else if caret_y + EDITOR_LINE_H > ed.scroll_y + view_h {
+        ed.scroll_y = caret_y + EDITOR_LINE_H - view_h
+    }
+    if ed.scroll_y < 0.0 {
+        ed.scroll_y = 0.0
+    }
+
+    let caret_x: f32 = col.to_f32() * cw
+    if caret_x < ed.scroll_x {
+        ed.scroll_x = caret_x
+    } else if caret_x + 2.0 > ed.scroll_x + view_w {
+        ed.scroll_x = caret_x + 2.0 - view_w
+    }
+    ed.clamp_horizontal_scroll(text, lines.view_of())
+}
+
+priv fn CodeEditor.text_view_width(ed: CodeEditor) -> f32 {
+    std.num.max(1.0, ed.last_rect.w - ed.gutter_width() - EDITOR_PAD_X * 2.0)
+}
+
+priv fn CodeEditor.clamp_horizontal_scroll(mut ed: CodeEditor, text: str, lines: [LineSpan]) {
+    if ed.scroll_x <= 0.0 {
+        ed.scroll_x = 0.0
+        return
+    }
+    let longest: u64 = 0u64
+    for line in lines {
+        if line.end - line.start > longest {
+            longest = std.num.max(longest, char_count_in_slice(text, line.start, line.end))
+        }
+    }
+    let max_x: f32 = std.num.max(0.0, longest.to_f32() * ed.char_w + 2.0 - ed.text_view_width())
+    ed.scroll_x = std.num.min(ed.scroll_x, max_x)
+}
+
+priv fn CodeEditor.clamp_scroll(mut ed: CodeEditor) {
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    let total_h: f32 = lines.len().to_f32() * EDITOR_LINE_H + EDITOR_PAD_Y * 2.0
+    let max_y: f32 = if total_h > ed.last_rect.h { total_h - ed.last_rect.h + EDITOR_LINE_H } else { 0.0 }
+    if ed.scroll_y < 0.0 { ed.scroll_y = 0.0 }
+    if ed.scroll_y > max_y { ed.scroll_y = max_y }
+    ed.clamp_horizontal_scroll(text, lines.view_of())
+}
+
+priv fn CodeEditor.apply_replace(mut ed: CodeEditor, sel: ui.doc.Selection, replacement: str) -> EditorOutcome {
+    if ed.read_only {
+        return .None
+    }
+    let lo: u64 = if sel.anchor <= sel.caret { sel.anchor } else { sel.caret }
+    let rep_len: u64 = replacement.len()
+    let res: Option<ui.doc.EditDelta> = ed.doc.apply(ed.doc.rev(), ui.doc.Edit.Replace { selection: sel, text: replacement.clone() })
+    if res.is_none() {
+        return .None
+    }
+    let next_caret: u64 = lo + rep_len
+    ed.sel = ui.doc.Selection { anchor: next_caret, caret: next_caret }
+    ed.preferred_col = .None
+    ed.ensure_caret_visible()
+    EditorOutcome.TextChanged(ed.doc.to_str(), next_caret)
+}
+
+priv fn CodeEditor.replace_selection(mut ed: CodeEditor, replacement: str) -> EditorOutcome {
+    let cur_sel: ui.doc.Selection = ed.sel
+    ed.apply_replace(cur_sel, replacement)
+}
+
+pub fn CodeEditor.paste(mut ed: CodeEditor, text: str) -> EditorOutcome {
+    if ed.read_only || text.is_empty() {
+        return .None
+    }
+    ed.replace_selection(text)
+}
+
+priv fn CodeEditor.move_caret(mut ed: CodeEditor, next_pos: u64, extend: bool) -> EditorOutcome {
+    let text: str = ed.doc.to_str()
+    let p: u64 = clamp_utf8(text, next_pos)
+    ed.sel = if extend {
+        ui.doc.Selection { anchor: ed.sel.anchor, caret: p }
+    } else {
+        ui.doc.Selection { anchor: p, caret: p }
+    }
+    ed.ensure_caret_visible()
+    EditorOutcome.CaretMoved(p)
+}
+
+priv fn CodeEditor.move_vertical(mut ed: CodeEditor, delta_lines: i64, extend: bool) -> EditorOutcome {
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    if lines.is_empty() {
+        return .None
+    }
+    let caret: u64 = clamp_utf8(text, ed.sel.caret)
+    let cur_li: u64 = line_index_for_offset(lines.view_of(), caret)
+    let target_col: u64 = match ed.preferred_col {
+        .Some(c) => c
+        .None => {
+            let c: u64 = char_count_in_slice(text, lines[cur_li].start, caret)
+            ed.preferred_col = .Some(c)
+            c
+        }
+    }
+    let signed: i64 = cur_li.to_i64() + delta_lines
+    let next_li: u64 = if signed <= 0i64 {
+        0u64
+    } else if signed.to_u64() >= lines.len() {
+        lines.len() - 1u64
+    } else {
+        signed.to_u64()
+    }
+    let next_off: u64 = byte_offset_for_col(text, lines[next_li], target_col)
+    ed.move_caret(next_off, extend)
+}
+
+priv fn is_char_ci(key: ui.KeyIn, lower: u32) -> bool {
+    match key {
+        .Char { ch } => ch == lower || (lower >= 97u32 && ch == lower - 32u32)
+        _ => false
+    }
+}
+
+pub fn CodeEditor.handle_input(
+    mut ed: CodeEditor,
+    ev: ui.InputEvent,
+    completion_open: bool,
+) -> EditorOutcome {
+    if ev.rect.w > 0.0 && ev.rect.h > 0.0 {
+        ed.last_rect = ev.rect
+    }
+    match ev.kind {
+        .Focus => {
+            ed.focused = true
+            .None
+        }
+        .Blur => {
+            ed.focused = false
+            ed.dragging = false
+            ed.composing = ""
+            if completion_open { .CompletionDismiss } else { .None }
+        }
+        .Cancel => {
+            ed.dragging = false
+            .None
+        }
+        .Wheel { dx, dy, precise: _ } => {
+            ed.scroll_x += dx
+            ed.scroll_y += dy
+            ed.clamp_scroll()
+            .None
+        }
+        .Down { button, clicks } => {
+            if button != .Left {
+                return .None
+            }
+            ed.focused = true
+            ed.preferred_col = .None
+            let off: u64 = ed.point_to_offset(ev.x, ev.y)
+            let text: str = ed.doc.to_str()
+            if clicks >= 3u32 {
+                let lines: Vec<LineSpan> = compute_lines(text)
+                let li: u64 = line_index_for_offset(lines.view_of(), off)
+                let end_pos: u64 = if li + 1u64 < lines.len() { lines[li].end + 1u64 } else { lines[li].end }
+                ed.sel = ui.doc.Selection { anchor: lines[li].start, caret: end_pos }
+                ed.dragging = false
+                return EditorOutcome.CaretMoved(end_pos)
+            }
+            if clicks == 2u32 {
+                let (lo, hi): (u64, u64) = word_range_at(text, off)
+                ed.sel = ui.doc.Selection { anchor: lo, caret: hi }
+                ed.dragging = false
+                return EditorOutcome.CaretMoved(hi)
+            }
+            ed.dragging = true
+            ed.move_caret(off, ev.mods.shift)
+        }
+        .Move => {
+            if !ed.dragging {
+                return .None
+            }
+            let off: u64 = ed.point_to_offset(ev.x, ev.y)
+            ed.move_caret(off, true)
+        }
+        .Up { button: _ } => {
+            ed.dragging = false
+            .None
+        }
+        .Composing { text, caret: _ } => {
+            if !ed.read_only {
+                ed.composing = text.clone()
+            }
+            .None
+        }
+        .Text { text } => {
+            if ed.read_only {
+                return .None
+            }
+            ed.composing = ""
+            if text.is_empty() {
+                return .None
+            }
+            ed.replace_selection(text)
+        }
+        .Key { key, repeat: _ } => {
+            let cmd_or_ctrl: bool = ev.mods.cmd || ev.mods.ctrl
+            // Global Studio shortcuts inside editor
+            if cmd_or_ctrl && !ev.mods.opt && !ev.mods.shift && key == .Enter {
+                return .RunQuery
+            }
+            if cmd_or_ctrl && !ev.mods.opt && !ev.mods.shift && is_char_ci(key, 115u32) {
+                return .SaveQuery
+            }
+            if cmd_or_ctrl && !ev.mods.opt && !ev.mods.shift && is_char_ci(key, 98u32) {
+                return .ToggleSidebar
+            }
+            if cmd_or_ctrl && ev.mods.opt && !ev.mods.shift && is_char_ci(key, 110u32) {
+                return .NewTab
+            }
+            // Ctrl+Space invokes SQL completion
+            if !ed.read_only && ev.mods.ctrl && !ev.mods.cmd && !ev.mods.opt && !ev.mods.shift && key == .Space {
+                return .InvokeCompletion
+            }
+            // Completion navigation when popup is open
+            if !ed.read_only && completion_open && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt {
+                if !ev.mods.shift {
+                    match key {
+                        .Down => return EditorOutcome.CompletionMove(1i64)
+                        .Up => return EditorOutcome.CompletionMove(-1i64)
+                        .PageDown => return EditorOutcome.CompletionMove(6i64)
+                        .PageUp => return EditorOutcome.CompletionMove(-6i64)
+                        .Enter => return .CompletionAccept
+                        .Tab => return .CompletionAccept
+                        .Escape => return .CompletionDismiss
+                        _ => ()
+                    }
+                }
+            }
+            if key == .Escape {
+                return if completion_open { .CompletionDismiss } else { .None }
+            }
+
+            // Clipboard & Undo/Redo & Select All
+            if cmd_or_ctrl && !ev.mods.opt {
+                if is_char_ci(key, 97u32) {
+                    let n: u64 = ed.doc.len()
+                    ed.sel = ui.doc.Selection { anchor: 0u64, caret: n }
+                    ed.preferred_col = .None
+                    return EditorOutcome.CaretMoved(n)
+                }
+                if is_char_ci(key, 99u32) {
+                    let sel_txt: str = ed.selected_text()
+                    let out: str = if sel_txt.is_empty() { ed.doc.to_str() } else { sel_txt }
+                    return EditorOutcome.Copy(out)
+                }
+                if !ed.read_only && is_char_ci(key, 120u32) {
+                    let sel_txt: str = ed.selected_text()
+                    if sel_txt.is_empty() {
+                        return .None
+                    }
+                    let _res: EditorOutcome = ed.replace_selection("")
+                    return EditorOutcome.Copy(sel_txt)
+                }
+                if !ed.read_only && is_char_ci(key, 118u32) {
+                    return .RequestPaste
+                }
+                if !ed.read_only && is_char_ci(key, 122u32) {
+                    let edit: ui.doc.Edit = if ev.mods.shift { .Redo } else { .Undo }
+                    if ed.doc.apply(ed.doc.rev(), edit) is .Some(delta) {
+                        let c: u64 = clamp_utf8(ed.doc.to_str(), delta.at + delta.inserted_len)
+                        ed.sel = ui.doc.Selection { anchor: c, caret: c }
+                        ed.preferred_col = .None
+                        ed.ensure_caret_visible()
+                        return EditorOutcome.TextChanged(ed.doc.to_str(), c)
+                    }
+                    return .None
+                }
+            }
+
+            let text: str = ed.doc.to_str()
+            let (lo, hi): (u64, u64) = ed.selection_bounds()
+            let has_sel: bool = hi > lo
+            match key {
+                .Space => {
+                    if !ed.read_only && !ev.mods.cmd && !ev.mods.ctrl {
+                        return ed.replace_selection(" ")
+                    }
+                    .None
+                }
+                .Enter => {
+                    if !ed.read_only && !ev.mods.cmd && !ev.mods.ctrl {
+                        return ed.replace_selection("\n")
+                    }
+                    .None
+                }
+                .Tab => {
+                    if !ed.read_only && !ev.mods.cmd && !ev.mods.ctrl {
+                        return ed.replace_selection("  ")
+                    }
+                    .None
+                }
+                .Backspace => {
+                    if ed.read_only { return .None }
+                    if has_sel {
+                        return ed.replace_selection("")
+                    }
+                    if lo == 0u64 { return .None }
+                    let del_from: u64 = if ev.mods.cmd {
+                        let lines: Vec<LineSpan> = compute_lines(text)
+                        lines[line_index_for_offset(lines.view_of(), lo)].start
+                    } else if ev.mods.opt {
+                        prev_word_boundary(text, lo)
+                    } else {
+                        prev_char_boundary(text, lo)
+                    }
+                    ed.apply_replace(ui.doc.Selection { anchor: del_from, caret: lo }, "")
+                }
+                .Delete => {
+                    if ed.read_only { return .None }
+                    if has_sel {
+                        return ed.replace_selection("")
+                    }
+                    if hi >= text.len() { return .None }
+                    let del_to: u64 = if ev.mods.opt {
+                        next_word_boundary(text, hi)
+                    } else {
+                        next_char_boundary(text, hi)
+                    }
+                    ed.apply_replace(ui.doc.Selection { anchor: hi, caret: del_to }, "")
+                }
+                .Left => {
+                    ed.preferred_col = .None
+                    if !ev.mods.shift && has_sel && !ev.mods.cmd && !ev.mods.opt {
+                        return ed.move_caret(lo, false)
+                    }
+                    let next: u64 = if ev.mods.cmd {
+                        let lines: Vec<LineSpan> = compute_lines(text)
+                        lines[line_index_for_offset(lines.view_of(), ed.sel.caret)].start
+                    } else if ev.mods.opt {
+                        prev_word_boundary(text, ed.sel.caret)
+                    } else {
+                        prev_char_boundary(text, ed.sel.caret)
+                    }
+                    ed.move_caret(next, ev.mods.shift)
+                }
+                .Right => {
+                    ed.preferred_col = .None
+                    if !ev.mods.shift && has_sel && !ev.mods.cmd && !ev.mods.opt {
+                        return ed.move_caret(hi, false)
+                    }
+                    let next: u64 = if ev.mods.cmd {
+                        let lines: Vec<LineSpan> = compute_lines(text)
+                        lines[line_index_for_offset(lines.view_of(), ed.sel.caret)].end
+                    } else if ev.mods.opt {
+                        next_word_boundary(text, ed.sel.caret)
+                    } else {
+                        next_char_boundary(text, ed.sel.caret)
+                    }
+                    ed.move_caret(next, ev.mods.shift)
+                }
+                .Home => {
+                    ed.preferred_col = .None
+                    let lines: Vec<LineSpan> = compute_lines(text)
+                    let target: u64 = if ev.mods.cmd { 0u64 } else { lines[line_index_for_offset(lines.view_of(), ed.sel.caret)].start }
+                    ed.move_caret(target, ev.mods.shift)
+                }
+                .End => {
+                    ed.preferred_col = .None
+                    let lines: Vec<LineSpan> = compute_lines(text)
+                    let target: u64 = if ev.mods.cmd { text.len() } else { lines[line_index_for_offset(lines.view_of(), ed.sel.caret)].end }
+                    ed.move_caret(target, ev.mods.shift)
+                }
+                .Up => {
+                    if ev.mods.cmd {
+                        ed.preferred_col = .None
+                        ed.move_caret(0u64, ev.mods.shift)
+                    } else {
+                        ed.move_vertical(-1i64, ev.mods.shift)
+                    }
+                }
+                .Down => {
+                    if ev.mods.cmd {
+                        ed.preferred_col = .None
+                        ed.move_caret(text.len(), ev.mods.shift)
+                    } else {
+                        ed.move_vertical(1i64, ev.mods.shift)
+                    }
+                }
+                .PageUp => ed.move_vertical(-10i64, ev.mods.shift)
+                .PageDown => ed.move_vertical(10i64, ev.mods.shift)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_line_color(line: str) -> ui.Color {
+    let t: str = line.trim()
+    if t.starts_with("\"") {
+        ui.Color.srgb(134u8, 239u8, 172u8, 1.0)
+    } else if t == "true" || t == "false" || t == "true," || t == "false," {
+        ui.Color.srgb(196u8, 181u8, 253u8, 1.0)
+    } else if t == "null" || t == "null," {
+        ui.Color.srgb(152u8, 152u8, 162u8, 1.0)
+    } else if !t.is_empty() && ((t.byte(0u64) >= 48u8 && t.byte(0u64) <= 57u8) || t.byte(0u64) == 45u8) {
+        ui.Color.srgb(245u8, 179u8, 102u8, 1.0)
+    } else {
+        ui.Color.srgb(232u8, 232u8, 226u8, 1.0)
+    }
+}
+
+pub fn draw_code_editor<M>(
+    ed: CodeEditor,
+    mut v: ui.View<M>,
+    key: str,
+    height: ui.Sizing,
+    code_pt: f32,
+    is_json: bool,
+    on_ev: |move ui.InputEvent, f32| -> ui.Reply<M>,
+) {
+    let font: ui.Font = ui.Font { face: ui.FACE_MONO, size_pt: code_pt, explicit_face: true }
+    let measured_w: f32 = v.measure_bytes(std.bytes.of_str("MMMMMMMMMM").view_of(), font) / 10.0
+    let cw: f32 = if measured_w > 3.0 && measured_w < 24.0 { measured_w } else { ed.char_w }
+
+    let bg_col: ui.Color = ui.Color.srgb(32u8, 32u8, 29u8, 1.0)
+    let gutter_col: ui.Color = ui.Color.srgb(26u8, 26u8, 24u8, 1.0)
+    let border_col: ui.Color = if ed.focused {
+        ui.Color.srgb(250u8, 255u8, 105u8, 0.55)
+    } else {
+        ui.Color.srgb(50u8, 50u8, 46u8, 1.0)
+    }
+    let active_line_col: ui.Color = ui.Color.srgb(42u8, 42u8, 38u8, 1.0)
+    let sel_col: ui.Color = ui.Color.srgb(250u8, 255u8, 105u8, 0.24)
+    let caret_col: ui.Color = ui.Color.srgb(250u8, 255u8, 105u8, 1.0)
+    let ln_col: ui.Color = ui.Color.srgb(112u8, 112u8, 104u8, 1.0)
+    let ln_active_col: ui.Color = ui.Color.srgb(210u8, 210u8, 200u8, 1.0)
+    let div_col: ui.Color = ui.Color.srgb(48u8, 48u8, 44u8, 1.0)
+
+    let box_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(bg_col)
+        border: .Some(border_col)
+        border_w: 1.0
+        clip_children: true
+    })
+
+    let text: str = ed.text()
+    let lines: Vec<LineSpan> = compute_lines(text)
+    let (sel_lo, sel_hi): (u64, u64) = ed.selection_bounds()
+    let caret: u64 = clamp_utf8(text, ed.sel.caret)
+    let caret_li: u64 = line_index_for_offset(lines.view_of(), caret)
+    let gw: f32 = ed.gutter_width()
+
+    let est_h: f32 = if ed.last_rect.h > 40.0 { ed.last_rect.h } else { 420.0 }
+    let first_vis: u64 = if ed.scroll_y > EDITOR_PAD_Y {
+        ((ed.scroll_y - EDITOR_PAD_Y) / EDITOR_LINE_H).to_u64()
+    } else {
+        0u64
+    }
+    let vis_count: u64 = (est_h / EDITOR_LINE_H).to_u64() + 4u64
+    let last_vis: u64 = std.num.min(lines.len(), first_vis + vis_count)
+
+    let content_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { w: .Fill, h: height, style: box_st }) { mut v =>
+        if ed.show_gutter {
+            let gutter_st: ui.StyleId = v.style(ui.Style { bg: .Some(gutter_col), clip_children: true })
+            v.col("gutter", ui.Box { w: .Fixed { pt: gw - 1.0 }, h: .Fill, style: gutter_st }) { mut v =>
+                let ln_font: ui.Font = ui.Font.aligned(code_pt - 1.0, ui.FACE_MONO, .Right)
+                for li in first_vis..last_vis {
+                    let ln_no: u64 = li + 1u64
+                    let y: f32 = EDITOR_PAD_Y + li.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                    let _ok: bool = v.paint_text(
+                        "$ln_no",
+                        ui.PaintText {
+                            at: ui.Rect { x: 0.0, y: y + 2.0, w: gw - 8.0, h: EDITOR_LINE_H }
+                            color: if ed.focused && li == caret_li { ln_active_col } else { ln_col }
+                            font: ln_font
+                        },
+                    )
+                }
+            }
+            v.spacer_styled("gutter_divider", .Fixed { pt: 1.0 }, .Fill, v.style(ui.Style { bg: .Some(div_col) }))
+        }
+
+        v.col("code", ui.Box { w: .Fill, h: .Fill, style: content_st }) { mut v =>
+            if ed.focused && caret_li >= first_vis && caret_li < last_vis {
+                let ay: f32 = EDITOR_PAD_Y + caret_li.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                let _ok_al: bool = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: ay, w: ed.last_rect.w, h: EDITOR_LINE_H }
+                    fill: active_line_col
+                })
+            }
+
+            if sel_hi > sel_lo {
+                for li in first_vis..last_vis {
+                    let ls: LineSpan = lines[li]
+                    let line_end_nl: u64 = if li + 1u64 < lines.len() { ls.end + 1u64 } else { ls.end }
+                    if sel_hi <= ls.start || sel_lo >= line_end_nl {
+                        continue
+                    }
+                    let seg_lo: u64 = if sel_lo > ls.start { sel_lo } else { ls.start }
+                    let seg_hi: u64 = if sel_hi < ls.end { sel_hi } else { ls.end }
+                    let c0: u64 = char_count_in_slice(text, ls.start, seg_lo)
+                    let c1: u64 = char_count_in_slice(text, ls.start, seg_hi)
+                    let extra: f32 = if sel_hi > ls.end { cw * 0.6 } else { 0.0 }
+                    let sx: f32 = EDITOR_PAD_X + c0.to_f32() * cw - ed.scroll_x
+                    let sw: f32 = (c1 - c0).to_f32() * cw + extra
+                    let sy: f32 = EDITOR_PAD_Y + li.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                    if sw > 0.5 {
+                        let _ok_s: bool = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect { x: sx, y: sy, w: sw, h: EDITOR_LINE_H }
+                            fill: sel_col
+                            radius: 2.0
+                        })
+                    }
+                }
+            }
+
+            if ed.focused && !ed.read_only && caret_li >= first_vis && caret_li < last_vis {
+                let caret_col_idx: u64 = char_count_in_slice(text, lines[caret_li].start, caret)
+                let cx: f32 = EDITOR_PAD_X + caret_col_idx.to_f32() * cw - ed.scroll_x
+                let cy: f32 = EDITOR_PAD_Y + caret_li.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                let _ok_c: bool = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: cx, y: cy + 1.0, w: 2.0, h: EDITOR_LINE_H - 2.0 }
+                    fill: caret_col
+                    radius: 1.0
+                })
+            }
+
+            for li in first_vis..last_vis {
+                let ls: LineSpan = lines[li]
+                if ls.end == ls.start { continue }
+                let y: f32 = EDITOR_PAD_Y + li.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                let line_str: str = text[ls.start..ls.end].clone()
+                let cur_x: f32 = EDITOR_PAD_X - ed.scroll_x
+                if is_json {
+                    let text_w: f32 = char_count_in_slice(text, ls.start, ls.end).to_f32() * cw
+                    let _ok_j: bool = v.paint_text(
+                        line_str,
+                        ui.PaintText {
+                            at: ui.Rect { x: cur_x, y: y + 2.0, w: text_w + cw * 2.0, h: EDITOR_LINE_H }
+                            color: json_line_color(line_str)
+                            font
+                        },
+                    )
+                } else {
+                    let tokens: Vec<(str, syntax.Tone)> = studio_ui.highlight_sql_line(line_str)
+                    for tok in tokens {
+                        let tw: f32 = char_count_in_slice(tok.0, 0u64, tok.0.len()).to_f32() * cw
+                        let _ok_t: bool = v.paint_text(
+                            tok.0,
+                            ui.PaintText {
+                                at: ui.Rect { x: cur_x, y: y + 2.0, w: tw + cw * 2.0, h: EDITOR_LINE_H }
+                                color: studio_ui.tone_color(tok.1)
+                                font
+                            },
+                        )
+                        cur_x += tw
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move ev => on_ev(move ev, cw) }
+}

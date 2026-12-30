@@ -1,0 +1,880 @@
+namespace studio_desktop
+
+pub struct DesktopSession {
+    pub connected: bool = false
+    pub active_ch: Option<engine_ch.Config> = .None
+    pub saved_ch: Map<str, engine_ch.Config> = Map.new()
+    pub spill_dir: str = "/tmp/bloodbaas-studio"
+    pub next_spill_seq: u64 = 1u64
+    pub max_spill_bytes: u64 = result_store.DEFAULT_MAX_SPILL_BYTES
+    pub active_spill: result_store.SpillStore
+}
+
+pub fn DesktopSession.new(spill_dir: str = "/tmp/bloodbaas-studio") -> DesktopSession {
+    DesktopSession {
+        connected: false
+        active_ch: .None
+        saved_ch: Map.new()
+        spill_dir: spill_dir.clone()
+        next_spill_seq: 1u64
+        max_spill_bytes: result_store.DEFAULT_MAX_SPILL_BYTES
+        active_spill: result_store.SpillStore.empty()
+    }
+}
+
+pub fn DesktopSession.next_spill_path(mut sess: DesktopSession) -> str {
+    let seq: u64 = sess.next_spill_seq
+    sess.next_spill_seq += 1u64
+    "${sess.spill_dir}/result-${seq}.spill"
+}
+
+pub fn DesktopSession.replace_spill(mut sess: DesktopSession, move next: result_store.SpillStore) needs { std.sys.Fs } {
+    sess.active_spill.cleanup()
+    sess.active_spill = move next
+}
+
+pub fn DesktopSession.cleanup(mut sess: DesktopSession) needs { std.sys.Fs } {
+    sess.active_spill.cleanup()
+}
+
+pub fn resolve_spill_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(tmp) => {
+            let trimmed: str = tmp.trim()
+            if trimmed.is_empty() {
+                "/tmp/bloodbaas-studio"
+            } else if trimmed.ends_with("/") {
+                "${trimmed}bloodbaas-studio"
+            } else {
+                "${trimmed}/bloodbaas-studio"
+            }
+        }
+        .None => "/tmp/bloodbaas-studio"
+    }
+}
+
+priv fn is_integer_text(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return false
+    }
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_trailing_semicolons(raw: str) -> str {
+    let out: str = raw.trim()
+    while out.ends_with(";") {
+        out = out[0..out.len() - 1u64].trim()
+    }
+    out
+}
+
+priv fn is_ddl_sql(sql: str) -> bool {
+    let t: str = sql.trim()
+    if t.len() < 4u64 {
+        return false
+    }
+    let cap: u64 = std.num.min(t.len(), 12u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap {
+        let b: u8 = t.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let upper: str = std.text.from_utf8_lossy(out.view_of())
+    upper.starts_with("CREATE ")
+        || upper.starts_with("DROP ")
+        || upper.starts_with("ALTER ")
+        || upper.starts_with("TRUNCATE ")
+        || upper.starts_with("RENAME ")
+}
+
+priv fn parse_engine_kind(slug: str) -> Option<domain.EngineKind> {
+    if slug == "postgres" {
+        .Some(.Postgres)
+    } else if slug == "clickhouse" {
+        .Some(.ClickHouse)
+    } else {
+        .None
+    }
+}
+
+priv fn build_ch_target(act: studio_ui.PendingAction) -> engine.ClickHouseTarget {
+    engine.ClickHouseTarget {
+        base_url: ""
+        host: act.host.clone()
+        port: act.port.to_u16()
+        database: act.database.clone()
+        user: act.user.clone()
+        password: act.password.clone()
+        timeout_ms: 60_000u64
+    }
+}
+
+priv fn build_switch_target(eng: domain.EngineKind, act: studio_ui.PendingAction) -> engine.SwitchTarget {
+    if act.connection_target == "profile" {
+        return engine.SwitchTarget.Profile { engine: eng }
+    }
+    match eng {
+        .Postgres => engine.SwitchTarget.Postgres(engine.PostgresTarget {
+            url: ""
+            host: act.host.clone()
+            port: act.port.to_u16()
+            user: act.user.clone()
+            password: act.password.clone()
+            database: act.database.clone()
+        })
+        .ClickHouse => engine.SwitchTarget.ClickHouse(build_ch_target(act))
+    }
+}
+
+priv fn format_conn_error(err: engine.ConnectionError) -> str {
+    match err {
+        engine.ConnectionError.InvalidTarget(msg) => msg.clone()
+        engine.ConnectionError.ProfileNotConfigured(kind) => "Profile not configured for $kind"
+        engine.ConnectionError.ServiceNotFound(id) => "Service not found: $id"
+        engine.ConnectionError.ServiceAlreadyExists(name) => "Service already exists: $name"
+        engine.ConnectionError.RuntimeDsnDisabled => "Runtime database connections are disabled"
+        engine.ConnectionError.EpochConflict { expected, actual } => "Active connection changed (expected epoch $expected, actual $actual)"
+        engine.ConnectionError.ProbeFailed(msg) => "Connection probe failed: $msg"
+        engine.ConnectionError.BootstrapFailed(msg) => "Bootstrap failed: $msg"
+        engine.ConnectionError.InvalidPin => "Invalid connection pin"
+        engine.ConnectionError.CounterOverflow(msg) => "Counter overflow: $msg"
+        engine.ConnectionError.Engine(inner) => "Engine error: $inner"
+    }
+}
+
+priv fn format_engine_error(err: engine.Error) -> str {
+    match err {
+        engine.Error.Domain(d) => "Domain error: $d"
+        engine.Error.ConnectionFailed(msg) => msg.clone()
+        engine.Error.QueryFailed(msg) => msg.clone()
+        engine.Error.BootstrapFailed(msg) => msg.clone()
+        engine.Error.SignatureError(msg) => msg.clone()
+    }
+}
+
+pub fn format_store_error(err: result_store.StoreError) -> str {
+    match err {
+        result_store.StoreError.CapExceeded { limit, attempted } => {
+            "Result exceeded spill cap (${studio_ui.format_byte_size(attempted)} > ${studio_ui.format_byte_size(limit)})"
+        }
+        result_store.StoreError.BlobNotFound(id) => "Spilled cell #$id not found"
+        result_store.StoreError.Io(io) => "Spill I/O error: $io"
+    }
+}
+
+priv fn clear_draft_password(mut app: studio_ui.StudioApp) {
+    app.set_connection_field(3u64, "")
+}
+
+priv fn elapsed_ms(t0: u64, t1: u64) -> u64 {
+    if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn refresh_status(mut app: studio_ui.StudioApp, connected: bool) needs { engine.ConnectionRouter } {
+    if !connected {
+        return
+    }
+    let status: engine.ConnectionStatus = engine.ConnectionRouter.status()
+    // A direct connection's name belongs to Studio. Keep it only for the same live connection.
+    if status.active_service_id.is_none() && app.active_service_id.is_none()
+        && status.connection_id == app.connection_id && status.epoch == app.connection_epoch {
+        status.active_service_name = app.active_service_name.clone()
+    }
+    let _ok: bool = app.apply_status_json(std.json.encode<engine.ConnectionStatus>(status))
+}
+
+priv fn refresh_services(mut app: studio_ui.StudioApp) needs { engine.ConnectionRouter } {
+    let services: Vec<engine.ServiceSummary> = engine.ConnectionRouter.list_services()
+    let _ok: bool = app.apply_services_json(std.json.encode<Vec<engine.ServiceSummary>>(services))
+}
+
+priv fn refresh_schema(mut app: studio_ui.StudioApp, connected: bool) needs { engine.ConnectionRouter } {
+    if !connected {
+        return
+    }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            app.set_error(format_conn_error(err))
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+    try {
+        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+        let _ok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+    } catch {
+        err => app.set_error("Schema load failed: ${format_engine_error(err)}")
+    }
+}
+
+priv fn refresh_all(mut app: studio_ui.StudioApp, connected: bool) needs { engine.ConnectionRouter } {
+    if !connected {
+        return
+    }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            app.set_error(format_conn_error(err))
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+
+    try {
+        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+        let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+    } catch {
+        err => app.set_error("Schema load failed: ${format_engine_error(err)}")
+    }
+
+    try {
+        let queries: Vec<domain.SavedQuery> = engine.ConnectionRouter.list_queries(pin)?
+        let _qok: bool = app.apply_queries_json(std.json.encode<Vec<domain.SavedQuery>>(queries))
+    } catch {
+        engine.Error.SignatureError(_) => {
+            let empty_qs: Vec<domain.SavedQuery> = []
+            let _qok: bool = app.apply_queries_json(std.json.encode<Vec<domain.SavedQuery>>(empty_qs))
+        }
+        err => app.set_error("Saved queries load failed: ${format_engine_error(err)}")
+    }
+}
+
+priv fn build_param_map(pairs: Vec<studio_ui.ParamDraft>) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let out: std.SecureMap<str, str> = std.SecureMap.new()?
+    for p in pairs {
+        if !p.name.is_empty() {
+            out.insert(p.name.clone(), p.value.clone())
+        }
+    }
+    out
+}
+
+/// Streams a ClickHouse query response in 64 KiB chunks directly through `ChStreamDecoder`
+/// into a disk-backed `SpillStore`, keeping RAM O(64 KiB) even for 100+ MB cells.
+priv fn execute_clickhouse_streaming(
+    cfg: engine_ch.Config,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+    spill_path: str,
+    max_spill_bytes: u64,
+) -> Result<(domain.QueryResult, result_store.SpillStore), str> needs { http.Client, std.sys.Fs } {
+    let url: str = engine_ch.build_query_url(cfg, "JSONCompactEachRowWithNamesAndTypes", bound)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: 60_000u64
+        total_ms: 0u64
+        idle_ms: 60_000u64
+    }
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_text_body(compiled.sql)
+        .with_timeout(timeout)
+
+    if !cfg.user.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-User", cfg.user)?
+        } catch {
+            err => return .Err("Invalid ClickHouse user header: $err")
+        }
+    }
+    if !cfg.password.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-Key", cfg.password)?
+        } catch {
+            err => return .Err("Invalid ClickHouse password header: $err")
+        }
+    }
+
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        err => return .Err("ClickHouse stream open failed: ${err.describe()}")
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status >= 300u16 {
+        let err_snippet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        let _read_err: Result<(), http.ClientError> = try {
+            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, 512u64)?
+            err_snippet.push_bytes(chunk.data.view_of())
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        let _close_res: Result<(), http.ClientError> = try {
+            http.Client.close_body(move body)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        let detail: str = std.text.from_utf8_lossy(err_snippet.view_of()).trim()
+        if detail.is_empty() {
+            return .Err("ClickHouse HTTP error (status $status)")
+        }
+        return .Err("ClickHouse HTTP error ($status): $detail")
+    }
+
+    let writer: result_store.SpillWriter = try {
+        result_store.SpillWriter.open(spill_path, max_spill_bytes)?
+    } catch {
+        err => {
+            let _close_res: Result<(), http.ClientError> = try {
+                http.Client.close_body(move body)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            return .Err(format_store_error(err))
+        }
+    }
+
+    let dec: result_store.ChStreamDecoder = result_store.ChStreamDecoder.new()
+    let stream_err: Option<str> = .None
+    loop {
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            .Ok(http.Client.read_body(mut body, result_store.STREAM_STAGE_BYTES)?)
+        } catch {
+            err => .Err(err)
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    let feed_res: Result<(), result_store.StreamError> = try {
+                        dec.feed_chunk(mut writer, chunk.data.view_of())?
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                    if feed_res is .Err(fe) {
+                        stream_err = .Some(match fe {
+                            .Store(se) => format_store_error(se)
+                            .Protocol(msg) => msg
+                            .Cancelled => "Query cancelled"
+                        })
+                        break
+                    }
+                }
+                if chunk.done {
+                    break
+                }
+            }
+            .Err(ce) => {
+                stream_err = .Some("ClickHouse stream read failed: ${ce.describe()}")
+                break
+            }
+        }
+    }
+
+    let _close_res: Result<(), http.ClientError> = try {
+        http.Client.close_body(move body)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+
+    if stream_err is .Some(msg) {
+        writer.abort()
+        return .Err(msg)
+    }
+
+    let final_res: Result<domain.QueryResult, result_store.StreamError> = try {
+        .Ok(dec.finish(mut writer)?)
+    } catch {
+        e => .Err(e)
+    }
+    match final_res {
+        .Ok(qr) => {
+            let store: result_store.SpillStore = writer.finish()
+            .Ok((move qr, move store))
+        }
+        .Err(fe) => {
+            writer.abort()
+            .Err(match fe {
+                .Store(se) => format_store_error(se)
+                .Protocol(msg) => msg
+                .Cancelled => "Query cancelled"
+            })
+        }
+    }
+}
+
+priv fn spill_query_result(
+    mut sess: DesktopSession,
+    move raw_res: domain.QueryResult,
+) -> Result<domain.QueryResult, str> needs { std.sys.Fs } {
+    // Fast-path: check whether any cell exceeds inline threshold before touching disk.
+    let has_large: bool = false
+    for ri in 0u64..raw_res.rows.len() {
+        for ci in 0u64..raw_res.rows[ri].len() {
+            if raw_res.rows[ri][ci] is .Text(s) {
+                if s.len() > result_store.DEFAULT_INLINE_THRESHOLD {
+                    has_large = true
+                    break
+                }
+            }
+        }
+        if has_large {
+            break
+        }
+    }
+    if !has_large {
+        sess.replace_spill(result_store.SpillStore.empty())
+        return .Ok(move raw_res)
+    }
+    let path: str = sess.next_spill_path()
+    let writer: result_store.SpillWriter = try {
+        result_store.SpillWriter.open(path, sess.max_spill_bytes)?
+    } catch {
+        err => return .Err(format_store_error(err))
+    }
+    let spilled_res: Result<domain.QueryResult, result_store.StoreError> = try {
+        .Ok(result_store.spill_large_cells(mut writer, move raw_res)?)
+    } catch {
+        err => .Err(err)
+    }
+    match spilled_res {
+        .Ok(out) => {
+            let store: result_store.SpillStore = writer.finish()
+            sess.replace_spill(move store)
+            .Ok(move out)
+        }
+        .Err(err) => {
+            writer.abort()
+            .Err(format_store_error(err))
+        }
+    }
+}
+
+priv fn run_adhoc_sql(
+    mut app: studio_ui.StudioApp,
+    act: studio_ui.PendingAction,
+    mut sess: DesktopSession,
+) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !sess.connected {
+        app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
+        app.open_connection()
+        return
+    }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            app.set_error(format_conn_error(err))
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+
+    if act.expected_epoch > 0u64 && pin.scope.epoch != act.expected_epoch {
+        app.set_error("Active connection changed. Refresh or re-select your Service.")
+        return
+    }
+
+    let clean_sql: str = trim_trailing_semicolons(act.sql)
+    if clean_sql.is_empty() {
+        app.set_error("Enter SQL before running")
+        return
+    }
+
+    let specs: Vec<domain.ParamSpec> = []
+    for p in act.param_pairs {
+        specs.push(domain.ParamSpec {
+            name: p.name.clone()
+            ty: if is_integer_text(p.value) { domain.ParamType.Int64 } else { domain.ParamType.Text }
+            required: true
+            default_value: .None
+        })
+    }
+
+    let raw_params: std.SecureMap<str, str> = try {
+        build_param_map(act.param_pairs)?
+    } catch {
+        err => {
+            app.set_error("CSPRNG error initializing parameters: $err")
+            return
+        }
+    }
+    let (compiled, bound): (domain.CompiledSql, Vec<(str, str)>) = try {
+        let c: domain.CompiledSql = domain.compile_sql(pin.scope.engine, clean_sql, specs.view_of())?
+        let b: Vec<(str, str)> = domain.bind_params(specs.view_of(), c.ordered_params.view_of(), raw_params, .None)?
+        (c, b)
+    } catch {
+        err => {
+            app.set_error("SQL validation failed: $err")
+            return
+        }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    if pin.scope.engine == .ClickHouse && sess.active_ch is .Some(ch_cfg) {
+        let prepared: result_view.PreparedView = match result_view.prepare_query(pin.scope.engine, compiled, bound.view_of(), act.view_columns.view_of(), act.view) {
+            .Ok(p) => p
+            .Err(e) => {
+                app.set_error("Result view rejected: $e")
+                return
+            }
+        }
+        let spill_path: str = sess.next_spill_path()
+        match execute_clickhouse_streaming(ch_cfg, prepared.compiled, prepared.bound.view_of(), spill_path, sess.max_spill_bytes) {
+            .Ok(pair) => {
+                let (result, store): (domain.QueryResult, result_store.SpillStore) = move pair
+                let t1: u64 = std.sys.Clock.now()
+                sess.replace_spill(move store)
+                app.set_exec_ms(elapsed_ms(t0, t1))
+                app.apply_result(move result)
+                if is_ddl_sql(clean_sql) {
+                    let _ref: Result<(), engine.Error> = try {
+                        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+                        let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+                        .Ok(())
+                    } catch {
+                        e => .Err(e)
+                    }
+                }
+            }
+            .Err(msg) => app.set_error(msg)
+        }
+        return
+    }
+
+    try {
+        let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
+        let t1: u64 = std.sys.Clock.now()
+        match spill_query_result(mut sess, move raw_result) {
+            .Ok(spilled) => {
+                app.set_exec_ms(elapsed_ms(t0, t1))
+                app.apply_result(move spilled)
+                if is_ddl_sql(clean_sql) {
+                    let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+                    let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+                }
+            }
+            .Err(msg) => app.set_error(msg)
+        }
+    } catch {
+        err => app.set_error(format_engine_error(err))
+    }
+}
+
+priv fn run_saved_query(
+    mut app: studio_ui.StudioApp,
+    act: studio_ui.PendingAction,
+    mut sess: DesktopSession,
+) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !sess.connected {
+        app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
+        app.open_connection()
+        return
+    }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            app.set_error(format_conn_error(err))
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+
+    let raw_params: std.SecureMap<str, str> = try {
+        build_param_map(act.param_pairs)?
+    } catch {
+        err => {
+            app.set_error("CSPRNG error initializing parameters: $err")
+            return
+        }
+    }
+    if raw_params.is_empty() && !act.param_name.is_empty() {
+        raw_params.insert(act.param_name.clone(), act.param_value.clone())
+    }
+    let saved: domain.SavedQuery = try {
+        engine.ConnectionRouter.get_query(pin, act.name, .None)?
+    } catch {
+        err => {
+            app.set_error("Query lookup failed: ${format_engine_error(err)}")
+            return
+        }
+    }
+    let (compiled, bound): (domain.CompiledSql, Vec<(str, str)>) = try {
+        let c: domain.CompiledSql = domain.compile_sql(pin.scope.engine, saved.sql, saved.params.view_of())?
+        let b: Vec<(str, str)> = domain.bind_params(saved.params.view_of(), c.ordered_params.view_of(), raw_params, .None)?
+        (c, b)
+    } catch {
+        err => {
+            app.set_error("Query validation failed: $err")
+            return
+        }
+    }
+    let t0: u64 = std.sys.Clock.now()
+    if pin.scope.engine == .ClickHouse && sess.active_ch is .Some(ch_cfg) {
+        let prepared: result_view.PreparedView = match result_view.prepare_query(pin.scope.engine, compiled, bound.view_of(), act.view_columns.view_of(), act.view) {
+            .Ok(p) => p
+            .Err(e) => {
+                app.set_error("Result view rejected: $e")
+                return
+            }
+        }
+        let spill_path: str = sess.next_spill_path()
+        match execute_clickhouse_streaming(ch_cfg, prepared.compiled, prepared.bound.view_of(), spill_path, sess.max_spill_bytes) {
+            .Ok(pair) => {
+                let (result, store): (domain.QueryResult, result_store.SpillStore) = move pair
+                let t1: u64 = std.sys.Clock.now()
+                sess.replace_spill(move store)
+                app.set_exec_ms(elapsed_ms(t0, t1))
+                app.apply_result(move result)
+            }
+            .Err(msg) => app.set_error(msg)
+        }
+        return
+    }
+    try {
+        let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
+        let t1: u64 = std.sys.Clock.now()
+        match spill_query_result(mut sess, move raw_result) {
+            .Ok(spilled) => {
+                app.set_exec_ms(elapsed_ms(t0, t1))
+                app.apply_result(move spilled)
+            }
+            .Err(msg) => app.set_error(msg)
+        }
+    } catch {
+        err => app.set_error(format_engine_error(err))
+    }
+}
+
+priv fn save_query_direct(mut app: studio_ui.StudioApp, act: studio_ui.PendingAction, connected: bool) needs { engine.ConnectionRouter } {
+    if !connected {
+        app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
+        app.open_connection()
+        return
+    }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            app.set_error(format_conn_error(err))
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+
+    let names: Vec<str> = if !act.params.is_empty() {
+        act.params.clone()
+    } else if !act.param_name.is_empty() {
+        [act.param_name.clone()]
+    } else {
+        []
+    }
+    let specs: Vec<domain.ParamSpec> = []
+    for pname in names {
+        let def_val: str = if pname == "limit" { "25" } else { "0" }
+        for pair in act.param_pairs {
+            if pair.name == pname && !pair.value.is_empty() {
+                def_val = pair.value.clone()
+            }
+        }
+        if def_val == "0" && pname == act.param_name && !act.param_value.is_empty() {
+            def_val = act.param_value.clone()
+        }
+        specs.push(domain.ParamSpec {
+            name: pname.clone()
+            ty: domain.ParamType.Int64
+            required: false
+            default_value: .Some(def_val)
+        })
+    }
+
+    let input: engine.SaveQueryInput = engine.SaveQueryInput {
+        name: act.name.clone()
+        description: act.description.clone()
+        sql: trim_trailing_semicolons(act.sql)
+        params: specs
+        policy: domain.AccessPolicy.Public
+        created_by: "studio_desktop"
+        signature: .None
+    }
+    try {
+        let saved: domain.SavedQuery = engine.ConnectionRouter.save_query(pin, input)?
+        let _ok: bool = app.apply_saved_query_json(std.json.encode<domain.SavedQuery>(saved))
+    } catch {
+        err => app.set_error("Save failed: ${format_engine_error(err)}")
+    }
+}
+
+priv fn ch_config_from_action(act: studio_ui.PendingAction) -> Option<engine_ch.Config> {
+    try {
+        .Some(engine_ch.config_from_target(build_ch_target(act))?)
+    } catch {
+        engine.Error.Domain(_) | engine.Error.ConnectionFailed(_) | engine.Error.QueryFailed(_) | engine.Error.BootstrapFailed(_) | engine.Error.SignatureError(_) => .None
+    }
+}
+
+/// Drains all queued `StudioApp` pending actions directly against the embedded database router.
+/// ClickHouse queries stream directly to disk-backed `SpillStore` in 64 KiB chunks.
+pub fn drain_pending_actions(
+    mut app: studio_ui.StudioApp,
+    mut sess: DesktopSession,
+) -> Option<str> needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let clipboard_out: Option<str> = .None
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 {
+            break
+        }
+        let .Some(raw_json) = app.take_pending_action_json() else {
+            break
+        }
+        let act: studio_ui.PendingAction = std.json.decode<studio_ui.PendingAction>(raw_json) catch {
+            std.json.Bad { .. } => {
+                app.set_error("Invalid Studio action payload")
+                continue(i + 1u64)
+            }
+        }
+        if act.kind == "load_status" {
+            refresh_status(mut app, sess.connected)
+        } else if act.kind == "load_services" {
+            refresh_services(mut app)
+        } else if act.kind == "load_schema" {
+            refresh_schema(mut app, sess.connected)
+        } else if act.kind == "open_connection_dialog" {
+            ()
+        } else if act.kind == "load_all" {
+            refresh_all(mut app, sess.connected)
+        } else if act.kind == "test_connection" {
+            let .Some(eng) = parse_engine_kind(act.engine) else {
+                app.apply_test_result(false, "Unsupported database engine")
+                continue(i + 1u64)
+            }
+            let target: engine.SwitchTarget = build_switch_target(eng, act)
+            try {
+                let rep: engine.ProbeReport = engine.ConnectionRouter.test_connection(target)?
+                if rep.ok {
+                    app.apply_test_result(true, "Connected to ${rep.target_summary} (${rep.latency_ms} ms)")
+                } else {
+                    app.apply_test_result(false, "Connection probe returned not-ok")
+                }
+            } catch {
+                err => app.apply_test_result(false, format_conn_error(err))
+            }
+        } else if act.kind == "connect_service" {
+            let req: engine.SwitchRequest = engine.SwitchRequest {
+                target: engine.SwitchTarget.Service { id: act.service_id.clone() }
+                expected_epoch: if sess.connected && act.expected_epoch > 0u64 { .Some(act.expected_epoch) } else { .None }
+            }
+            try {
+                let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
+                sess.cleanup()
+                sess.connected = true
+                sess.active_ch = if status.engine == .ClickHouse {
+                    sess.saved_ch.lookup(act.service_id)
+                } else {
+                    .None
+                }
+                let _ok: bool = app.apply_connection_json(std.json.encode<engine.ConnectionStatus>(status))
+                refresh_services(mut app)
+            } catch {
+                err => app.reject_connection(format_conn_error(err))
+            }
+        } else if act.kind == "save_service_and_connect" {
+            clear_draft_password(mut app)
+            let .Some(eng) = parse_engine_kind(act.engine) else {
+                app.reject_connection("Unsupported database engine")
+                continue(i + 1u64)
+            }
+            let ch_cfg_opt: Option<engine_ch.Config> = if eng == .ClickHouse { ch_config_from_action(act) } else { .None }
+            let input: engine.ServiceCreateInput = engine.ServiceCreateInput {
+                name: act.service_name.clone()
+                engine: eng
+                host: act.host.clone()
+                port: act.port.to_u16()
+                user: act.user.clone()
+                password: act.password.clone()
+                database: act.database.clone()
+            }
+            try {
+                let saved: engine.ServiceSummary = engine.ConnectionRouter.save_service(input)?
+                let req: engine.SwitchRequest = engine.SwitchRequest {
+                    target: engine.SwitchTarget.Service { id: saved.id.clone() }
+                    expected_epoch: if sess.connected && act.expected_epoch > 0u64 { .Some(act.expected_epoch) } else { .None }
+                }
+                let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
+                sess.cleanup()
+                sess.connected = true
+                if ch_cfg_opt is .Some(ch_cfg) {
+                    sess.saved_ch.insert(saved.id.clone(), ch_cfg.clone())
+                    sess.active_ch = .Some(ch_cfg)
+                } else {
+                    sess.active_ch = .None
+                }
+                let _ok: bool = app.apply_connection_json(std.json.encode<engine.ConnectionStatus>(status))
+                refresh_services(mut app)
+            } catch {
+                err => app.reject_connection(format_conn_error(err))
+            }
+        } else if act.kind == "delete_service" {
+            try {
+                engine.ConnectionRouter.delete_service(act.service_id)?
+                let _rm: Option<engine_ch.Config> = sess.saved_ch.remove(act.service_id)
+                refresh_services(mut app)
+            } catch {
+                err => app.reject_connection(format_conn_error(err))
+            }
+        } else if act.kind == "connect" {
+            clear_draft_password(mut app)
+            let .Some(eng) = parse_engine_kind(act.engine) else {
+                app.reject_connection("Invalid connection engine")
+                continue(i + 1u64)
+            }
+            let ch_cfg_opt: Option<engine_ch.Config> = if eng == .ClickHouse { ch_config_from_action(act) } else { .None }
+            let req: engine.SwitchRequest = engine.SwitchRequest {
+                target: build_switch_target(eng, act)
+                expected_epoch: if sess.connected && act.expected_epoch > 0u64 { .Some(act.expected_epoch) } else { .None }
+            }
+            try {
+                let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
+                sess.cleanup()
+                sess.connected = true
+                sess.active_ch = ch_cfg_opt
+                if act.connection_target == "custom" && status.active_service_id.is_none() {
+                    status.active_service_name = act.service_name.clone()
+                }
+                let _ok: bool = app.apply_connection_json(std.json.encode<engine.ConnectionStatus>(status))
+                refresh_services(mut app)
+            } catch {
+                err => app.reject_connection(format_conn_error(err))
+            }
+        } else if act.kind == "run" {
+            run_saved_query(mut app, act, mut sess)
+        } else if act.kind == "run_sql" {
+            run_adhoc_sql(mut app, act, mut sess)
+        } else if act.kind == "save" {
+            save_query_direct(mut app, act, sess.connected)
+        } else if act.kind == "copy_result_json" {
+            let wi: u64 = app.active_ws
+            let ti: u64 = app.workspaces[wi].active_tab_idx
+            clipboard_out = .Some(app.workspaces[wi].tabs[ti].result_json.clone())
+        } else if act.kind == "copy" {
+            clipboard_out = .Some(act.copy_text.clone())
+        }
+        continue(i + 1u64)
+    }
+    clipboard_out
+}
+
+pub fn empty_placeholder_store() -> engine.MemoryStore {
+    engine.MemoryStore.new(.ClickHouse)
+}

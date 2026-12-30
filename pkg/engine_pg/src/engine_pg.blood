@@ -794,7 +794,79 @@ priv fn introspect_sqlite() -> Vec<domain.TableMeta> needs { sql.Db } fails { en
     tables
 }
 
+priv fn all_ascii_digits(s: str, lo: u64, hi: u64) -> bool {
+    if hi <= lo {
+        return false
+    }
+    for i in lo..hi {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn looks_like_iso_date(s: str) -> bool {
+    if s.len() != 10u64 {
+        return false
+    }
+    s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8
+        && all_ascii_digits(s, 0u64, 4u64)
+        && all_ascii_digits(s, 5u64, 7u64)
+        && all_ascii_digits(s, 8u64, 10u64)
+}
+
+priv fn looks_like_iso_timestamp(s: str) -> bool {
+    if s.len() < 19u64 {
+        return false
+    }
+    if !(s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 && (s.byte(10u64) == 32u8 || s.byte(10u64) == 84u8)
+        && s.byte(13u64) == 58u8 && s.byte(16u64) == 58u8) {
+        return false
+    }
+    if !(all_ascii_digits(s, 0u64, 4u64) && all_ascii_digits(s, 5u64, 7u64) && all_ascii_digits(s, 8u64, 10u64)
+        && all_ascii_digits(s, 11u64, 13u64) && all_ascii_digits(s, 14u64, 16u64) && all_ascii_digits(s, 17u64, 19u64)) {
+        return false
+    }
+    for i in 19u64..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8 || b == 43u8 || b == 45u8 || b == 90u8 || b == 122u8 || b == 58u8 || b == 32u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn looks_like_decimal_number(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0u64) == 45u8 || s.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        return false
+    }
+    let dot: bool = false
+    let digits: u64 = 0u64
+    for i in start..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 46u8 {
+            if dot { return false }
+            dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else {
+            return false
+        }
+    }
+    digits > 0u64
+}
+
 priv fn infer_column_type(rows: sql.Rows, col_idx: u64) -> str {
+    let saw_text: bool = false
+    let all_date: bool = true
+    let all_timestamp: bool = true
+    let all_numeric: bool = true
     for rec in rows.items {
         if col_idx < rec.vals.len() {
             match rec.vals[col_idx] {
@@ -802,13 +874,24 @@ priv fn infer_column_type(rows: sql.Rows, col_idx: u64) -> str {
                 .Bool(_) => return "boolean"
                 .Int(_) => return "bigint"
                 .Real(_) => return "double precision"
-                .Text(_) => return "text"
                 .Bytes(_) => return "bytea"
                 .Ext { .. } => return "text"
+                .Text(s) => {
+                    saw_text = true
+                    if !looks_like_iso_date(s) { all_date = false }
+                    if !looks_like_iso_timestamp(s) { all_timestamp = false }
+                    if !looks_like_decimal_number(s) { all_numeric = false }
+                }
             }
         }
     }
-    "unknown"
+    if !saw_text {
+        return "unknown"
+    }
+    if all_date { return "date" }
+    if all_timestamp { return "timestamptz" }
+    if all_numeric { return "numeric" }
+    "text"
 }
 
 priv fn val_to_cell(v: sql.Val) -> domain.CellValue {

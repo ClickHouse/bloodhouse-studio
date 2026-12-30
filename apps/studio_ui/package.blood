@@ -4,6 +4,8 @@ Package {
     src: "src"
     deps: [
         Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "result_view", source: .Path { path: "../../pkg/result_view" } }
+        Dep { name: "sql_intel", source: .Path { path: "../../pkg/sql_intel" } }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "syntax", source: .Blood }
     ]

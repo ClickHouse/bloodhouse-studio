@@ -7,6 +7,7 @@ Package {
     }
     deps: [
         Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
+        Dep { name: "sql_intel", source: .Path { path: "../../pkg/sql_intel" } }
         Dep { name: "studio_ui", source: .Path { path: "../studio_ui" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.web", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

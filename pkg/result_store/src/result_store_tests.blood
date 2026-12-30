@@ -1,0 +1,116 @@
+namespace result_store
+
+test "SpillStore streams a 100MB cell to disk in 1MB chunks and reads 64KB windows in O(1) RAM" {
+    provide { std.sys.MemFs } {
+        let (bref, store): (domain.BlobRef, SpillStore) = {
+            let w: SpillWriter = SpillWriter.open("/tmp/test-100mb.spill")?
+            errdefer w.abort()
+
+            let one_mb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_576u64)
+            for _i in 0u64..16_384u64 {
+                one_mb.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            }
+            assert one_mb.len() == 1_048_576u64
+
+            let b: BlobBuilder = w.begin_blob()
+            for _c in 0u64..100u64 {
+                w.write_blob_chunk(mut b, one_mb.view_of())?
+            }
+            let r: domain.BlobRef = w.finish_blob(move b)
+            let s: SpillStore = w.finish()
+            (r, s)
+        }
+        defer store.cleanup()
+
+        assert bref.id == 1u64
+        assert bref.byte_len == 104_857_600u64
+        assert bref.truncated
+        assert bref.preview.len() == DEFAULT_PREVIEW_BYTES
+        assert bref.preview.starts_with("0123456789abcdef")
+        assert store.total_spilled_bytes() == 104_857_600u64
+        assert store.blob_count() == 1u64
+
+        let (win, start_off, total): (str, u64, u64) = store.read_utf8_window(bref.id, 103_809_024u64, 65_536u64)?
+        assert start_off == 103_809_024u64
+        assert total == 104_857_600u64
+        assert win.len() == 65_536u64
+        assert win.starts_with("0123456789abcdef")
+    }
+}
+
+test "SpillStore enforces configurable spill cap and exports blobs in bounded chunks" {
+    provide { std.sys.MemFs } {
+        let (bref, store): (domain.BlobRef, SpillStore) = {
+            let w: SpillWriter = SpillWriter.open("/tmp/test-cap.spill", 1024u64)?
+            errdefer w.abort()
+
+            let r: domain.BlobRef = w.put_blob(std.bytes.of_str("hello world").view_of())?
+
+            let too_big: Vec<u8> = Vec.filled(2048u64, 65u8)
+            let capped: bool = try {
+                let _b: domain.BlobRef = w.put_blob(too_big.view_of())?
+                false
+            } catch {
+                StoreError.CapExceeded { limit, .. } => limit == 1024u64
+                StoreError.BlobNotFound(_) | StoreError.Io(_) => false
+            }
+            assert capped
+
+            let s: SpillStore = w.finish()
+            (r, s)
+        }
+        defer store.cleanup()
+
+        let exported: u64 = store.export_blob_to_file(bref.id, "/tmp/exported.txt")?
+        assert exported == 11u64
+        assert std.sys.Fs.read_text("/tmp/exported.txt")? == "hello world"
+    }
+}
+
+test "ChStreamDecoder streams a 100MB ClickHouse JSON cell in 64KB chunks directly to SpillStore" {
+    provide { std.sys.MemFs } {
+        let (res, store): (domain.QueryResult, SpillStore) = {
+            let w: SpillWriter = SpillWriter.open("/tmp/ch-100mb.spill")?
+            errdefer w.abort()
+
+            let dec: ChStreamDecoder = ChStreamDecoder.new()
+            let header: str = "[\"id\",\"payload\",\"note\"]\n[\"UInt64\",\"String\",\"Nullable(String)\"]\n[42,\""
+            dec.feed_chunk(mut w, std.bytes.of_str(header).view_of())?
+
+            // Stream 100 MiB (1600 x 64 KiB chunks) of string payload + escape sequence at the end.
+            let chunk64: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+            for _i in 0u64..1024u64 {
+                chunk64.push_str("ABCDEFGHIJKLMNOPQRSTUVWX0123456789abcdefABCDEFGHIJKLMNOPQRSTUVWX")
+            }
+            assert chunk64.len() == 65_536u64
+
+            for _k in 0u64..1600u64 {
+                dec.feed_chunk(mut w, chunk64.view_of())?
+            }
+            let tail: str = "\\nEND\",null]\n"
+            dec.feed_chunk(mut w, std.bytes.of_str(tail).view_of())?
+
+            let r: domain.QueryResult = dec.finish(mut w)?
+            let s: SpillStore = w.finish()
+            (r, s)
+        }
+        defer store.cleanup()
+
+        assert res.columns.len() == 3u64
+        assert res.row_count == 1u64
+        assert res.rows[0][0] == domain.CellValue.Int64(42i64)
+        assert res.rows[0][2] == domain.CellValue.Null
+        match res.rows[0][1] {
+            .Blob(bref) => {
+                assert bref.byte_len == 104_857_604u64
+                assert bref.truncated
+                assert bref.preview.starts_with("ABCDEFGHIJKLMNOP")
+                // Verify the last 8 bytes at 100 MiB decoded the \n escape cleanly.
+                let (tail_txt, _off, total): (str, u64, u64) = store.read_utf8_window(bref.id, 104_857_596u64, 64u64)?
+                assert total == 104_857_604u64
+                assert tail_txt.ends_with("\nEND")
+            }
+            _ => assert false
+        }
+    }
+}

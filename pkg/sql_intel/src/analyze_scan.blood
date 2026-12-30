@@ -1,0 +1,537 @@
+namespace sql_intel
+
+// A deliberately small, incomplete-SQL-tolerant ClickHouse scanner. It is the
+// v1 implementation behind analyze(...). Semantic parsing can later replace it
+// while keeping SqlContext and the completion engine unchanged.
+
+priv const TK_WORD: u8 = 1u8
+priv const TK_QUOTED_IDENT: u8 = 2u8
+priv const TK_STRING: u8 = 3u8
+priv const TK_NUMBER: u8 = 4u8
+priv const TK_SYMBOL: u8 = 5u8
+priv const TK_PARAM: u8 = 6u8
+priv const TK_COMMENT: u8 = 7u8
+
+@derive(Eq, Show)
+priv struct Token {
+    kind: u8
+    start: u64
+    end: u64
+    text: str
+    closed: bool = true
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') ||
+        (b >= 'A' && b <= 'Z') ||
+        b == '_' ||
+        b >= 0x80u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn tokenize(sql: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            let start: u64 = i
+            i += 2u64
+            while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+                i += 1u64
+            }
+            out.push(Token { kind: TK_COMMENT, start, end: i, text: "", closed: false })
+        } else if b == '#' {
+            let start: u64 = i
+            i += 1u64
+            while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+                i += 1u64
+            }
+            out.push(Token { kind: TK_COMMENT, start, end: i, text: "", closed: false })
+        } else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            let start: u64 = i
+            i += 2u64
+            let closed: bool = false
+            while i < n && !closed {
+                if sql.byte(i) == '*' && i + 1u64 < n && sql.byte(i + 1u64) == '/' {
+                    i += 2u64
+                    closed = true
+                } else {
+                    i += 1u64
+                }
+            }
+            out.push(Token { kind: TK_COMMENT, start, end: i, text: "", closed })
+        } else if b == '\'' {
+            let start: u64 = i
+            i += 1u64
+            let closed: bool = false
+            while i < n && !closed {
+                let c: u8 = sql.byte(i)
+                if c == '\\' {
+                    if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                } else if c == '\'' {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            out.push(Token { kind: TK_STRING, start, end: i, text: "", closed })
+        } else if b == '`' || b == '"' {
+            let start: u64 = i
+            let quote: u8 = b
+            i += 1u64
+            let closed: bool = false
+            while i < n && !closed {
+                let c: u8 = sql.byte(i)
+                if c == '\\' {
+                    if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                } else if c == quote {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == quote {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        closed = true
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            let inner_end: u64 = if closed { i - 1u64 } else { i }
+            let text: str = if start + 1u64 <= inner_end {
+                sql[start + 1u64..inner_end].clone()
+            } else {
+                ""
+            }
+            out.push(Token { kind: TK_QUOTED_IDENT, start, end: i, text, closed })
+        } else if b == ':' && i + 1u64 < n && is_ident_start(sql.byte(i + 1u64)) {
+            let start: u64 = i
+            i += 2u64
+            while i < n && is_ident_cont(sql.byte(i)) {
+                i += 1u64
+            }
+            out.push(Token { kind: TK_PARAM, start, end: i, text: "", closed: true })
+        } else if is_ident_start(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && is_ident_cont(sql.byte(i)) {
+                i += 1u64
+            }
+            let text: str = sql[start..i].clone()
+            out.push(Token { kind: TK_WORD, start, end: i, text, closed: true })
+        } else if is_digit(b) {
+            let start: u64 = i
+            i += 1u64
+            while i < n {
+                let c: u8 = sql.byte(i)
+                if is_digit(c) || is_ident_start(c) || c == '.' {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            out.push(Token { kind: TK_NUMBER, start, end: i, text: "", closed: true })
+        } else {
+            let start: u64 = i
+            let text: str = sql[i..i + 1u64].clone()
+            i += 1u64
+            out.push(Token { kind: TK_SYMBOL, start, end: i, text, closed: true })
+        }
+    }
+    out
+}
+
+priv fn suppressed_at(tokens: Vec<Token>, caret: u64) -> bool {
+    for i in 0u64..tokens.len() {
+        let t = tokens[i]
+        if t.kind == TK_STRING || t.kind == TK_COMMENT {
+            if caret > t.start && caret < t.end {
+                return true
+            }
+            if caret == t.end && !t.closed {
+                return true
+            }
+        } else if t.kind == TK_PARAM {
+            if caret > t.start && caret <= t.end {
+                return true
+            }
+        } else if t.kind == TK_QUOTED_IDENT {
+            if caret > t.start && caret <= t.end {
+                return true
+            }
+        } else if t.kind == TK_NUMBER {
+            if caret > t.start && caret < t.end {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_symbol(t: Token, symbol: str) -> bool {
+    t.kind == TK_SYMBOL && t.text == symbol
+}
+
+priv fn is_identifier_token(t: Token) -> bool {
+    t.kind == TK_WORD || t.kind == TK_QUOTED_IDENT
+}
+
+priv fn is_alias_stop(word: str, quoted: bool) -> bool {
+    if quoted {
+        return false
+    }
+    eq_ignore_ascii_case(word, "ON") ||
+        eq_ignore_ascii_case(word, "USING") ||
+        eq_ignore_ascii_case(word, "WHERE") ||
+        eq_ignore_ascii_case(word, "PREWHERE") ||
+        eq_ignore_ascii_case(word, "GROUP") ||
+        eq_ignore_ascii_case(word, "ORDER") ||
+        eq_ignore_ascii_case(word, "HAVING") ||
+        eq_ignore_ascii_case(word, "LIMIT") ||
+        eq_ignore_ascii_case(word, "OFFSET") ||
+        eq_ignore_ascii_case(word, "SETTINGS") ||
+        eq_ignore_ascii_case(word, "FORMAT") ||
+        eq_ignore_ascii_case(word, "JOIN") ||
+        eq_ignore_ascii_case(word, "INNER") ||
+        eq_ignore_ascii_case(word, "LEFT") ||
+        eq_ignore_ascii_case(word, "RIGHT") ||
+        eq_ignore_ascii_case(word, "FULL") ||
+        eq_ignore_ascii_case(word, "CROSS") ||
+        eq_ignore_ascii_case(word, "OUTER") ||
+        eq_ignore_ascii_case(word, "ARRAY") ||
+        eq_ignore_ascii_case(word, "FINAL") ||
+        eq_ignore_ascii_case(word, "SAMPLE") ||
+        eq_ignore_ascii_case(word, "UNION") ||
+        eq_ignore_ascii_case(word, "INTO") ||
+        eq_ignore_ascii_case(word, "VALUES") ||
+        eq_ignore_ascii_case(word, "AS") ||
+        eq_ignore_ascii_case(word, "BY") ||
+        eq_ignore_ascii_case(word, "WITH") ||
+        eq_ignore_ascii_case(word, "GLOBAL") ||
+        eq_ignore_ascii_case(word, "ANY") ||
+        eq_ignore_ascii_case(word, "ALL") ||
+        eq_ignore_ascii_case(word, "SEMI") ||
+        eq_ignore_ascii_case(word, "ANTI") ||
+        eq_ignore_ascii_case(word, "ASOF") ||
+        eq_ignore_ascii_case(word, "PASTE")
+}
+
+@derive(Eq, Show)
+priv struct ParsedRelation {
+    binding: Option<RelationBinding>
+    next: u64
+}
+
+priv fn parse_relation(code: Vec<Token>, start: u64) -> ParsedRelation {
+    let i: u64 = start
+    if i >= code.len() {
+        return ParsedRelation { binding: .None, next: i }
+    }
+    if !is_identifier_token(code[i]) {
+        return ParsedRelation { binding: .None, next: i }
+    }
+    let first: str = code[i].text.clone()
+    i += 1u64
+    let database: str = ""
+    let table: str = first.clone()
+    if i + 1u64 < code.len() && is_symbol(code[i], ".") && is_identifier_token(code[i + 1u64]) {
+        database = first.clone()
+        table = code[i + 1u64].text.clone()
+        i += 2u64
+    }
+    if i < code.len() && is_symbol(code[i], "(") {
+        // Table function call, not a catalog relation.
+        return ParsedRelation { binding: .None, next: i }
+    }
+    if i < code.len() && is_symbol(code[i], ".") {
+        // Incomplete `db.` or `db.table.` being typed; not a bound relation yet.
+        return ParsedRelation { binding: .None, next: i + 1u64 }
+    }
+    let alias: str = ""
+    if i < code.len() && code[i].kind == TK_WORD && eq_ignore_ascii_case(code[i].text, "AS") {
+        if i + 1u64 < code.len() && is_identifier_token(code[i + 1u64]) {
+            alias = code[i + 1u64].text.clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    } else if i < code.len() && is_identifier_token(code[i]) &&
+        (code[i].kind == TK_QUOTED_IDENT || !is_alias_stop(code[i].text, false)) {
+        alias = code[i].text.clone()
+        i += 1u64
+    }
+    let effective_alias: str = if alias.is_empty() { table.clone() } else { alias.clone() }
+    ParsedRelation {
+        binding: .Some(RelationBinding { database, table, alias: effective_alias })
+        next: i
+    }
+}
+
+priv fn scan_relations(code: Vec<Token>) -> Vec<RelationBinding> {
+    let out: Vec<RelationBinding> = []
+    let i: u64 = 0u64
+    while i < code.len() {
+        let t = code[i]
+        let is_from: bool = t.kind == TK_WORD && eq_ignore_ascii_case(t.text, "FROM")
+        let is_join: bool = t.kind == TK_WORD && eq_ignore_ascii_case(t.text, "JOIN")
+        if (is_from || is_join) && i + 1u64 < code.len() && is_identifier_token(code[i + 1u64]) {
+            let parsed: ParsedRelation = parse_relation(code, i + 1u64)
+            if parsed.binding is .Some(b) {
+                out.push(b)
+            }
+            let j: u64 = parsed.next
+            if is_from {
+                let more: bool = true
+                while more && j < code.len() && is_symbol(code[j], ",") {
+                    j += 1u64
+                    if j < code.len() && is_identifier_token(code[j]) {
+                        let next_rel: ParsedRelation = parse_relation(code, j)
+                        if next_rel.binding is .Some(b2) {
+                            out.push(b2)
+                        }
+                        j = next_rel.next
+                    } else {
+                        more = false
+                    }
+                }
+            }
+            if j <= i {
+                i += 1u64
+            } else {
+                i = j
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn clause_after_word(clause: ClauseKind, word: str) -> ClauseKind {
+    if eq_ignore_ascii_case(word, "SELECT") { return .Select }
+    if eq_ignore_ascii_case(word, "FROM") { return .From }
+    if eq_ignore_ascii_case(word, "JOIN") { return .Join }
+    if eq_ignore_ascii_case(word, "WHERE") { return .Where }
+    if eq_ignore_ascii_case(word, "PREWHERE") { return .Prewhere }
+    if eq_ignore_ascii_case(word, "GROUP") { return .GroupBy }
+    if eq_ignore_ascii_case(word, "ORDER") { return .OrderBy }
+    if eq_ignore_ascii_case(word, "HAVING") { return .Having }
+    if eq_ignore_ascii_case(word, "LIMIT") { return .Limit }
+    if eq_ignore_ascii_case(word, "OFFSET") { return .Offset }
+    if eq_ignore_ascii_case(word, "ON") { return .On }
+    if eq_ignore_ascii_case(word, "USING") { return .Using }
+    if eq_ignore_ascii_case(word, "WITH") { return .With }
+    if eq_ignore_ascii_case(word, "UNION") { return .Union }
+    if eq_ignore_ascii_case(word, "SETTINGS") { return .Settings }
+    if eq_ignore_ascii_case(word, "INSERT") { return .Insert }
+    if eq_ignore_ascii_case(word, "INTO") { return .Insert }
+    clause
+}
+
+pub fn analyze_clickhouse(sql: str, raw_caret: u64) -> Option<SqlContext> {
+    let caret: u64 = if raw_caret > sql.len() { sql.len() } else { raw_caret }
+    let all: Vec<Token> = tokenize(sql)
+    if suppressed_at(all, caret) {
+        return .None
+    }
+
+    // Current statement is bounded by top-level semicolon tokens produced by
+    // the lexer, so semicolons inside strings/comments cannot split it.
+    let s0: u64 = 0u64
+    let s1: u64 = all.len()
+    for i in 0u64..all.len() {
+        let t = all[i]
+        if is_symbol(t, ";") {
+            if t.end <= caret {
+                s0 = i + 1u64
+            } else if t.start >= caret && s1 == all.len() {
+                s1 = i
+            }
+        }
+    }
+
+    let code: Vec<Token> = []
+    for i in s0..s1 {
+        if all[i].kind != TK_COMMENT {
+            code.push(all[i].clone())
+        }
+    }
+
+    let cur_word: Option<u64> = .None
+    for k in 0u64..code.len() {
+        let t = code[k]
+        if t.kind == TK_WORD && caret > t.start && caret <= t.end {
+            cur_word = .Some(k)
+        }
+    }
+    // Once a relation-introducing keyword is complete, the next token is a
+    // table reference. Treat the keyword as consumed even before the user types
+    // the following space so `SELECT * FROM` immediately offers tables.
+    let relation_keyword_consumed: bool = false
+    if cur_word is .Some(k) {
+        let t = code[k]
+        if t.kind == TK_WORD && caret == t.end &&
+            (eq_ignore_ascii_case(t.text, "FROM") ||
+                eq_ignore_ascii_case(t.text, "JOIN") ||
+                eq_ignore_ascii_case(t.text, "INTO")) {
+            relation_keyword_consumed = true
+        }
+    }
+    let prefix: str = if relation_keyword_consumed {
+        ""
+    } else if cur_word is .Some(k) {
+        sql[code[k].start..caret].clone()
+    } else {
+        ""
+    }
+    let replace_start: u64 = if relation_keyword_consumed {
+        caret
+    } else if cur_word is .Some(k) {
+        code[k].start
+    } else {
+        caret
+    }
+    let replace_end: u64 = if relation_keyword_consumed {
+        caret
+    } else if cur_word is .Some(k) {
+        code[k].end
+    } else {
+        caret
+    }
+
+    let insert_idx: u64 = if relation_keyword_consumed {
+        if cur_word is .Some(k) { k + 1u64 } else { 0u64 }
+    } else if cur_word is .Some(k) {
+        k
+    } else {
+        let cnt: u64 = 0u64
+        for k in 0u64..code.len() {
+            if code[k].end <= caret {
+                cnt = k + 1u64
+            }
+        }
+        cnt
+    }
+
+    // Resolve an optional dotted qualifier immediately before the current word
+    // or caret: alias., db., db.table.
+    let qualifier: Vec<str> = []
+    let qualifier_start: Option<u64> = .None
+    let prev_idx: Option<u64> = if cur_word is .Some(k) {
+        if relation_keyword_consumed {
+            .None
+        } else if k > 0u64 {
+            .Some(k - 1u64)
+        } else {
+            .None
+        }
+    } else if insert_idx > 0u64 {
+        .Some(insert_idx - 1u64)
+    } else {
+        .None
+    }
+    if prev_idx is .Some(pi) {
+        if is_symbol(code[pi], ".") {
+            let rev: Vec<str> = []
+            let pos: u64 = pi
+            let keep: bool = true
+            while keep && pos > 0u64 {
+                let id_idx: u64 = pos - 1u64
+                if is_identifier_token(code[id_idx]) {
+                    rev.push(code[id_idx].text.clone())
+                    qualifier_start = .Some(id_idx)
+                    if id_idx >= 1u64 && is_symbol(code[id_idx - 1u64], ".") {
+                        pos = id_idx - 1u64
+                    } else {
+                        keep = false
+                    }
+                } else {
+                    keep = false
+                }
+            }
+            for r in 0u64..rev.len() {
+                qualifier.push(rev[rev.len() - 1u64 - r].clone())
+            }
+        }
+    }
+
+    let scan_end: u64 = if cur_word is .Some(k) {
+        if relation_keyword_consumed { k + 1u64 } else { k }
+    } else {
+        insert_idx
+    }
+    let clause: ClauseKind = .None
+    for k in 0u64..scan_end {
+        let t = code[k]
+        if t.kind == TK_WORD {
+            clause = clause_after_word(clause, t.text)
+        }
+    }
+
+    // The token immediately before the qualifier chain (or before the current
+    // word) decides whether we are still in a table-reference position.
+    let prev_anchor: Option<u64> = if !qualifier.is_empty() {
+        if qualifier_start is .Some(qs) {
+            if qs > 0u64 { .Some(qs - 1u64) } else { .None }
+        } else {
+            .None
+        }
+    } else if relation_keyword_consumed && insert_idx > 0u64 {
+        .Some(insert_idx - 1u64)
+    } else if cur_word is .Some(k) {
+        if k > 0u64 { .Some(k - 1u64) } else { .None }
+    } else if insert_idx > 0u64 {
+        .Some(insert_idx - 1u64)
+    } else {
+        .None
+    }
+    let relation_trigger: bool = false
+    if prev_anchor is .Some(pa) {
+        let pt = code[pa]
+        if is_symbol(pt, ",") {
+            relation_trigger = true
+        } else if pt.kind == TK_WORD &&
+            (eq_ignore_ascii_case(pt.text, "FROM") ||
+                eq_ignore_ascii_case(pt.text, "JOIN") ||
+                eq_ignore_ascii_case(pt.text, "INTO")) {
+            relation_trigger = true
+        }
+    }
+    let relation_clause: bool = clause == .From || clause == .Join || clause == .Insert
+    let table_position: bool = relation_clause && relation_trigger
+    let expected: ExpectedToken = if table_position {
+        .Relation
+    } else if relation_clause {
+        .Keyword
+    } else if clause == .Settings {
+        .Setting
+    } else {
+        .Expression
+    }
+
+    let relations: Vec<RelationBinding> = scan_relations(code)
+
+    .Some(SqlContext {
+        clause
+        expected
+        qualifier: qualifier
+        prefix
+        replacement_start: replace_start
+        replacement_end: replace_end
+        relations
+    })
+}

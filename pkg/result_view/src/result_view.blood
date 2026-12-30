@@ -1,0 +1,1117 @@
+namespace result_view
+
+pub const MAX_FILTERS: u64 = 16u64
+pub const MAX_SORTS: u64 = 4u64
+pub const MAX_VALUE_BYTES: u64 = 4096u64
+pub const MAX_EXPRESSIONS: u64 = 8u64
+pub const MAX_EXPRESSION_BYTES: u64 = 4096u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortDirection {
+    Asc
+    Desc
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilterOp {
+    Eq
+    Neq
+    Gt
+    Gte
+    Lt
+    Lte
+    IsNull
+    IsNotNull
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Numeric
+    Temporal
+    Text
+    Bool
+    Other
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SortSpec {
+    pub column: u64
+    pub direction: SortDirection
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FilterSpec {
+    pub column: u64
+    pub op: FilterOp
+    pub value: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExpressionFilter {
+    pub column: u64
+    pub expression: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GridView {
+    pub sort: Vec<SortSpec> = []
+    pub filters: Vec<FilterSpec> = []
+    pub expressions: Vec<ExpressionFilter> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewError {
+    EmptyQuery
+    UnsupportedQuery
+    TooManyFilters
+    TooManySorts
+    ColumnOutOfRange
+    UnsupportedOperator
+    InvalidValue
+    ValueTooLong
+    ParamMismatch
+    TooManyExpressions
+    ExpressionEmpty
+    ExpressionTooLong
+    ExpressionMissingColumn
+    ExpressionUnbalanced
+    ExpressionForbiddenToken
+}
+
+@derive(Eq, Show)
+pub struct PreparedView {
+    pub compiled: domain.CompiledSql
+    pub bound: Vec<(str, str)>
+    pub limit_warning: bool
+}
+
+pub fn GridView.is_empty(v: GridView) -> bool {
+    v.sort.is_empty() && v.filters.is_empty() && v.expressions.is_empty()
+}
+
+pub fn FilterOp.requires_value(op: FilterOp) -> bool {
+    match op {
+        .IsNull | .IsNotNull => false
+        _ => true
+    }
+}
+
+fn lowercase(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn classify_column(data_type: str) -> ColumnKind {
+    let s: str = lowercase(data_type.trim())
+    if s.is_empty() {
+        return .Other
+    }
+    if s.contains("array(") || s.contains("[]") || s.contains("map(") || s.contains("tuple(")
+        || s.contains("struct(") || s.contains("json") || s.contains("bytea") || s.contains("blob")
+        || s.contains("interval") || s.contains("binary") || s.contains("bit") || s.contains("geometry")
+        || s.contains("range(") || s.contains("enum") || s.contains("set(") {
+        return .Other
+    }
+    if s.contains("timestamp") || s.contains("datetime") || s.contains("date") || s == "time"
+        || s.starts_with("time ") || s.starts_with("time(") || s.starts_with("timestamptz") {
+        return .Temporal
+    }
+    if s.contains("bool") {
+        return .Bool
+    }
+    if s.contains("uint") || s.contains("int") || s.contains("float") || s.contains("double")
+        || s.contains("real") || s.contains("decimal") || s.contains("numeric") || s.contains("number") {
+        return .Numeric
+    }
+    if s.contains("char") || s.contains("text") || s.contains("string") || s.contains("uuid")
+        || s.contains("name") || s.contains("citext") || s.contains("enum8") || s.contains("enum16") {
+        return .Text
+    }
+    .Other
+}
+
+pub fn ops_for(kind: ColumnKind, is_null: bool) -> Vec<FilterOp> {
+    let out: Vec<FilterOp> = []
+    if is_null {
+        out.push(.IsNull)
+        out.push(.IsNotNull)
+        return out
+    }
+    match kind {
+        .Numeric | .Temporal => {
+            out.push(.Eq)
+            out.push(.Neq)
+            out.push(.Gt)
+            out.push(.Gte)
+            out.push(.Lt)
+            out.push(.Lte)
+        }
+        .Text | .Bool => {
+            out.push(.Eq)
+            out.push(.Neq)
+        }
+        .Other => ()
+    }
+    out
+}
+
+pub fn op_supported(kind: ColumnKind, op: FilterOp) -> bool {
+    if op == .IsNull || op == .IsNotNull {
+        return true
+    }
+    match kind {
+        .Numeric | .Temporal => true
+        .Text | .Bool => op == .Eq || op == .Neq
+        .Other => false
+    }
+}
+
+pub fn canonical_cell_value(cell: domain.CellValue) -> str {
+    match cell {
+        .Null => ""
+        .Text(s) => s.clone()
+        .Int64(n) => "$n"
+        .Float64(f) => "$f"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Blob(_) => ""
+    }
+}
+
+pub fn cell_filterable(cell: domain.CellValue, data_type: str) -> bool {
+    if cell is .Blob(_) {
+        return false
+    }
+    classify_column(data_type) != .Other
+}
+
+fn quote_ident(name: str, engine: domain.EngineKind) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 4u64)
+    out.push_byte(34u8)
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if engine == .ClickHouse && (b == 34u8 || b == 92u8) {
+            out.push_byte(92u8)
+            out.push_byte(b)
+        } else if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8
+}
+
+struct SqlScan {
+    first_word: str = ""
+    has_semicolon: bool = false
+    semicolon_at: u64 = 0u64
+    multiple_statements: bool = false
+    has_forbidden: bool = false
+    has_limit: bool = false
+    has_top_level_limit: bool = false
+    top_level_limit_at: u64 = 0u64
+    has_top_level_offset: bool = false
+    top_level_offset_at: u64 = 0u64
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == 95u8 || b >= 128u8
+}
+
+priv fn prev_is_word_char(s: str, i: u64) -> bool {
+    if i == 0u64 {
+        return false
+    }
+    is_ascii_word_byte(s.byte(i - 1u64))
+}
+
+priv fn dollar_delim_len(s: str, i: u64) -> u64 {
+    let n: u64 = s.len()
+    if i >= n || s.byte(i) != 36u8 {
+        return 0u64
+    }
+    let j: u64 = i + 1u64
+    if j >= n {
+        return 0u64
+    }
+    if s.byte(j) == 36u8 {
+        return 2u64
+    }
+    if !is_ident_start_byte(s.byte(j)) {
+        return 0u64
+    }
+    j += 1u64
+    while j < n && is_ascii_word_byte(s.byte(j)) {
+        j += 1u64
+    }
+    if j < n && s.byte(j) == 36u8 {
+        return j - i + 1u64
+    }
+    0u64
+}
+
+priv fn bytes_equal_at(s: str, a: u64, b: u64, len: u64) -> bool {
+    if a + len > s.len() || b + len > s.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < len {
+        if s.byte(a + k) != s.byte(b + k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn skip_quoted_sql(sql: str, start: u64, q: u8, backslash: bool, doubled: bool) -> u64 {
+    let n: u64 = sql.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if backslash && c == 92u8 {
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                i = n
+            }
+        } else if c == q {
+            if doubled && i + 1u64 < n && sql.byte(i + 1u64) == q {
+                i += 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn hard_forbidden_word(w: str) -> bool {
+    w == "insert" || w == "update" || w == "delete" || w == "merge" || w == "truncate"
+        || w == "create" || w == "drop" || w == "alter" || w == "grant" || w == "revoke"
+        || w == "call" || w == "copy" || w == "execute" || w == "reset" || w == "show"
+        || w == "describe" || w == "explain" || w == "kill" || w == "optimize"
+        || w == "attach" || w == "detach" || w == "rename" || w == "vacuum"
+        || w == "into" || w == "outfile"
+}
+
+priv fn contextual_keyword(w: str) -> bool {
+    w == "comment" || w == "analyze" || w == "do" || w == "set"
+        || w == "settings" || w == "format"
+}
+
+priv fn context_allows_identifier(prev_word: str, prev_byte: u8) -> bool {
+    if prev_byte != 0u8 {
+        return prev_byte == 40u8 || prev_byte == 44u8 || prev_byte == 91u8
+            || prev_byte == 123u8 || prev_byte == 61u8 || prev_byte == 60u8
+            || prev_byte == 62u8 || prev_byte == 33u8 || prev_byte == 43u8
+            || prev_byte == 45u8 || prev_byte == 42u8 || prev_byte == 47u8
+            || prev_byte == 37u8 || prev_byte == 38u8 || prev_byte == 124u8
+            || prev_byte == 94u8 || prev_byte == 126u8 || prev_byte == 58u8
+            || prev_byte == 63u8 || prev_byte == 35u8 || prev_byte == 64u8
+    }
+    prev_word == "select" || prev_word == "distinct" || prev_word == "all"
+        || prev_word == "from" || prev_word == "where" || prev_word == "and"
+        || prev_word == "or" || prev_word == "not" || prev_word == "on"
+        || prev_word == "by" || prev_word == "group" || prev_word == "order"
+        || prev_word == "having" || prev_word == "limit" || prev_word == "offset"
+        || prev_word == "as" || prev_word == "with" || prev_word == "recursive"
+        || prev_word == "join" || prev_word == "inner" || prev_word == "left"
+        || prev_word == "right" || prev_word == "full" || prev_word == "cross"
+        || prev_word == "outer" || prev_word == "lateral" || prev_word == "using"
+        || prev_word == "case" || prev_word == "when" || prev_word == "then"
+        || prev_word == "else" || prev_word == "is"
+        || prev_word == "in" || prev_word == "like" || prev_word == "ilike"
+        || prev_word == "between" || prev_word == "similar" || prev_word == "to"
+        || prev_word == "union" || prev_word == "intersect" || prev_word == "except"
+        || prev_word == "values" || prev_word == "returning" || prev_word == "partition"
+        || prev_word == "over" || prev_word == "qualify" || prev_word == "window"
+        || prev_word == "prewhere" || prev_word == "final" || prev_word == "sample"
+        || prev_word == "exists" || prev_word == "any" || prev_word == "some"
+        || prev_word == "cast"
+}
+
+priv fn next_significant(sql: str, from: u64, engine: domain.EngineKind) -> (u64, u8) {
+    let n: u64 = sql.len()
+    let i: u64 = from
+    loop {
+        while i < n && is_space_byte(sql.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            return (i, 0u8)
+        }
+        let b: u8 = sql.byte(i)
+        if b == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+            i += 2u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if engine == .ClickHouse && b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if i + 1u64 < n && sql.byte(i) == 47u8 && sql.byte(i + 1u64) == 42u8 {
+                    i += 2u64
+                    depth += 1u64
+                } else if i + 1u64 < n && sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    depth -= 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if engine == .ClickHouse && b == 35u8 {
+            i += 1u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else {
+            return (i, b)
+        }
+    }
+}
+
+priv fn is_limit_value_start(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 36u8 || b == 123u8 || b == 63u8
+        || b == 40u8 || b == 58u8
+}
+
+priv fn scan_sql(sql: str, engine: domain.EngineKind) -> SqlScan {
+    let st: SqlScan = SqlScan {}
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    let paren_depth: u64 = 0u64
+    let prev_word: str = ""
+    let prev_byte: u8 = 0u8
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if is_space_byte(b) {
+            i += 1u64
+        } else if b == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+            i += 2u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if engine == .ClickHouse && b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if i + 1u64 < n && sql.byte(i) == 47u8 && sql.byte(i + 1u64) == 42u8 {
+                    i += 2u64
+                    depth += 1u64
+                } else if i + 1u64 < n && sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    depth -= 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+        } else if engine == .ClickHouse && b == 35u8 {
+            i += 1u64
+            while i < n && sql.byte(i) != 10u8 {
+                i += 1u64
+            }
+        } else if engine == .Postgres && (b == 69u8 || b == 101u8)
+            && i + 1u64 < n && sql.byte(i + 1u64) == 39u8
+            && !prev_is_word_char(sql, i) {
+            i = skip_quoted_sql(sql, i + 2u64, 39u8, true, true)
+            prev_word = ""
+            prev_byte = 39u8
+        } else if engine == .Postgres && (b == 85u8 || b == 117u8)
+            && i + 2u64 < n && sql.byte(i + 1u64) == 38u8
+            && (sql.byte(i + 2u64) == 39u8 || sql.byte(i + 2u64) == 34u8)
+            && !prev_is_word_char(sql, i) {
+            let q: u8 = sql.byte(i + 2u64)
+            i = skip_quoted_sql(sql, i + 3u64, q, true, true)
+            prev_word = ""
+            prev_byte = q
+        } else if b == 36u8 && engine == .Postgres && !prev_is_word_char(sql, i) && dollar_delim_len(sql, i) > 0u64 {
+            let dlen: u64 = dollar_delim_len(sql, i)
+            let open_at: u64 = i
+            i += dlen
+            while i < n {
+                if sql.byte(i) == 36u8 && bytes_equal_at(sql, i, open_at, dlen) {
+                    i += dlen
+                    break
+                }
+                i += 1u64
+            }
+            prev_word = ""
+            prev_byte = 36u8
+        } else if b == 39u8 || b == 34u8 || b == 96u8 {
+            let q: u8 = b
+            let backslash: bool = engine == .ClickHouse
+            i = skip_quoted_sql(sql, i + 1u64, q, backslash, true)
+            prev_word = ""
+            prev_byte = q
+        } else if b == 40u8 {
+            paren_depth += 1u64
+            i += 1u64
+            prev_word = ""
+            prev_byte = b
+        } else if b == 41u8 {
+            if paren_depth > 0u64 {
+                paren_depth -= 1u64
+            }
+            i += 1u64
+            prev_word = ""
+            prev_byte = b
+        } else if b == 59u8 {
+            if !st.has_semicolon {
+                st.has_semicolon = true
+                st.semicolon_at = i
+            }
+            i += 1u64
+            let rest_has_token: bool = false
+            while i < n {
+                let c: u8 = sql.byte(i)
+                if is_space_byte(c) {
+                    i += 1u64
+                } else if c == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+                    i += 2u64
+                    while i < n && sql.byte(i) != 10u8 { i += 1u64 }
+                } else if c == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
+                    i += 2u64
+                    let depth: u64 = 1u64
+                    while i < n && depth > 0u64 {
+                        if i + 1u64 < n && sql.byte(i) == 47u8 && sql.byte(i + 1u64) == 42u8 {
+                            i += 2u64
+                            depth += 1u64
+                        } else if i + 1u64 < n && sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8 {
+                            i += 2u64
+                            depth -= 1u64
+                        } else { i += 1u64 }
+                    }
+                } else if engine == .ClickHouse && c == 35u8 {
+                    i += 1u64
+                    while i < n && sql.byte(i) != 10u8 { i += 1u64 }
+                } else if engine == .ClickHouse && c == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    while i < n && sql.byte(i) != 10u8 { i += 1u64 }
+                } else {
+                    rest_has_token = true
+                    break
+                }
+            }
+            if rest_has_token {
+                st.multiple_statements = true
+            }
+            while i < n { i += 1u64 }
+        } else if is_ascii_word_byte(b) {
+            let start: u64 = i
+            while i < n && is_ascii_word_byte(sql.byte(i)) {
+                i += 1u64
+            }
+            let w: str = lowercase(sql[start..i].clone())
+            let prev_byte_raw: u8 = 0u8
+            let bp: u64 = start
+            while bp > 0u64 {
+                bp -= 1u64
+                let c: u8 = sql.byte(bp)
+                if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                    prev_byte_raw = c
+                    break
+                }
+            }
+            let next_byte_raw: u8 = 0u8
+            let bn: u64 = i
+            while bn < n {
+                let c: u8 = sql.byte(bn)
+                if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                    next_byte_raw = c
+                    break
+                }
+                bn += 1u64
+            }
+            let qualified: bool = prev_byte_raw == 46u8 || next_byte_raw == 46u8
+            if st.first_word.is_empty() {
+                st.first_word = w.clone()
+            }
+            if !qualified {
+                if hard_forbidden_word(w) {
+                    st.has_forbidden = true
+                } else if contextual_keyword(w) && !context_allows_identifier(prev_word, prev_byte) {
+                    st.has_forbidden = true
+                }
+                if w == "limit" {
+                    st.has_limit = true
+                    let (_, next_sig): (u64, u8) = next_significant(sql, i, engine)
+                    if paren_depth == 0u64 && is_limit_value_start(next_sig) && !st.has_top_level_limit {
+                        st.has_top_level_limit = true
+                        st.top_level_limit_at = start
+                    }
+                } else if w == "offset" {
+                    let (_, next_sig): (u64, u8) = next_significant(sql, i, engine)
+                    if paren_depth == 0u64 && is_limit_value_start(next_sig) && !st.has_top_level_offset {
+                        st.has_top_level_offset = true
+                        st.top_level_offset_at = start
+                    }
+                }
+            }
+            prev_word = w
+            prev_byte = 0u8
+        } else if b == 36u8 && i + 1u64 < n && sql.byte(i + 1u64) >= 48u8 && sql.byte(i + 1u64) <= 57u8 {
+            i += 2u64
+            while i < n && sql.byte(i) >= 48u8 && sql.byte(i) <= 57u8 {
+                i += 1u64
+            }
+            prev_word = ""
+            prev_byte = 36u8
+        } else {
+            i += 1u64
+            prev_word = ""
+            prev_byte = b
+        }
+    }
+    st
+}
+
+priv fn wrapper_sql_body(sql: str, engine: domain.EngineKind) -> str {
+    let st: SqlScan = scan_sql(sql, engine)
+    if st.has_semicolon && !st.multiple_statements {
+        return sql[0u64..st.semicolon_at].trim().clone()
+    }
+    sql.trim().clone()
+}
+
+priv fn split_top_level_limit(sql: str, engine: domain.EngineKind) -> (str, str) {
+    let st: SqlScan = scan_sql(sql, engine)
+    if st.has_top_level_limit {
+        let clause_at: u64 = if st.has_top_level_offset && st.top_level_offset_at < st.top_level_limit_at {
+            st.top_level_offset_at
+        } else {
+            st.top_level_limit_at
+        }
+        if clause_at > 0u64 && clause_at < sql.len() {
+            let body: str = sql[0u64..clause_at].trim().clone()
+            let limit_clause: str = sql[clause_at..].trim().clone()
+            return (body, limit_clause)
+        }
+    }
+    (sql.trim().clone(), "")
+}
+
+priv fn is_wrappable_sql_for(sql: str, engine: domain.EngineKind) -> bool {
+    let st: SqlScan = scan_sql(sql, engine)
+    if st.first_word != "select" && st.first_word != "with" && st.first_word != "values" {
+        return false
+    }
+    if st.multiple_statements || st.has_forbidden {
+        return false
+    }
+    true
+}
+
+pub fn is_wrappable_sql(sql: str) -> bool {
+    is_wrappable_sql_for(sql, .Postgres)
+}
+
+pub fn query_has_limit_for(sql: str, engine: domain.EngineKind) -> bool {
+    scan_sql(sql, engine).has_top_level_limit
+}
+
+pub fn query_has_limit(sql: str) -> bool {
+    query_has_limit_for(sql, .Postgres)
+}
+
+fn unique_param_name(base: str, used: [str], ordinal: u64) -> str {
+    let candidate: str = "__bb_${base}_$ordinal"
+    let out: str = candidate
+    let n: u64 = 0u64
+    loop {
+        let hit: bool = for existing in used {
+            if existing == out { break true }
+        } else {
+            false
+        }
+        if !hit {
+            return out
+        }
+        n += 1u64
+        out = "__bb_${base}_${ordinal}_${n}"
+    }
+}
+
+fn clone_bound(bound: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(bound.len())
+    for pair in bound {
+        out.push((pair.0.clone(), pair.1.clone()))
+    }
+    out
+}
+
+fn is_col_token_at(s: str, i: u64) -> bool {
+    if i + 7u64 > s.len() {
+        return false
+    }
+    s.byte(i) == 123u8 && s.byte(i + 1u64) == 123u8 && s.byte(i + 2u64) == 99u8
+        && s.byte(i + 3u64) == 111u8 && s.byte(i + 4u64) == 108u8
+        && s.byte(i + 5u64) == 125u8 && s.byte(i + 6u64) == 125u8
+}
+
+priv fn scan_quoted_body(
+    expression: str,
+    start: u64,
+    q: u8,
+    backslash: bool,
+    doubled: bool,
+    mut out: std.bytes.Bytes,
+) -> Result<u64, ViewError> {
+    let n: u64 = expression.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = expression.byte(i)
+        if c == 0u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if backslash && c == 92u8 {
+            out.push_byte(c)
+            i += 1u64
+            if i >= n {
+                return .Err(.ExpressionUnbalanced)
+            }
+            let escaped: u8 = expression.byte(i)
+            if escaped == 0u8 {
+                return .Err(.ExpressionForbiddenToken)
+            }
+            out.push_byte(escaped)
+            i += 1u64
+        } else if c == q {
+            if doubled && i + 1u64 < n && expression.byte(i + 1u64) == q {
+                out.push_byte(q)
+                out.push_byte(q)
+                i += 2u64
+            } else {
+                out.push_byte(q)
+                return .Ok(i + 1u64)
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    .Err(.ExpressionUnbalanced)
+}
+
+pub fn compile_expression(engine: domain.EngineKind, expression: str, column_ref: str) -> Result<str, ViewError> {
+    if expression.trim().is_empty() {
+        return .Err(.ExpressionEmpty)
+    }
+    if expression.len() > MAX_EXPRESSION_BYTES {
+        return .Err(.ExpressionTooLong)
+    }
+    let n: u64 = expression.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + column_ref.len() + 8u64)
+    let brackets: Vec<u8> = []
+    let token_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = expression.byte(i)
+        if b == 0u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if is_col_token_at(expression, i) {
+            out.push_str(column_ref)
+            token_count += 1u64
+            i += 7u64
+            continue
+        }
+        if engine == .Postgres {
+            if (b == 69u8 || b == 101u8)
+                && i + 1u64 < n && expression.byte(i + 1u64) == 39u8
+                && !prev_is_word_char(expression, i) {
+                out.push_byte(b)
+                out.push_byte(39u8)
+                let next_i: u64 = scan_quoted_body(expression, i + 2u64, 39u8, true, true, mut out)?
+                i = next_i
+                continue
+            }
+            if (b == 85u8 || b == 117u8)
+                && i + 2u64 < n && expression.byte(i + 1u64) == 38u8
+                && (expression.byte(i + 2u64) == 39u8 || expression.byte(i + 2u64) == 34u8)
+                && !prev_is_word_char(expression, i) {
+                let q: u8 = expression.byte(i + 2u64)
+                out.push_byte(b)
+                out.push_byte(38u8)
+                out.push_byte(q)
+                let next_i: u64 = scan_quoted_body(expression, i + 3u64, q, true, true, mut out)?
+                i = next_i
+                continue
+            }
+            if b == 36u8 && !prev_is_word_char(expression, i) {
+                let dlen: u64 = dollar_delim_len(expression, i)
+                if dlen > 0u64 {
+                    let open_at: u64 = i
+                    let k: u64 = 0u64
+                    while k < dlen {
+                        out.push_byte(expression.byte(i + k))
+                        k += 1u64
+                    }
+                    i += dlen
+                    let closed: bool = false
+                    while i < n {
+                        let c: u8 = expression.byte(i)
+                        if c == 0u8 {
+                            return .Err(.ExpressionForbiddenToken)
+                        }
+                        if c == 36u8 && bytes_equal_at(expression, i, open_at, dlen) {
+                            let k: u64 = 0u64
+                            while k < dlen {
+                                out.push_byte(expression.byte(i + k))
+                                k += 1u64
+                            }
+                            i += dlen
+                            closed = true
+                            break
+                        }
+                        out.push_byte(c)
+                        i += 1u64
+                    }
+                    if !closed {
+                        return .Err(.ExpressionUnbalanced)
+                    }
+                    continue
+                }
+            }
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            let q: u8 = b
+            let backslash: bool = engine == .ClickHouse
+            out.push_byte(q)
+            let next_i: u64 = scan_quoted_body(expression, i + 1u64, q, backslash, true, mut out)?
+            i = next_i
+            continue
+        }
+        if b == 45u8 && i + 1u64 < n && expression.byte(i + 1u64) == 45u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if engine == .ClickHouse && b == 35u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if engine == .ClickHouse && b == 47u8 && i + 1u64 < n && expression.byte(i + 1u64) == 47u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if b == 47u8 && i + 1u64 < n && expression.byte(i + 1u64) == 42u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if b == 59u8 {
+            return .Err(.ExpressionForbiddenToken)
+        }
+        if b == 40u8 {
+            brackets.push(41u8)
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            brackets.push(93u8)
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 123u8 {
+            brackets.push(125u8)
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            if brackets.is_empty() {
+                return .Err(.ExpressionUnbalanced)
+            }
+            let expected: u8 = brackets[brackets.len() - 1u64]
+            if b != expected {
+                return .Err(.ExpressionUnbalanced)
+            }
+            let popped: u8 = try { brackets.pop()? } catch {
+                std.NotFound { .. } => return .Err(.ExpressionUnbalanced)
+            }
+            out.push_byte(popped)
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    if !brackets.is_empty() {
+        return .Err(.ExpressionUnbalanced)
+    }
+    if token_count == 0u64 {
+        return .Err(.ExpressionMissingColumn)
+    }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn validate_expression(engine: domain.EngineKind, expression: str) -> Result<(), ViewError> {
+    let _compiled: str = compile_expression(engine, expression, "\"_bb\".\"_c0\"")?
+    .Ok(())
+}
+
+fn validate_view(engine: domain.EngineKind, columns: [domain.ColumnMeta], view: GridView) -> Result<(), ViewError> {
+    if view.filters.len() > MAX_FILTERS {
+        return .Err(.TooManyFilters)
+    }
+    if view.sort.len() > MAX_SORTS {
+        return .Err(.TooManySorts)
+    }
+    if view.expressions.len() > MAX_EXPRESSIONS {
+        return .Err(.TooManyExpressions)
+    }
+    for f in view.filters {
+        if f.column >= columns.len() {
+            return .Err(.ColumnOutOfRange)
+        }
+        let kind: ColumnKind = classify_column(columns[f.column].data_type)
+        if !op_supported(kind, f.op) {
+            return .Err(.UnsupportedOperator)
+        }
+        if f.op.requires_value() {
+            if f.value.len() > MAX_VALUE_BYTES {
+                return .Err(.ValueTooLong)
+            }
+            if kind == .Numeric || kind == .Temporal {
+                if f.value.trim().is_empty() {
+                    return .Err(.InvalidValue)
+                }
+            }
+        }
+    }
+    for s in view.sort {
+        if s.column >= columns.len() {
+            return .Err(.ColumnOutOfRange)
+        }
+    }
+    for e in view.expressions {
+        if e.column >= columns.len() {
+            return .Err(.ColumnOutOfRange)
+        }
+        match validate_expression(engine, e.expression) {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+fn ch_param_type(column: domain.ColumnMeta) -> str {
+    let s: str = lowercase(column.data_type)
+    if s.contains("uint") {
+        return "UInt64"
+    }
+    if s.contains("decimal") {
+        let open: u64 = try { s.find("(")? } catch { std.NotFound { .. } => return "Float64" }
+        let comma: u64 = try { s.find_from(",", open)? } catch { std.NotFound { .. } => return "Float64" }
+        let close: u64 = try { s.find_from(")", comma)? } catch { std.NotFound { .. } => return "Float64" }
+        let scale_raw: str = s[comma + 1u64..close].trim()
+        let scale: u64 = try { std.num.parse_u64(scale_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => return "Float64" }
+        if scale > 255u64 {
+            return "Decimal256(0)"
+        }
+        return "Decimal128($scale)"
+    }
+    if s.contains("float") || s.contains("double") || s.contains("real") {
+        return "Float64"
+    }
+    if s.contains("datetime64") {
+        return "DateTime64(3)"
+    }
+    if s.contains("datetime") || s.contains("timestamp") {
+        return "DateTime"
+    }
+    if s.contains("date32") {
+        return "Date32"
+    }
+    if s.contains("date") {
+        return "Date"
+    }
+    if s.contains("bool") {
+        return "Bool"
+    }
+    if s.contains("int") {
+        return "Int64"
+    }
+    "String"
+}
+
+fn ch_placeholder(name: str, ty: str) -> str {
+    "{$name:$ty}"
+}
+
+fn pg_filter_rhs(op: FilterOp, col_ref: str, placeholder: str) -> str {
+    match op {
+        .Eq => "$col_ref = $placeholder"
+        .Neq => "($col_ref IS NULL OR $col_ref <> $placeholder)"
+        .Gt => "$col_ref > $placeholder"
+        .Gte => "$col_ref >= $placeholder"
+        .Lt => "$col_ref < $placeholder"
+        .Lte => "$col_ref <= $placeholder"
+        .IsNull => "$col_ref IS NULL"
+        .IsNotNull => "$col_ref IS NOT NULL"
+    }
+}
+
+pub fn prepare_query(
+    engine: domain.EngineKind,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+    columns: [domain.ColumnMeta],
+    view: GridView,
+) -> Result<PreparedView, ViewError> {
+    if compiled.sql.trim().is_empty() {
+        return .Err(.EmptyQuery)
+    }
+    if bound.len() != compiled.ordered_params.len() {
+        return .Err(.ParamMismatch)
+    }
+    if view.is_empty() {
+        return .Ok(PreparedView {
+            compiled: compiled.clone()
+            bound: clone_bound(bound)
+            limit_warning: false
+        })
+    }
+    match validate_view(engine, columns, view) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    if !is_wrappable_sql_for(compiled.sql, engine) {
+        return .Err(.UnsupportedQuery)
+    }
+
+    let cleaned_sql: str = wrapper_sql_body(compiled.sql, engine)
+    let (inner_sql, limit_clause): (str, str) = split_top_level_limit(cleaned_sql, engine)
+    let out_sql: str = "SELECT "
+    let col_count: u64 = columns.len()
+    for ci in 0u64..col_count {
+        if ci > 0u64 { out_sql.push(", ") }
+        out_sql.push("\"_bb\".\"_c$ci\" AS ")
+        let name: str = if columns[ci].name.is_empty() { "column_${ci + 1u64}" } else { columns[ci].name.clone() }
+        out_sql.push(quote_ident(name, engine))
+    }
+    out_sql.push(" FROM (")
+    out_sql.push(inner_sql)
+    out_sql.push("\n) AS \"_bb\"(")
+    for ci in 0u64..col_count {
+        if ci > 0u64 { out_sql.push(", ") }
+        out_sql.push("\"_c$ci\"")
+    }
+    out_sql.push(")")
+
+    let used: Vec<str> = compiled.ordered_params.clone()
+    let next_bound: Vec<(str, str)> = clone_bound(bound)
+    let next_ordered: Vec<str> = compiled.ordered_params.clone()
+
+    let where_sql: str = ""
+    match engine {
+        .Postgres => {
+            for fi in 0u64..view.filters.len() {
+                let f: FilterSpec = view.filters[fi]
+                let col_ref: str = "\"_bb\".\"_c${f.column}\""
+                let rhs: str = if f.op.requires_value() {
+                    let pname: str = unique_param_name("f", used.view_of(), fi)
+                    used.push(pname.clone())
+                    next_ordered.push(pname.clone())
+                    let placeholder: str = ""
+                    placeholder.push("$")
+                    std.text.push_u64(mut placeholder, next_ordered.len())
+                    next_bound.push((pname, f.value.clone()))
+                    pg_filter_rhs(f.op, col_ref, placeholder)
+                } else {
+                    pg_filter_rhs(f.op, col_ref, "")
+                }
+                if fi == 0u64 { where_sql = rhs } else { where_sql = "$where_sql AND $rhs" }
+            }
+        }
+        .ClickHouse => {
+            for fi in 0u64..view.filters.len() {
+                let f: FilterSpec = view.filters[fi]
+                let col_ref: str = "\"_bb\".\"_c${f.column}\""
+                let rhs: str = if f.op.requires_value() {
+                    let pname: str = unique_param_name("f", used.view_of(), fi)
+                    used.push(pname.clone())
+                    next_ordered.push(pname.clone())
+                    let ty: str = ch_param_type(columns[f.column])
+                    let placeholder: str = ch_placeholder(pname, ty)
+                    next_bound.push((pname, f.value.clone()))
+                    pg_filter_rhs(f.op, col_ref, placeholder)
+                } else {
+                    pg_filter_rhs(f.op, col_ref, "")
+                }
+                if fi == 0u64 { where_sql = rhs } else { where_sql = "$where_sql AND $rhs" }
+            }
+        }
+    }
+    for ei in 0u64..view.expressions.len() {
+        let e: ExpressionFilter = view.expressions[ei]
+        let col_ref: str = "\"_bb\".\"_c${e.column}\""
+        let compiled_expr: str = compile_expression(engine, e.expression, col_ref)?
+        let predicate: str = "($compiled_expr)"
+        if where_sql.is_empty() {
+            where_sql = predicate
+        } else {
+            where_sql = "$where_sql AND $predicate"
+        }
+    }
+    if !where_sql.is_empty() {
+        out_sql.push(" WHERE ")
+        out_sql.push(where_sql)
+    }
+
+    if !view.sort.is_empty() {
+        out_sql.push(" ORDER BY ")
+        for si in 0u64..view.sort.len() {
+            if si > 0u64 { out_sql.push(", ") }
+            let s: SortSpec = view.sort[si]
+            out_sql.push("\"_bb\".\"_c${s.column}\" ")
+            match s.direction {
+                .Asc => out_sql.push("ASC NULLS LAST")
+                .Desc => out_sql.push("DESC NULLS LAST")
+            }
+        }
+    }
+    if !limit_clause.is_empty() {
+        out_sql.push(" ")
+        out_sql.push(limit_clause)
+    }
+
+    let wrap: domain.CompiledSql = domain.CompiledSql {
+        sql: out_sql
+        ordered_params: move next_ordered
+    }
+    .Ok(PreparedView {
+        compiled: move wrap
+        bound: move next_bound
+        limit_warning: query_has_limit_for(compiled.sql, engine)
+    })
+}

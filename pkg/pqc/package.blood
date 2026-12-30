@@ -16,6 +16,8 @@ Package {
         }
         linux: Link {
             c_sources: ["c/pqc_shim.c"]
+            c_flags: ["-I/usr/local/include"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
             libs: ["ssl", "crypto"]
         }
     }

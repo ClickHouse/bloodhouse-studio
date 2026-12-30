@@ -77,6 +77,7 @@ priv fn push_cell_json(mut out: std.bytes.Bytes, cell: domain.CellValue) {
         .Int64(n) => out.push_str(std.json.encode(n))
         .Float64(f) => out.push_str(std.json.encode(f))
         .Bool(b) => out.push_str(std.json.encode(b))
+        .Blob(b) => out.push_str(std.json.encode("${b.preview} [… ${b.byte_len} bytes]"))
     }
 }
 
@@ -117,7 +118,7 @@ priv fn initial_capacity(row_count: u64, col_count: u64) -> u64 {
     rows_est * (cols_est * 24u64 + 8u64) + 4u64
 }
 
-pub fn rows_json(res: domain.QueryResult, filter: str) -> str {
+pub fn rows_json_capped(res: domain.QueryResult, filter: str, max_rows: u64) -> str {
     if res.rows.is_empty() {
         return "[]"
     }
@@ -129,10 +130,11 @@ pub fn rows_json(res: domain.QueryResult, filter: str) -> str {
         []
     }
 
-    let emit_count: u64 = if has_filter { indices.len() } else { res.rows.len() }
-    if emit_count == 0u64 {
+    let total_emit: u64 = if has_filter { indices.len() } else { res.rows.len() }
+    if total_emit == 0u64 {
         return "[]"
     }
+    let emit_count: u64 = if max_rows > 0u64 && total_emit > max_rows { max_rows } else { total_emit }
 
     let max_cols: u64 = res.columns.len()
     for pos in 0u64..emit_count {
@@ -155,4 +157,8 @@ pub fn rows_json(res: domain.QueryResult, filter: str) -> str {
     }
     out.push_str("\n]")
     out.into_str_lossy()
+}
+
+pub fn rows_json(res: domain.QueryResult, filter: str) -> str {
+    rows_json_capped(res, filter, 0u64)
 }

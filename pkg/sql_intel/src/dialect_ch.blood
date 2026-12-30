@@ -1,0 +1,131 @@
+namespace sql_intel
+
+// Curated ClickHouse vocabulary for the first completion slice. Engine-provided
+// functions/types/settings in CatalogSnapshot take precedence when present, so
+// this list can shrink as server introspection grows.
+
+pub fn clickhouse_keywords() -> Vec<str> {
+    [
+        "SELECT", "FROM", "WHERE", "PREWHERE", "GROUP", "BY", "ORDER", "HAVING",
+        "LIMIT", "OFFSET", "AS", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+        "OUTER", "ON", "USING", "FINAL", "SAMPLE", "ARRAY", "WITH", "UNION", "ALL",
+        "DISTINCT", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "IS",
+        "NULL", "CASE", "WHEN", "THEN", "ELSE", "END", "ASC", "DESC", "NULLS",
+        "FIRST", "LAST", "FORMAT", "SETTINGS", "INTO", "VALUES", "INSERT", "CREATE",
+        "TABLE", "DATABASE", "VIEW", "MATERIALIZED", "DICTIONARY", "IF", "EXISTS",
+        "DROP", "ALTER", "DELETE", "UPDATE", "OPTIMIZE", "SHOW", "DESCRIBE",
+        "EXPLAIN", "SYSTEM", "KILL", "GRANT", "REVOKE", "CAST", "INTERVAL", "OVER",
+        "PARTITION", "TTL", "ENGINE", "PRIMARY", "KEY", "DEFAULT", "ALIAS", "CODEC",
+        "COMMENT", "WINDOW", "QUALIFY", "TOP", "TIES", "DETACH", "ATTACH", "RENAME",
+        "EXCHANGE", "TRUNCATE", "REPLACE", "TEMPORARY", "GLOBAL", "ANY", "SEMI",
+        "ANTI", "ASOF", "PASTE", "WATCH", "LIVE", "VIEW", "QUERY", "GRANULARITY",
+        "FUNCTION", "USER", "ROLE", "POLICY", "QUOTA", "PROFILE", "ROW", "ROWS",
+        "CURRENT", "PRECEDING", "FOLLOWING", "UNBOUNDED", "RANGE", "GROUPS",
+    ]
+}
+
+pub fn clickhouse_types() -> Vec<str> {
+    [
+        "Int8", "Int16", "Int32", "Int64", "Int128", "Int256",
+        "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "UInt256",
+        "Float32", "Float64", "BFloat16", "Bool", "Decimal", "Decimal32",
+        "Decimal64", "Decimal128", "Decimal256", "String", "FixedString", "UUID",
+        "Date", "Date32", "DateTime", "DateTime64", "Enum8", "Enum16",
+        "LowCardinality", "Nullable", "Array", "Tuple", "Map", "Nested",
+        "AggregateFunction", "SimpleAggregateFunction", "IPv4", "IPv6", "JSON",
+        "Variant", "Dynamic", "Nothing", "Point", "Ring", "Polygon",
+    ]
+}
+
+pub fn clickhouse_functions() -> Vec<CatalogFunction> {
+    [
+        CatalogFunction { name: "count", detail: "Aggregate function" },
+        CatalogFunction { name: "countIf", detail: "Aggregate function" },
+        CatalogFunction { name: "countDistinct", detail: "Aggregate function" },
+        CatalogFunction { name: "sum", detail: "Aggregate function" },
+        CatalogFunction { name: "sumIf", detail: "Aggregate function" },
+        CatalogFunction { name: "avg", detail: "Aggregate function" },
+        CatalogFunction { name: "avgIf", detail: "Aggregate function" },
+        CatalogFunction { name: "min", detail: "Aggregate function" },
+        CatalogFunction { name: "max", detail: "Aggregate function" },
+        CatalogFunction { name: "any", detail: "Aggregate function" },
+        CatalogFunction { name: "anyLast", detail: "Aggregate function" },
+        CatalogFunction { name: "uniq", detail: "Aggregate function" },
+        CatalogFunction { name: "uniqExact", detail: "Aggregate function" },
+        CatalogFunction { name: "uniqIf", detail: "Aggregate function" },
+        CatalogFunction { name: "argMin", detail: "Aggregate function" },
+        CatalogFunction { name: "argMax", detail: "Aggregate function" },
+        CatalogFunction { name: "groupArray", detail: "Aggregate function" },
+        CatalogFunction { name: "groupUniqArray", detail: "Aggregate function" },
+        CatalogFunction { name: "quantile", detail: "Aggregate function" },
+        CatalogFunction { name: "quantileExact", detail: "Aggregate function" },
+        CatalogFunction { name: "median", detail: "Aggregate function" },
+        CatalogFunction { name: "stddevPop", detail: "Aggregate function" },
+        CatalogFunction { name: "varPop", detail: "Aggregate function" },
+        CatalogFunction { name: "toDate", detail: "Function" },
+        CatalogFunction { name: "toDateTime", detail: "Function" },
+        CatalogFunction { name: "toDateTime64", detail: "Function" },
+        CatalogFunction { name: "toStartOfDay", detail: "Function" },
+        CatalogFunction { name: "toStartOfHour", detail: "Function" },
+        CatalogFunction { name: "toStartOfInterval", detail: "Function" },
+        CatalogFunction { name: "now", detail: "Function" },
+        CatalogFunction { name: "now64", detail: "Function" },
+        CatalogFunction { name: "today", detail: "Function" },
+        CatalogFunction { name: "dateDiff", detail: "Function" },
+        CatalogFunction { name: "dateAdd", detail: "Function" },
+        CatalogFunction { name: "dateSub", detail: "Function" },
+        CatalogFunction { name: "formatDateTime", detail: "Function" },
+        CatalogFunction { name: "toUnixTimestamp", detail: "Function" },
+        CatalogFunction { name: "fromUnixTimestamp", detail: "Function" },
+        CatalogFunction { name: "parseDateTimeBestEffort", detail: "Function" },
+        CatalogFunction { name: "toString", detail: "Function" },
+        CatalogFunction { name: "toInt64", detail: "Function" },
+        CatalogFunction { name: "toUInt64", detail: "Function" },
+        CatalogFunction { name: "toFloat64", detail: "Function" },
+        CatalogFunction { name: "toDecimal64", detail: "Function" },
+        CatalogFunction { name: "toUUID", detail: "Function" },
+        CatalogFunction { name: "generateUUIDv4", detail: "Function" },
+        CatalogFunction { name: "if", detail: "Conditional function" },
+        CatalogFunction { name: "ifNull", detail: "Conditional function" },
+        CatalogFunction { name: "nullIf", detail: "Conditional function" },
+        CatalogFunction { name: "coalesce", detail: "Conditional function" },
+        CatalogFunction { name: "multiIf", detail: "Conditional function" },
+        CatalogFunction { name: "isNull", detail: "Function" },
+        CatalogFunction { name: "isNotNull", detail: "Function" },
+        CatalogFunction { name: "length", detail: "Function" },
+        CatalogFunction { name: "lower", detail: "Function" },
+        CatalogFunction { name: "upper", detail: "Function" },
+        CatalogFunction { name: "substring", detail: "Function" },
+        CatalogFunction { name: "concat", detail: "Function" },
+        CatalogFunction { name: "splitByChar", detail: "Function" },
+        CatalogFunction { name: "replaceAll", detail: "Function" },
+        CatalogFunction { name: "arrayJoin", detail: "Function" },
+        CatalogFunction { name: "has", detail: "Function" },
+        CatalogFunction { name: "map", detail: "Function" },
+        CatalogFunction { name: "tuple", detail: "Function" },
+        CatalogFunction { name: "JSONExtractString", detail: "JSON function" },
+        CatalogFunction { name: "JSONExtractInt", detail: "JSON function" },
+        CatalogFunction { name: "JSONExtractFloat", detail: "JSON function" },
+        CatalogFunction { name: "JSONHas", detail: "JSON function" },
+        CatalogFunction { name: "round", detail: "Math function" },
+        CatalogFunction { name: "floor", detail: "Math function" },
+        CatalogFunction { name: "ceil", detail: "Math function" },
+        CatalogFunction { name: "abs", detail: "Math function" },
+        CatalogFunction { name: "greatest", detail: "Math function" },
+        CatalogFunction { name: "least", detail: "Math function" },
+        CatalogFunction { name: "formatReadableSize", detail: "Function" },
+        CatalogFunction { name: "cityHash64", detail: "Hash function" },
+        CatalogFunction { name: "sipHash64", detail: "Hash function" },
+        CatalogFunction { name: "MD5", detail: "Hash function" },
+        CatalogFunction { name: "SHA256", detail: "Hash function" },
+        CatalogFunction { name: "rand", detail: "Function" },
+    ]
+}
+
+pub fn clickhouse_settings() -> Vec<str> {
+    [
+        "max_threads", "max_execution_time", "max_memory_usage", "max_rows_to_read",
+        "join_use_nulls", "optimize_read_in_order", "use_uncompressed_cache",
+        "allow_experimental_analyzer", "readonly", "final",
+    ]
+}

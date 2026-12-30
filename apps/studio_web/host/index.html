@@ -94,18 +94,103 @@
     .edit-box .sql-colors { left: 40px; padding-left: 4px; }
     .edit-box textarea { color: transparent; caret-color: white; }
     .edit-box textarea::selection { color: transparent; background: #739cfc66; }
-    #result-json {
+    #result-json, .edit-box .json-colors {
       background: #20201d; color: #ecece7; padding: 12px 16px;
       font: 13px/1.6 var(--font-mono); white-space: pre-wrap;
-      overflow-wrap: anywhere; scrollbar-width: thin; color-scheme: dark;
+      overflow-wrap: anywhere; scrollbar-width: thin; color-scheme: dark; scrollbar-gutter: stable;
     }
+    .edit-box .json-colors { color: #bcbcb3; scrollbar-color: transparent transparent; }
+    .json-colors + #result-json { background: transparent; color: transparent; }
     #result-json::selection { color: white; background: #395782; }
+    .json-colors .key { color: #91c4fa; }
+    .json-colors .string { color: #98e3ac; }
+    .json-colors .number { color: #f5ad65; }
+    .json-colors .boolean { color: #c4b5fd; }
+    .json-colors .null { color: #fb91a5; }
+    @media (forced-colors: active) {
+      .edit-box .json-colors { display: none; }
+      .json-colors + #result-json { color: CanvasText; background: Canvas; }
+    }
     .sql-colors .keyword { color: #87b4ec; }
     .sql-colors .string { color: #86efac; }
     .sql-colors .number, .sql-colors .function { color: #f5ad65; }
     .sql-colors .comment { color: #a4a49a; }
     .sql-colors .parameter { color: #fb7185; }
     .sql-colors .type { color: #c4b5fd; }
+    .completion-popup {
+      position: fixed;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-sizing: border-box;
+      padding: 4px;
+      background: #1b1b19;
+      border: 1px solid var(--border-strong);
+      border-radius: 7px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      color: var(--text);
+      font: 12px/18px var(--font-mono);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .completion-popup[hidden] { display: none; }
+    .completion-list {
+      overflow-y: auto;
+      overflow-x: hidden;
+      scrollbar-width: thin;
+      scrollbar-color: #45453f transparent;
+      min-height: 0;
+    }
+    .completion-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 24px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .completion-item[aria-selected="true"] { background: #30321f; }
+    .completion-item:hover { background: #262622; }
+    .completion-item[aria-selected="true"]:hover { background: #30321f; }
+    .completion-kind {
+      width: 46px;
+      flex: 0 0 46px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-dim);
+      font: 600 9px/18px var(--font-sans);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .completion-kind[data-kind="column"] { color: #91c4fa; }
+    .completion-kind[data-kind="table"] { color: var(--yellow); }
+    .completion-kind[data-kind="alias"] { color: #c4b5fd; }
+    .completion-kind[data-kind="function"] { color: #f5ad65; }
+    .completion-kind[data-kind="keyword"] { color: #87b4ec; }
+    .completion-kind[data-kind="database"] { color: #98e3ac; }
+    .completion-kind[data-kind="type"] { color: #c4b5fd; }
+    .completion-kind[data-kind="setting"] { color: #fb91a5; }
+    .completion-label {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .completion-detail {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: right;
+      color: var(--text-dim);
+      font-size: 11px;
+    }
     #connection-opener {
       position: fixed;
       right: 1rem;
@@ -573,6 +658,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="./host.js?v=studio-json-results"></script>
+  <script type="module" src="./host.js?v=studio-autocomplete"></script>
 </body>
 </html>

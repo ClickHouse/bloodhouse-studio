@@ -1,0 +1,445 @@
+namespace sql_intel
+
+// Stateless, transport-agnostic completion engine. The scanner/analyzer fills
+// SqlContext; this file turns that context plus a CatalogSnapshot into an
+// LSP-shaped CompletionList. It knows nothing about pixels, DOM, or WASM.
+
+pub fn completion_trigger_characters() -> Vec<str> {
+    ["."]
+}
+
+pub fn completion_capabilities() -> CompletionCapabilities {
+    CompletionCapabilities {
+        trigger_characters: completion_trigger_characters()
+        resolve_support: false
+        insert_replace_support: true
+    }
+}
+
+pub fn completion_kind_label(kind: CompletionKind) -> str {
+    match kind {
+        .Keyword => "keyword"
+        .Function => "function"
+        .Table => "table"
+        .Column => "column"
+        .Database => "database"
+        .Type => "type"
+        .Alias => "alias"
+        .Setting => "setting"
+    }
+}
+
+pub fn analyze(sql: str, offset: u64, dialect: Dialect) -> Option<SqlContext> {
+    match dialect {
+        .ClickHouse => analyze_clickhouse(sql, offset)
+        .Postgres => .None
+    }
+}
+
+pub fn complete(catalog: CatalogSnapshot, request: CompletionRequest) -> CompletionList {
+    match analyze(request.document.text, request.offset, request.dialect) {
+        .Some(ctx) => complete_from_context(catalog, request, ctx)
+        .None => CompletionList { is_incomplete: false, items: [] }
+    }
+}
+
+pub fn complete_from_context(
+    catalog: CatalogSnapshot,
+    request: CompletionRequest,
+    context: SqlContext,
+) -> CompletionList {
+    let _ = request
+    let items: Vec<CompletionItem> = []
+    let seen: Vec<str> = []
+    let prefix: str = context.prefix.clone()
+    let start: u64 = context.replacement_start
+    let end: u64 = context.replacement_end
+
+    if !context.qualifier.is_empty() {
+        emit_qualified(mut items, mut seen, catalog, context, prefix, start, end)
+    } else {
+        match context.expected {
+            .Relation => {
+                emit_databases(mut items, mut seen, catalog, prefix, start, end)
+                emit_tables_in_database(mut items, mut seen, catalog, "", prefix, start, end)
+            }
+            .Database => emit_databases(mut items, mut seen, catalog, prefix, start, end),
+            .Function => emit_functions(mut items, mut seen, catalog, prefix, start, end),
+            .Type => emit_types(mut items, mut seen, catalog, prefix, start, end),
+            .Setting => emit_settings(mut items, mut seen, catalog, prefix, start, end),
+            .Keyword => emit_keywords(mut items, mut seen, prefix, start, end),
+            .Expression => {
+                emit_relation_columns(mut items, mut seen, catalog, context.relations, prefix, start, end)
+                emit_relations_aliases(mut items, mut seen, context.relations, prefix, start, end)
+                emit_functions(mut items, mut seen, catalog, prefix, start, end)
+                emit_keywords(mut items, mut seen, prefix, start, end)
+            }
+        }
+    }
+
+    items.sort_by { a, b => std.Ord.cmp(a.sort_text, b.sort_text) }
+    CompletionList { is_incomplete: false, items }
+}
+
+priv fn kind_priority(kind: CompletionKind) -> u32 {
+    match kind {
+        .Column => 0u32
+        .Alias => 1u32
+        .Function => 2u32
+        .Keyword => 3u32
+        .Table => 4u32
+        .Database => 5u32
+        .Type => 6u32
+        .Setting => 7u32
+    }
+}
+
+priv fn kind_key(kind: CompletionKind) -> str {
+    completion_kind_label(kind)
+}
+
+priv fn push_item(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    label: str,
+    kind: CompletionKind,
+    detail: str,
+    new_text: str,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    let tier: u32 = match_tier(label, prefix)
+    if tier > 2u32 {
+        return
+    }
+    let lower: str = to_ascii_lower(label)
+    let dedupe: str = "${kind_key(kind)}:${lower}"
+    for k in seen {
+        if k == dedupe {
+            return
+        }
+    }
+    seen.push(dedupe.clone())
+    let prio: u32 = kind_priority(kind)
+    let sort_text: str = "${tier}${prio}${lower}"
+    items.push(CompletionItem {
+        label: label.clone()
+        kind
+        detail: detail.clone()
+        documentation: ""
+        filter_text: label.clone()
+        sort_text: sort_text.clone()
+        text_edit: TextEdit { start, end, new_text: new_text.clone() }
+    })
+}
+
+priv fn find_table(catalog: CatalogSnapshot, database: str, table: str) -> Option<CatalogTable> {
+    // Prefer the catalog's default database when a query omits a qualifier and
+    // the same table name exists in several databases.
+    if database.is_empty() && !catalog.default_database.is_empty() {
+        for t in catalog.tables {
+            if eq_ignore_ascii_case(t.name, table) && eq_ignore_ascii_case(t.database, catalog.default_database) {
+                return .Some(t.clone())
+            }
+        }
+    }
+    for t in catalog.tables {
+        if eq_ignore_ascii_case(t.name, table) &&
+            (database.is_empty() || eq_ignore_ascii_case(t.database, database)) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn emit_columns_of_table(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    tbl: CatalogTable,
+    owner_alias: str,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    for col in tbl.columns {
+        let detail: str = if owner_alias.is_empty() {
+            if col.data_type.is_empty() { "Column" } else { col.data_type.clone() }
+        } else {
+            if col.data_type.is_empty() {
+                "${owner_alias}"
+            } else {
+                "${owner_alias} · ${col.data_type}"
+            }
+        }
+        push_item(
+            mut items,
+            mut seen,
+            col.name,
+            .Column,
+            detail,
+            quote_identifier(col.name),
+            prefix,
+            start,
+            end,
+        )
+    }
+}
+
+priv fn emit_table_columns_for(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    rel: RelationBinding,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    if find_table(catalog, rel.database, rel.table) is .Some(tbl) {
+        emit_columns_of_table(mut items, mut seen, tbl, rel.alias, prefix, start, end)
+    }
+}
+
+priv fn emit_relation_columns(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    relations: Vec<RelationBinding>,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    for rel in relations {
+        emit_table_columns_for(mut items, mut seen, catalog, rel, prefix, start, end)
+    }
+}
+
+priv fn emit_relations_aliases(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    relations: Vec<RelationBinding>,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    for rel in relations {
+        let detail: str = if rel.database.is_empty() {
+            rel.table.clone()
+        } else {
+            "${rel.database}.${rel.table}"
+        }
+        push_item(
+            mut items,
+            mut seen,
+            rel.alias,
+            .Alias,
+            detail,
+            quote_identifier(rel.alias),
+            prefix,
+            start,
+            end,
+        )
+    }
+}
+
+priv fn emit_tables_in_database(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    database: str,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    for tbl in catalog.tables {
+        if !database.is_empty() && !eq_ignore_ascii_case(tbl.database, database) {
+            continue
+        }
+        let detail: str = if tbl.database.is_empty() { "Table" } else { tbl.database.clone() }
+        push_item(
+            mut items,
+            mut seen,
+            tbl.name,
+            .Table,
+            detail,
+            quote_identifier(tbl.name),
+            prefix,
+            start,
+            end,
+        )
+    }
+}
+
+priv fn emit_databases(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    if !catalog.default_database.is_empty() {
+        push_item(
+            mut items,
+            mut seen,
+            catalog.default_database,
+            .Database,
+            "Database",
+            quote_identifier(catalog.default_database),
+            prefix,
+            start,
+            end,
+        )
+    }
+    for tbl in catalog.tables {
+        if tbl.database.is_empty() {
+            continue
+        }
+        push_item(
+            mut items,
+            mut seen,
+            tbl.database,
+            .Database,
+            "Database",
+            quote_identifier(tbl.database),
+            prefix,
+            start,
+            end,
+        )
+    }
+}
+
+priv fn emit_functions(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    if !catalog.functions.is_empty() {
+        for f in catalog.functions {
+            let detail: str = if f.detail.is_empty() { "Function" } else { f.detail.clone() }
+            push_item(mut items, mut seen, f.name, .Function, detail, f.name, prefix, start, end)
+        }
+        return
+    }
+    for f in clickhouse_functions() {
+        let detail: str = if f.detail.is_empty() { "Function" } else { f.detail.clone() }
+        push_item(mut items, mut seen, f.name, .Function, detail, f.name, prefix, start, end)
+    }
+}
+
+priv fn emit_types(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    if !catalog.types.is_empty() {
+        for t in catalog.types {
+            push_item(mut items, mut seen, t, .Type, "Type", t, prefix, start, end)
+        }
+        return
+    }
+    for t in clickhouse_types() {
+        push_item(mut items, mut seen, t, .Type, "Type", t, prefix, start, end)
+    }
+}
+
+priv fn emit_settings(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    if !catalog.settings.is_empty() {
+        for s in catalog.settings {
+            push_item(mut items, mut seen, s, .Setting, "Setting", s, prefix, start, end)
+        }
+        return
+    }
+    for s in clickhouse_settings() {
+        push_item(mut items, mut seen, s, .Setting, "Setting", s, prefix, start, end)
+    }
+}
+
+priv fn emit_keywords(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    for k in clickhouse_keywords() {
+        push_item(mut items, mut seen, k, .Keyword, "Keyword", k, prefix, start, end)
+    }
+}
+
+priv fn emit_qualified(
+    mut items: Vec<CompletionItem>,
+    mut seen: Vec<str>,
+    catalog: CatalogSnapshot,
+    context: SqlContext,
+    prefix: str,
+    start: u64,
+    end: u64,
+) {
+    let qlen: u64 = context.qualifier.len()
+    if qlen == 0u64 {
+        return
+    }
+    if qlen == 1u64 {
+        let q0: str = context.qualifier[0].clone()
+        // alias.column and table.column
+        for rel in context.relations {
+            if eq_ignore_ascii_case(rel.alias, q0) {
+                emit_table_columns_for(mut items, mut seen, catalog, rel, prefix, start, end)
+                return
+            }
+        }
+        // database.table
+        let has_db: bool = catalog.default_database.len() > 0u64 && eq_ignore_ascii_case(catalog.default_database, q0)
+        if !has_db {
+            for tbl in catalog.tables {
+                if eq_ignore_ascii_case(tbl.database, q0) {
+                    has_db = true
+                    break
+                }
+            }
+        }
+        if has_db {
+            emit_tables_in_database(mut items, mut seen, catalog, q0, prefix, start, end)
+            return
+        }
+        // Unqualified table alias used without FROM, or table.column.
+        emit_table_columns_for(
+            mut items,
+            mut seen,
+            catalog,
+            RelationBinding { database: "", table: q0.clone(), alias: q0.clone() },
+            prefix,
+            start,
+            end,
+        )
+        return
+    }
+    // database.table.column
+    emit_table_columns_for(
+        mut items,
+        mut seen,
+        catalog,
+        RelationBinding {
+            database: context.qualifier[qlen - 2u64].clone()
+            table: context.qualifier[qlen - 1u64].clone()
+            alias: ""
+        },
+        prefix,
+        start,
+        end,
+    )
+}

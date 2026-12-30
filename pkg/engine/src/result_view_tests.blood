@@ -1,0 +1,36 @@
+namespace engine
+
+test "ConnectionRouter.execute_view applies parameterized filter and sort wrapper through the shared engine path" {
+    let store: MemoryStore = MemoryStore.new(.Postgres)
+    defer MemoryStore.release(move store)
+    let handle: MemoryStore = store.share()
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, name FROM users WHERE age > $1"
+        ordered_params: ["min_age"]
+    }
+    let bound: Vec<(str, str)> = [("min_age", "18")]
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "bigint", nullable: false }
+        domain.ColumnMeta { name: "name", data_type: "text", nullable: true }
+    ]
+    let view: result_view.GridView = result_view.GridView {
+        sort: [result_view.SortSpec { column: 1u64, direction: .Desc }]
+        filters: [result_view.FilterSpec { column: 0u64, op: .Gte, value: "10" }]
+    }
+    provide { QueryEngine.Memory(move handle) } {
+        provide { ConnectionRouter.FromQueryEngine("view-test", .Postgres) } {
+            let pin: ConnectionPin = ConnectionRouter.acquire_pin()?
+            defer ConnectionRouter.release_pin(move pin)
+            let _res: domain.QueryResult = ConnectionRouter.execute_view(pin, compiled, bound.view_of(), cols.view_of(), view)?
+        }
+    }
+    let execs: Vec<ExecutedRecord> = store.executions()
+    assert execs.len() == 1u64
+    let sql: str = execs[0].sql
+    assert sql.contains("FROM (SELECT id, name FROM users WHERE age > $1")
+    assert sql.contains("WHERE \"_bb\".\"_c0\" >= $2")
+    assert sql.contains("ORDER BY \"_bb\".\"_c1\" DESC NULLS LAST")
+    assert execs[0].bound.len() == 2u64
+    assert execs[0].bound[0] == ("min_age", "18")
+    assert execs[0].bound[1].1 == "10"
+}

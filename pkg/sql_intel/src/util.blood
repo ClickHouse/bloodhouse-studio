@@ -1,0 +1,139 @@
+namespace sql_intel
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compare_ignore_ascii_case(a: str, b: str) -> i64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca: u8 = ascii_lower_byte(a.byte(i))
+        let cb: u8 = ascii_lower_byte(b.byte(i))
+        if ca < cb {
+            return -1i64
+        }
+        if ca > cb {
+            return 1i64
+        }
+    }
+    if a.len() < b.len() {
+        return -1i64
+    }
+    if a.len() > b.len() {
+        return 1i64
+    }
+    0i64
+}
+
+// Returns 0 for an exact (case-insensitive) match, 1 for a prefix match,
+// 2 for an ordered subsequence match, and 3 for no match.
+priv fn match_tier(label: str, prefix: str) -> u32 {
+    if prefix.is_empty() {
+        return 0u32
+    }
+    if label.len() == prefix.len() && eq_ignore_ascii_case(label, prefix) {
+        return 0u32
+    }
+    if starts_with_ignore_ascii_case(label, prefix) {
+        return 1u32
+    }
+    if prefix.len() < 2u64 {
+        return 3u32
+    }
+    let pi: u64 = 0u64
+    for li in 0u64..label.len() {
+        if pi < prefix.len() && ascii_lower_byte(label.byte(li)) == ascii_lower_byte(prefix.byte(pi)) {
+            pi += 1u64
+        }
+    }
+    if pi == prefix.len() {
+        2u32
+    } else {
+        3u32
+    }
+}
+
+priv fn is_identifier_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') ||
+        (b >= 'A' && b <= 'Z') ||
+        (b >= '0' && b <= '9') ||
+        b == '_' ||
+        b >= 0x80u8
+}
+
+priv fn identifier_needs_quotes(name: str) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    let first: u8 = name.byte(0u64)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first >= 0x80u8) {
+        return true
+    }
+    for i in 1u64..name.len() {
+        let b: u8 = name.byte(i)
+        if !is_identifier_byte(b) {
+            return true
+        }
+    }
+    for kw in clickhouse_keywords() {
+        if eq_ignore_ascii_case(name, kw) {
+            return true
+        }
+    }
+    false
+}
+
+// ClickHouse backtick identifiers. Keep this deterministic and independent of
+// any UI markup; names from the catalog are data, never trusted markup.
+priv fn quote_identifier(name: str) -> str {
+    if !identifier_needs_quotes(name) {
+        return name.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+    out.push_byte('`')
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '`' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('`')
+    std.text.from_utf8_lossy(out.view_of())
+}

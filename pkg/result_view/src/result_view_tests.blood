@@ -1,0 +1,583 @@
+namespace result_view
+
+priv fn sample_columns() -> Vec<domain.ColumnMeta> {
+    [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+        domain.ColumnMeta { name: "weird \"name\"", data_type: "String", nullable: true }
+        domain.ColumnMeta { name: "created_at", data_type: "Nullable(DateTime64(3))", nullable: true }
+        domain.ColumnMeta { name: "amount", data_type: "Decimal(18, 4)", nullable: true }
+        domain.ColumnMeta { name: "payload", data_type: "JSONB", nullable: true }
+    ]
+}
+
+test "classify_column normalizes common PostgreSQL and ClickHouse types" {
+    assert classify_column("UInt64") == .Numeric
+    assert classify_column("Nullable(Decimal(18, 4))") == .Numeric
+    assert classify_column("DateTime64(3)") == .Temporal
+    assert classify_column("timestamp with time zone") == .Temporal
+    assert classify_column("date") == .Temporal
+    assert classify_column("boolean") == .Bool
+    assert classify_column("LowCardinality(String)") == .Text
+    assert classify_column("uuid") == .Text
+    assert classify_column("Array(UInt64)") == .Other
+    assert classify_column("JSONB") == .Other
+    assert classify_column("bytea") == .Other
+    assert classify_column("") == .Other
+}
+
+test "operator menus expose comparisons only for numeric and temporal values" {
+    let text_ops: Vec<FilterOp> = ops_for(.Text, false)
+    assert text_ops.len() == 2u64
+    assert text_ops[0] == .Eq && text_ops[1] == .Neq
+    let num_ops: Vec<FilterOp> = ops_for(.Numeric, false)
+    assert num_ops.len() == 6u64
+    assert num_ops[4] == .Lt && num_ops[5] == .Lte
+    let temporal_ops: Vec<FilterOp> = ops_for(.Temporal, false)
+    assert temporal_ops.len() == 6u64
+    let null_ops: Vec<FilterOp> = ops_for(.Numeric, true)
+    assert null_ops.len() == 2u64
+    assert null_ops[0] == .IsNull && null_ops[1] == .IsNotNull
+    assert ops_for(.Other, false).is_empty()
+}
+
+test "canonical cell values and filterability keep null, text, and blobs distinct" {
+    assert canonical_cell_value(.Null) == ""
+    assert canonical_cell_value(.Bool(true)) == "true"
+    assert canonical_cell_value(.Int64(-42i64)) == "-42"
+    assert canonical_cell_value(.Text("NULL")) == "NULL"
+    assert cell_filterable(.Text("hello"), "String")
+    assert cell_filterable(.Null, "Nullable(Int64)")
+    assert !cell_filterable(.Blob(domain.BlobRef { id: 1u64, byte_len: 99u64, preview: "x" }), "String")
+    assert !cell_filterable(.Text("{}"), "JSONB")
+}
+
+test "SQL wrappability accepts read-only result queries and rejects side effects" {
+    assert is_wrappable_sql("SELECT 1")
+    assert is_wrappable_sql("  -- note\nWITH x AS (SELECT 1 AS a) SELECT * FROM x")
+    assert is_wrappable_sql("SELECT database, name, engine, total_rows\nFROM system.tables\nLIMIT 25")
+    assert is_wrappable_sql("SELECT t.format, t.settings FROM system.tables AS t")
+    assert is_wrappable_sql("VALUES (1), (2);")
+    assert is_wrappable_sql("/* c */ SELECT 'insert delete' AS label")
+    assert !is_wrappable_sql("SELECT 1; SELECT 2")
+    assert !is_wrappable_sql("UPDATE users SET name = 'x'")
+    assert !is_wrappable_sql("WITH x AS (DELETE FROM users RETURNING *) SELECT * FROM x")
+    assert !is_wrappable_sql("SELECT * INTO backup FROM users")
+    assert !is_wrappable_sql("SELECT * FROM users SETTINGS max_threads = 1")
+    assert !is_wrappable_sql("SELECT * FROM users FORMAT JSON")
+    assert !is_wrappable_sql("EXPLAIN SELECT 1")
+    assert query_has_limit("SELECT * FROM users LIMIT 100")
+    assert !query_has_limit("SELECT limit_amount FROM users")
+    assert !query_has_limit("SELECT limit FROM users")
+    assert !query_has_limit("SELECT * FROM (SELECT 1 AS a LIMIT 1) t")
+}
+
+test "scan_sql handles backticks, dollar quotes, comments around LIMIT, and contextual keywords" {
+    assert is_wrappable_sql("SELECT `weird (; LIMIT`, `a``b` FROM users")
+    assert is_wrappable_sql("SELECT `format`, `settings` FROM users")
+    assert !query_has_limit("SELECT `limit; (`, id FROM users")
+    assert is_wrappable_sql(r"SELECT $$; DELETE FROM x; LIMIT 5$$ AS label FROM users")
+    assert !query_has_limit(r"SELECT $$LIMIT 5;$$ FROM users")
+    assert query_has_limit(r"SELECT $$x$$ FROM users LIMIT 10")
+    assert is_wrappable_sql(r"SELECT $tag$format; ( DELETE $tag$ AS label FROM users")
+    assert query_has_limit(r"SELECT $tag$LIMIT 1$tag$ FROM users LIMIT 10")
+    assert query_has_limit("SELECT * FROM users LIMIT /*comment*/ 10")
+    assert query_has_limit("SELECT * FROM users LIMIT --comment\n10")
+    assert is_wrappable_sql("SELECT comment, format, settings, analyze, do, set FROM users")
+    assert is_wrappable_sql("SELECT format('%s', id), comment FROM users WHERE analyze = do AND set = settings")
+    assert is_wrappable_sql("SELECT * FROM `settings` WHERE `format` = 'x'")
+    assert !is_wrappable_sql("SELECT * FROM users SETTINGS max_threads = 1")
+    assert !is_wrappable_sql("SELECT * FROM users FORMAT JSON")
+    assert !is_wrappable_sql("SELECT * INTO backup FROM users")
+    assert !is_wrappable_sql("WITH x AS (DELETE FROM users RETURNING *) SELECT * FROM x")
+    assert is_wrappable_sql("SELECT offset, id FROM users LIMIT 5")
+}
+
+test "prepare_query is a no-op for an empty view" {
+    let compiled: domain.CompiledSql = domain.CompiledSql { sql: "SELECT id FROM users", ordered_params: [] }
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let res: PreparedView = prepare_query(.Postgres, compiled, [], cols.view_of(), GridView {})?
+    assert res.compiled == compiled
+    assert res.bound.is_empty()
+    assert !res.limit_warning
+}
+
+test "PostgreSQL wrapper uses positional aliases, bound parameters, and null-aware exclusion" {
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users WHERE id > $1 LIMIT 10"
+        ordered_params: ["min_id"]
+    }
+    let bound: Vec<(str, str)> = [("min_id", "7")]
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 2u64, direction: .Desc }]
+        filters: [
+            FilterSpec { column: 0u64, op: .Neq, value: "42" }
+            FilterSpec { column: 2u64, op: .Gte, value: "2026-01-01 00:00:00" }
+            FilterSpec { column: 3u64, op: .IsNull }
+        ]
+    }
+    let res: PreparedView = prepare_query(.Postgres, compiled, bound.view_of(), cols.view_of(), view)?
+    assert res.limit_warning
+    assert res.compiled.ordered_params.len() == 3u64
+    assert res.compiled.ordered_params[1] == "__bb_f_0"
+    assert res.compiled.ordered_params[2] == "__bb_f_1"
+    assert res.bound.len() == 3u64
+    assert res.bound[0].0 == "min_id" && res.bound[0].1 == "7"
+    assert res.bound[1].1 == "42"
+    assert res.bound[2].1 == "2026-01-01 00:00:00"
+    let sql: str = res.compiled.sql
+    assert sql.starts_with("SELECT \"_bb\".\"_c0\" AS \"id\", \"_bb\".\"_c1\" AS \"weird \"\"name\"\"\"")
+    assert sql.contains("FROM (SELECT id, weird \"name\", created_at, amount FROM users WHERE id > $1\n) AS \"_bb\"(\"_c0\", \"_c1\", \"_c2\", \"_c3\", \"_c4\")")
+    assert sql.contains("(\"_bb\".\"_c0\" IS NULL OR \"_bb\".\"_c0\" <> $2)")
+    assert sql.contains("\"_bb\".\"_c2\" >= $3")
+    assert sql.contains("\"_bb\".\"_c3\" IS NULL")
+    assert sql.ends_with("ORDER BY \"_bb\".\"_c2\" DESC NULLS LAST LIMIT 10")
+    assert !sql.contains("42")
+    assert !sql.contains("2026-01-01")
+}
+
+test "ClickHouse wrapper emits typed placeholders and avoids user parameter collisions" {
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM events WHERE id > {__bb_f_0:UInt64}"
+        ordered_params: ["__bb_f_0"]
+    }
+    let bound: Vec<(str, str)> = [("__bb_f_0", "1")]
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 0u64, direction: .Asc }]
+        filters: [
+            FilterSpec { column: 0u64, op: .Gt, value: "10" }
+            FilterSpec { column: 2u64, op: .Lt, value: "2026-12-31 23:59:59" }
+            FilterSpec { column: 3u64, op: .Eq, value: "12.5000" }
+            FilterSpec { column: 1u64, op: .Eq, value: "O'Reilly" }
+        ]
+    }
+    let res: PreparedView = prepare_query(.ClickHouse, compiled, bound.view_of(), cols.view_of(), view)?
+    let sql: str = res.compiled.sql
+    assert res.compiled.ordered_params.len() == 5u64
+    assert res.compiled.ordered_params[1] != "__bb_f_0"
+    assert sql.contains("{__bb_f_0_1:UInt64}")
+    assert sql.contains("{__bb_f_1:DateTime64(3)}")
+    assert sql.contains("{__bb_f_2:Decimal128(4)}")
+    assert sql.contains("{__bb_f_3:String}")
+    assert sql.contains("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST")
+    assert res.bound[4].1 == "O'Reilly"
+    assert !sql.contains("O'Reilly")
+}
+
+test "prepare_query rejects invalid columns, operators, values, and unsafe SQL" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let base: domain.CompiledSql = domain.CompiledSql { sql: "SELECT * FROM t", ordered_params: [] }
+    let bad_col: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [], cols.view_of(), GridView { filters: [FilterSpec { column: 9u64, op: .Eq, value: "x" }] })
+    assert bad_col.err() == Option.Some(ViewError.ColumnOutOfRange)
+    let bad_op: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [], cols.view_of(), GridView { filters: [FilterSpec { column: 1u64, op: .Gt, value: "x" }] })
+    assert bad_op.err() == Option.Some(ViewError.UnsupportedOperator)
+    let bad_value: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [], cols.view_of(), GridView { filters: [FilterSpec { column: 0u64, op: .Gt, value: "  " }] })
+    assert bad_value.err() == Option.Some(ViewError.InvalidValue)
+    let muts: domain.CompiledSql = domain.CompiledSql { sql: "DELETE FROM t RETURNING *", ordered_params: [] }
+    let bad_sql: Result<PreparedView, ViewError> = prepare_query(.Postgres, muts, [], cols.view_of(), GridView { sort: [SortSpec { column: 0u64, direction: .Asc }] })
+    assert bad_sql.err() == Option.Some(ViewError.UnsupportedQuery)
+    let bad_count: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [("extra", "1")], cols.view_of(), GridView {})
+    assert bad_count.err() == Option.Some(ViewError.ParamMismatch)
+}
+
+test "prepare_query strips a single trailing semicolon before wrapping and keeps comments safe" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "  SELECT id, weird \"name\", created_at, amount FROM users LIMIT 5; -- trailing note"
+        ordered_params: []
+    }
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 0u64, direction: .Asc }]
+        filters: [FilterSpec { column: 1u64, op: .Eq, value: "O'Reilly" }]
+    }
+    let res: PreparedView = prepare_query(.Postgres, compiled, [], cols.view_of(), view)?
+    assert res.limit_warning
+    assert res.compiled.sql.contains("FROM (SELECT id, weird \"name\", created_at, amount FROM users\n) AS \"_bb\"")
+    assert !res.compiled.sql.contains("; -- trailing")
+    assert res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 5")
+    assert res.bound.len() == 1u64
+    assert res.bound[0].1 == "O'Reilly"
+    assert !res.compiled.sql.contains("O'Reilly")
+}
+
+test "prepare_query wraps a ClickHouse system.tables query with LIMIT" {
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT database, name, engine, total_rows\nFROM system.tables\nLIMIT 25"
+        ordered_params: []
+    }
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "database", data_type: "String", nullable: false }
+        domain.ColumnMeta { name: "name", data_type: "String", nullable: false }
+        domain.ColumnMeta { name: "engine", data_type: "String", nullable: false }
+        domain.ColumnMeta { name: "total_rows", data_type: "Nullable(UInt64)", nullable: true }
+    ]
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 0u64, direction: .Asc }]
+    }
+    let res: PreparedView = prepare_query(.ClickHouse, compiled, [], cols.view_of(), view)?
+    assert res.limit_warning
+    assert res.compiled.sql.contains("FROM (SELECT database, name, engine, total_rows\nFROM system.tables\n) AS \"_bb\"(\"_c0\", \"_c1\", \"_c2\", \"_c3\")")
+    assert res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 25")
+}
+
+test "prepare_query stacks multiple sort keys with filters in primary-first order" {
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, label, amount FROM events"
+        ordered_params: []
+    }
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }
+        domain.ColumnMeta { name: "label", data_type: "String", nullable: false }
+        domain.ColumnMeta { name: "amount", data_type: "Int64", nullable: false }
+    ]
+    let view: GridView = GridView {
+        sort: [
+            SortSpec { column: 1u64, direction: .Asc }
+            SortSpec { column: 2u64, direction: .Desc }
+            SortSpec { column: 0u64, direction: .Asc }
+        ]
+        filters: [
+            FilterSpec { column: 0u64, op: .Gt, value: "10" }
+            FilterSpec { column: 1u64, op: .Neq, value: "deleted" }
+        ]
+    }
+    let res: PreparedView = prepare_query(.ClickHouse, compiled, [], cols.view_of(), view)?
+    let sql: str = res.compiled.sql
+    assert sql.contains("WHERE \"_bb\".\"_c0\" > {__bb_f_0:UInt64} AND (\"_bb\".\"_c1\" IS NULL OR \"_bb\".\"_c1\" <> {__bb_f_1:String})")
+    assert sql.ends_with("ORDER BY \"_bb\".\"_c1\" ASC NULLS LAST, \"_bb\".\"_c2\" DESC NULLS LAST, \"_bb\".\"_c0\" ASC NULLS LAST")
+    assert res.bound.len() == 2u64
+    assert res.bound[0] == ("__bb_f_0", "10")
+    assert res.bound[1] == ("__bb_f_1", "deleted")
+}
+
+
+test "prepare_query re-applies a parameterized top-level LIMIT after filters and sort" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users WHERE id > $1 LIMIT $2"
+        ordered_params: ["min_id", "limit"]
+    }
+    let bound: Vec<(str, str)> = [("min_id", "7"), ("limit", "25")]
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 0u64, direction: .Asc }]
+        filters: [FilterSpec { column: 3u64, op: .Gt, value: "10.5" }]
+    }
+    let res: PreparedView = prepare_query(.Postgres, compiled, bound.view_of(), cols.view_of(), view)?
+    assert res.compiled.sql.contains("FROM (SELECT id, weird \"name\", created_at, amount FROM users WHERE id > $1\n) AS \"_bb\"")
+    assert res.compiled.sql.ends_with("WHERE \"_bb\".\"_c3\" > $3 ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT $2")
+    assert res.compiled.ordered_params == ["min_id", "limit", "__bb_f_0"]
+    assert res.bound.len() == 3u64
+    assert res.bound[0] == ("min_id", "7")
+    assert res.bound[1] == ("limit", "25")
+    assert res.bound[2] == ("__bb_f_0", "10.5")
+}
+
+test "prepare_query keeps a subquery LIMIT inside the wrapped query" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM (SELECT id, weird \"name\", created_at, amount FROM users LIMIT 5) t"
+        ordered_params: []
+    }
+    let view: GridView = GridView {
+        sort: [SortSpec { column: 0u64, direction: .Asc }]
+    }
+    let res: PreparedView = prepare_query(.Postgres, compiled, [], cols.view_of(), view)?
+    assert !res.limit_warning
+    assert res.compiled.sql.contains("FROM users LIMIT 5) t\n) AS \"_bb\"")
+    assert res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST")
+    assert !res.compiled.sql.contains(") t LIMIT 5")
+}
+
+test "prepare_query lifts LIMIT separated by comments and trailing OFFSET" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let view: GridView = GridView { sort: [SortSpec { column: 0u64, direction: .Asc }] }
+    let c1: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users LIMIT /*comment*/ 10"
+        ordered_params: []
+    }
+    let r1: PreparedView = prepare_query(.Postgres, c1, [], cols.view_of(), view)?
+    assert r1.limit_warning
+    assert r1.compiled.sql.contains("FROM users\n) AS \"_bb\"")
+    assert r1.compiled.sql.ends_with("LIMIT /*comment*/ 10")
+    let c2: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users LIMIT --comment\n10"
+        ordered_params: []
+    }
+    let r2: PreparedView = prepare_query(.Postgres, c2, [], cols.view_of(), view)?
+    assert r2.limit_warning
+    assert r2.compiled.sql.ends_with("LIMIT --comment\n10")
+    let c3: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users LIMIT #comment\n10"
+        ordered_params: []
+    }
+    let r3: PreparedView = prepare_query(.ClickHouse, c3, [], cols.view_of(), view)?
+    assert r3.limit_warning
+    assert r3.compiled.sql.ends_with("LIMIT #comment\n10")
+    let c4: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users LIMIT 10 OFFSET 20"
+        ordered_params: []
+    }
+    let r4: PreparedView = prepare_query(.Postgres, c4, [], cols.view_of(), view)?
+    assert r4.compiled.sql.contains("FROM users\n) AS \"_bb\"")
+    assert r4.compiled.sql.ends_with("LIMIT 10 OFFSET 20")
+    assert !r4.compiled.sql.contains("FROM users LIMIT")
+    let c5: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users OFFSET 20 LIMIT 10"
+        ordered_params: []
+    }
+    let r5: PreparedView = prepare_query(.Postgres, c5, [], cols.view_of(), view)?
+    assert r5.compiled.sql.contains("FROM users\n) AS \"_bb\"")
+    assert r5.compiled.sql.ends_with("OFFSET 20 LIMIT 10")
+    assert !r5.compiled.sql.contains("FROM users OFFSET")
+}
+
+test "ExpressionFilter defaults and GridView emptiness include expressions" {
+    let f: ExpressionFilter = ExpressionFilter { column: 1u64 }
+    assert f.expression == ""
+    assert f == ExpressionFilter { column: 1u64, expression: "" }
+    let empty: GridView = GridView {}
+    let with_expr: GridView = GridView { expressions: [f] }
+    assert empty.is_empty()
+    assert with_expr.is_empty() == false
+}
+
+test "compile_expression substitutes tokens in ClickHouse expressions" {
+    let c: str = "\"_bb\".\"_c1\""
+    assert compile_expression(.ClickHouse, "match({{col}}, '^sys')", c)? == "match(\"_bb\".\"_c1\", '^sys')"
+    assert compile_expression(.ClickHouse, "toDate({{col}}) >= today() - 7", c)? == "toDate(\"_bb\".\"_c1\") >= today() - 7"
+    assert compile_expression(.ClickHouse, "lowerUTF8({{col}}) = 'paid'", c)? == "lowerUTF8(\"_bb\".\"_c1\") = 'paid'"
+    assert compile_expression(.ClickHouse, "position({{col}}, 'a') > 0 AND {{col}} != ''", c)?
+        == "position(\"_bb\".\"_c1\", 'a') > 0 AND \"_bb\".\"_c1\" != ''"
+    let lambda_expr: str = "arrayExists(x -> x > 0, arrayMap(y -> y * 2, [1, 2, 3])) AND {{col}} IN (1, 2)"
+    let compiled_lambda: str = compile_expression(.ClickHouse, lambda_expr, c)?
+    assert compiled_lambda == "arrayExists(x -> x > 0, arrayMap(y -> y * 2, [1, 2, 3])) AND \"_bb\".\"_c1\" IN (1, 2)"
+    assert validate_expression(.ClickHouse, "map({{col}}, {'a': 1})").is_ok()
+    assert validate_expression(.ClickHouse, "{{col}}").is_ok()
+}
+
+test "compile_expression preserves tokens inside quoted literals and requires an outside token" {
+    let c: str = "\"_bb\".\"_c0\""
+    assert compile_expression(.Postgres, "{{col}} = '{{col}}'", c)? == "\"_bb\".\"_c0\" = '{{col}}'"
+    assert compile_expression(.Postgres, "{{col}} = \"{{col}}\"", c)? == "\"_bb\".\"_c0\" = \"{{col}}\""
+    assert compile_expression(.ClickHouse, "{{col}} = `{{col}}`", c)? == "\"_bb\".\"_c0\" = `{{col}}`"
+    assert validate_expression(.Postgres, "'{{col}}' = '{{col}}'").err() == Option.Some(ViewError.ExpressionMissingColumn)
+    assert validate_expression(.Postgres, "\"{{col}}\" = '{{col}}'").err() == Option.Some(ViewError.ExpressionMissingColumn)
+    assert validate_expression(.ClickHouse, "`{{col}}` = '{{col}}'").err() == Option.Some(ViewError.ExpressionMissingColumn)
+    assert compile_expression(.Postgres, "{{col}} = 'it''s'", c)? == "\"_bb\".\"_c0\" = 'it''s'"
+    assert compile_expression(.ClickHouse, "{{col}} = 'it\\'s'", c)? == "\"_bb\".\"_c0\" = 'it\\'s'"
+    assert compile_expression(.Postgres, "{{col}} = \"a\"\"b\"", c)? == "\"_bb\".\"_c0\" = \"a\"\"b\""
+    assert compile_expression(.ClickHouse, "{{col}} = `a``b`", c)? == "\"_bb\".\"_c0\" = `a``b`"
+    assert compile_expression(.Postgres, "{{col}} = '-- /* ; */ #'", c)? == "\"_bb\".\"_c0\" = '-- /* ; */ #'"
+}
+
+test "PostgreSQL expression lexing handles standard strings, escape strings, dollar quotes, and operators" {
+    let c: str = "\"_bb\".\"_c0\""
+    assert compile_expression(.Postgres, r"{{col}} = 'C:\'", c)? == r#""_bb"."_c0" = 'C:\'"#
+    assert compile_expression(.Postgres, r"{{col}} = 'C:\path'", c)? == r#""_bb"."_c0" = 'C:\path'"#
+    assert validate_expression(.Postgres, r"{{col}} = 'x\' ) OR (1=1) -- '").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, r"{{col}} = $q$'$q$ ) OR (1=1) -- '").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, r"$${{col}}$$").err() == Option.Some(ViewError.ExpressionMissingColumn)
+    assert compile_expression(.Postgres, r"{{col}} = $${{col}}$$", c)? == r#""_bb"."_c0" = $${{col}}$$"#
+    assert compile_expression(.Postgres, r"{{col}} = $$-- /* ; ( ) {{col}}$$", c)? == r#""_bb"."_c0" = $$-- /* ; ( ) {{col}}$$"#
+    assert compile_expression(.Postgres, r"{{col}} = $tag$it's ; -- /* $$ ( ) $other$ $tag$", c)? == r#""_bb"."_c0" = $tag$it's ; -- /* $$ ( ) $other$ $tag$"#
+    assert validate_expression(.Postgres, r"{{col}} = $q$unterminated").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert compile_expression(.Postgres, "{{col}} #>> '{a,b}' = 'x'", c)? == "\"_bb\".\"_c0\" #>> '{a,b}' = 'x'"
+    assert compile_expression(.Postgres, "{{col}} #> '{a}' IS NOT NULL", c)? == "\"_bb\".\"_c0\" #> '{a}' IS NOT NULL"
+    assert validate_expression(.Postgres, "{{col}} = 1 # note").is_ok()
+    assert validate_expression(.ClickHouse, "{{col}} = 1 # note").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert compile_expression(.Postgres, r"{{col}} = E'it\'s'", c)? == r#""_bb"."_c0" = E'it\'s'"#
+    assert validate_expression(.Postgres, r"{{col}} = E'x\' ) OR (1=1) -- '").is_ok()
+    assert compile_expression(.Postgres, r"{{col}} = e'it\'s'", c)? == r#""_bb"."_c0" = e'it\'s'"#
+    assert compile_expression(.Postgres, r"{{col}} = U&'d\0061t'", c)? == r#""_bb"."_c0" = U&'d\0061t'"#
+    assert compile_expression(.Postgres, r#"{{col}} = U&"d\0061t""#, c)? == r#""_bb"."_c0" = U&"d\0061t""#
+}
+
+test "compile_expression rejects empty, missing token, too long, forbidden tokens, and unbalanced syntax" {
+    assert validate_expression(.Postgres, "   ").err() == Option.Some(ViewError.ExpressionEmpty)
+    assert validate_expression(.Postgres, "1 = 1").err() == Option.Some(ViewError.ExpressionMissingColumn)
+    let long: str = "{{col}} = '"
+    while long.len() <= MAX_EXPRESSION_BYTES {
+        long.push("a")
+    }
+    assert validate_expression(.Postgres, long).err() == Option.Some(ViewError.ExpressionTooLong)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    raw.push_str("{{col}}")
+    raw.push_byte(0u8)
+    let with_nul: str = std.text.from_utf8_lossy(raw.view_of())
+    assert validate_expression(.Postgres, with_nul).err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert validate_expression(.Postgres, "{{col}} = 1; DROP TABLE x").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert validate_expression(.Postgres, "{{col}} = 1 -- note").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert validate_expression(.ClickHouse, "{{col}} = 1 # note").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert validate_expression(.Postgres, "{{col}} = 1 /* note */").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    let c: str = "\"_bb\".\"_c0\""
+    assert compile_expression(.Postgres, "{{col}} / 2 > 1", c)? == "\"_bb\".\"_c0\" / 2 > 1"
+    assert validate_expression(.Postgres, "({{col}}").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}})").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}}]").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}} = 'unterminated").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}} = \"unterminated").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.ClickHouse, "{{col}} = `unterminated").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "([{{col}})").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}}) OR 1=1").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "{{col}}; DROP TABLE x").err() == Option.Some(ViewError.ExpressionForbiddenToken)
+    assert validate_expression(.Postgres, "(({{col}}) AND [1, 2]").err() == Option.Some(ViewError.ExpressionUnbalanced)
+    assert validate_expression(.Postgres, "(({{col}})) AND [1, 2] = [1, 2]").is_ok()
+}
+
+test "prepare_query combines expression filters with simple filters, sorts, and LIMIT for both engines" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let view: GridView = GridView {
+        sort: [
+            SortSpec { column: 2u64, direction: .Desc }
+            SortSpec { column: 0u64, direction: .Asc }
+        ]
+        filters: [FilterSpec { column: 0u64, op: .Neq, value: "42" }]
+        expressions: [
+            ExpressionFilter { column: 1u64, expression: "match({{col}}, '^sys')" }
+            ExpressionFilter { column: 2u64, expression: "toDate({{col}}) >= today() - 7" }
+            ExpressionFilter { column: 1u64, expression: "lowerUTF8({{col}}) = {{col}}" }
+        ]
+    }
+    let pg_compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM users WHERE id > $1 LIMIT 10"
+        ordered_params: ["min_id"]
+    }
+    let pg_bound: Vec<(str, str)> = [("min_id", "7")]
+    let pg_res: PreparedView = prepare_query(.Postgres, pg_compiled, pg_bound.view_of(), cols.view_of(), view)?
+    assert pg_res.limit_warning
+    assert pg_res.compiled.ordered_params == ["min_id", "__bb_f_0"]
+    assert pg_res.bound.len() == 2u64
+    assert pg_res.bound[0] == ("min_id", "7")
+    assert pg_res.bound[1] == ("__bb_f_0", "42")
+    let pg_where: str = "WHERE (\"_bb\".\"_c0\" IS NULL OR \"_bb\".\"_c0\" <> $2) AND (match(\"_bb\".\"_c1\", '^sys')) AND (toDate(\"_bb\".\"_c2\") >= today() - 7) AND (lowerUTF8(\"_bb\".\"_c1\") = \"_bb\".\"_c1\")"
+    assert pg_res.compiled.sql.contains(pg_where)
+    assert pg_res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c2\" DESC NULLS LAST, \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 10")
+    assert !pg_res.compiled.sql.contains("{{col}}")
+
+    let ch_compiled: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT id, weird \"name\", created_at, amount FROM events LIMIT 10"
+        ordered_params: []
+    }
+    let ch_res: PreparedView = prepare_query(.ClickHouse, ch_compiled, [], cols.view_of(), view)?
+    assert ch_res.limit_warning
+    assert ch_res.compiled.ordered_params == ["__bb_f_0"]
+    assert ch_res.bound.len() == 1u64
+    assert ch_res.bound[0] == ("__bb_f_0", "42")
+    let ch_where: str = "WHERE (\"_bb\".\"_c0\" IS NULL OR \"_bb\".\"_c0\" <> {__bb_f_0:UInt64}) AND (match(\"_bb\".\"_c1\", '^sys')) AND (toDate(\"_bb\".\"_c2\") >= today() - 7) AND (lowerUTF8(\"_bb\".\"_c1\") = \"_bb\".\"_c1\")"
+    assert ch_res.compiled.sql.contains(ch_where)
+    assert ch_res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c2\" DESC NULLS LAST, \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 10")
+    assert !ch_res.compiled.sql.contains("{{col}}")
+}
+
+test "prepare_query validates expression columns, counts, and predicate text" {
+    let cols: Vec<domain.ColumnMeta> = sample_columns()
+    let base: domain.CompiledSql = domain.CompiledSql { sql: "SELECT id, label FROM t", ordered_params: [] }
+    let bad_col: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [], cols.view_of(), GridView {
+        expressions: [ExpressionFilter { column: 9u64, expression: "{{col}} = 1" }]
+    })
+    assert bad_col.err() == Option.Some(ViewError.ColumnOutOfRange)
+    let too_many: Result<PreparedView, ViewError> = prepare_query(.Postgres, base, [], cols.view_of(), GridView {
+        expressions: [
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+            ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }
+        ]
+    })
+    assert too_many.err() == Option.Some(ViewError.TooManyExpressions)
+    let bad_expr: Result<PreparedView, ViewError> = prepare_query(.ClickHouse, base, [], cols.view_of(), GridView {
+        expressions: [ExpressionFilter { column: 0u64, expression: "1 = 1" }]
+    })
+    assert bad_expr.err() == Option.Some(ViewError.ExpressionMissingColumn)
+    let only_expr: PreparedView = prepare_query(.ClickHouse, base, [], cols.view_of(), GridView {
+        expressions: [ExpressionFilter { column: 0u64, expression: "{{col}} > 0" }]
+    })?
+    assert only_expr.compiled.sql.contains("WHERE (\"_bb\".\"_c0\" > 0)")
+    assert only_expr.compiled.ordered_params.is_empty()
+    assert only_expr.bound.is_empty()
+}
+
+test "ClickHouse aliases escape backslash and quote characters" {
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "a\\b", data_type: "UInt64", nullable: false }
+    ]
+    let compiled: domain.CompiledSql = domain.CompiledSql { sql: "SELECT 1 AS x", ordered_params: [] }
+    let view: GridView = GridView { sort: [SortSpec { column: 0u64, direction: .Asc }] }
+    let res: PreparedView = prepare_query(.ClickHouse, compiled, [], cols.view_of(), view)?
+    assert res.compiled.sql.contains("AS \"a\\\\b\"")
+
+    let cols_q: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "a\"b", data_type: "UInt64", nullable: false }
+    ]
+    let res_q: PreparedView = prepare_query(.ClickHouse, compiled, [], cols_q.view_of(), view)?
+    assert res_q.compiled.sql.contains("AS \"a\\\"b\"")
+
+    // Postgres standard identifiers keep backslash literal and only double quotes.
+    let res_pg: PreparedView = prepare_query(.Postgres, compiled, [], cols.view_of(), view)?
+    assert res_pg.compiled.sql.contains("AS \"a\\b\"")
+}
+
+test "ClickHouse scanner handles backticks and double-slash comments; Postgres identifiers with dollar signs" {
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "x", data_type: "UInt64", nullable: false }
+    ]
+    let view: GridView = GridView { sort: [SortSpec { column: 0u64, direction: .Asc }] }
+
+    let bt_sql: str = "SELECT `a(b;LIMIT 5` AS x FROM numbers(10) LIMIT 3"
+    let bt_compiled: domain.CompiledSql = domain.CompiledSql { sql: bt_sql, ordered_params: [] }
+    let bt_res: PreparedView = prepare_query(.ClickHouse, bt_compiled, [], cols.view_of(), view)?
+    assert bt_res.compiled.sql.contains("SELECT `a(b;LIMIT 5` AS x FROM numbers(10)")
+    assert bt_res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 3")
+
+    let ebt_sql: str = "SELECT `a\\` LIMIT 5` AS x FROM numbers(10) LIMIT 3"
+    let ebt_compiled: domain.CompiledSql = domain.CompiledSql { sql: ebt_sql, ordered_params: [] }
+    let ebt_res: PreparedView = prepare_query(.ClickHouse, ebt_compiled, [], cols.view_of(), view)?
+    assert ebt_res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 3")
+
+    // ClickHouse double-slash comments are not LIMIT clauses.
+    assert !query_has_limit_for("SELECT number FROM numbers(100) // LIMIT 5", .ClickHouse)
+    let slash_sql: str = "SELECT number AS x FROM numbers(100) // LIMIT 5"
+    let slash_compiled: domain.CompiledSql = domain.CompiledSql { sql: slash_sql, ordered_params: [] }
+    let slash_res: PreparedView = prepare_query(.ClickHouse, slash_compiled, [], cols.view_of(), view)?
+    assert !slash_res.limit_warning
+    assert slash_res.compiled.sql.contains("FROM (SELECT number AS x FROM numbers(100) // LIMIT 5\n) AS \"_bb\"(\"_c0\")")
+    assert !slash_res.compiled.sql.contains("LIMIT 5\n) AS \"_bb\"(\"_c0\") LIMIT")
+
+    // Postgres identifier containing dollar signs does not open a dollar-quoted string.
+    let pg_cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "foo$$bar$$", data_type: "UInt64", nullable: false }
+    ]
+    let pg_sql: str = "SELECT foo$$bar$$ AS x FROM t LIMIT 5"
+    let pg_compiled: domain.CompiledSql = domain.CompiledSql { sql: pg_sql, ordered_params: [] }
+    let pg_res: PreparedView = prepare_query(.Postgres, pg_compiled, [], pg_cols.view_of(), view)?
+    assert pg_res.limit_warning
+    assert pg_res.compiled.sql.ends_with("ORDER BY \"_bb\".\"_c0\" ASC NULLS LAST LIMIT 5")
+    // ClickHouse rejects // comments inside raw expressions.
+    let bad_expr: Result<(), ViewError> = validate_expression(.ClickHouse, "{{col}} > 1 // trailing")
+    assert bad_expr.err() == Option.Some(ViewError.ExpressionForbiddenToken)
+}
+
+test "ClickHouse rejects FORMAT and SETTINGS after CASE END" {
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "x", data_type: "UInt64", nullable: false }
+    ]
+    let view: GridView = GridView { sort: [SortSpec { column: 0u64, direction: .Asc }] }
+    let format_sql: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT CASE WHEN 1 THEN 1 ELSE 2 END FORMAT JSON"
+        ordered_params: []
+    }
+    let format_res: Result<PreparedView, ViewError> = prepare_query(.ClickHouse, format_sql, [], cols.view_of(), view)
+    assert format_res.err() == Option.Some(ViewError.UnsupportedQuery)
+    let settings_sql: domain.CompiledSql = domain.CompiledSql {
+        sql: "SELECT CASE WHEN 1 THEN 1 ELSE 2 END SETTINGS max_threads = 1"
+        ordered_params: []
+    }
+    let settings_res: Result<PreparedView, ViewError> = prepare_query(.ClickHouse, settings_sql, [], cols.view_of(), view)
+    assert settings_res.err() == Option.Some(ViewError.UnsupportedQuery)
+}

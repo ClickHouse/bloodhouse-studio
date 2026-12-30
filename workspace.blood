@@ -1,16 +1,20 @@
 Workspace {
     members: [
         "pkg/domain",
+        "pkg/result_store",
+        "pkg/result_view",
         "pkg/engine",
         "pkg/pqc",
         "pkg/engine_pg",
         "pkg/engine_ch",
         "pkg/engine_router",
+        "pkg/sql_intel",
         "pkg/auth",
         "pkg/api",
         "pkg/mcp_srv",
         "apps/server",
         "apps/studio_ui",
+        "apps/studio_desktop",
         "apps/studio_web",
         "pkg/verify_suite",
     ]

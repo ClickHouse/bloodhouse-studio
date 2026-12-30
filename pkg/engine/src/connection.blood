@@ -283,3 +283,18 @@ pub layer ConnectionRouter.FromQueryEngine(
         QueryEngine.execute_compiled(compiled, bound)?
     }
 }
+
+/// Prepare a compiled query with parameterized server-side grid filtering and sorting.
+pub fn ConnectionRouter.execute_view(
+    pin: ConnectionPin,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+    columns: [domain.ColumnMeta],
+    view: result_view.GridView,
+) -> domain.QueryResult needs { ConnectionRouter } fails { Error } {
+    let prepared: result_view.PreparedView = match result_view.prepare_query(pin.scope.engine, compiled, bound, columns, view) {
+        .Ok(p) => p
+        .Err(e) => fail Error.QueryFailed("Invalid result view: $e")
+    }
+    ConnectionRouter.execute_compiled(pin, prepared.compiled, prepared.bound.view_of())?
+}

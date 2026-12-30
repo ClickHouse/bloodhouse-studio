@@ -280,7 +280,7 @@ start_ch() {
     fi
 
     local ch
-    ch="$(find_clickhouse)" || die "clickhouse binary not found (install with: brew install clickhouse, or set BLOODBAAS_CH_BIN)"
+    ch="$(find_clickhouse)" || die "clickhouse binary not found (install ClickHouse, or set BLOODBAAS_CH_BIN)"
 
     if pid_alive "$CH_PID_FILE"; then
         # Stale/unhealthy managed process: stop it before restarting.
@@ -396,8 +396,15 @@ build_server() {
     fi
 
     if studio_needs_build; then
-        local wasm_ld="${BLOOD_WASM_LD:-/opt/homebrew/opt/lld/bin/wasm-ld}"
-        [ -x "$wasm_ld" ] || die "wasm-ld not found at $wasm_ld (brew install lld, or set BLOOD_WASM_LD)"
+        local wasm_ld="${BLOOD_WASM_LD:-}"
+        if [ -z "$wasm_ld" ]; then
+            if [ -x /opt/homebrew/opt/lld/bin/wasm-ld ]; then
+                wasm_ld="/opt/homebrew/opt/lld/bin/wasm-ld"
+            else
+                wasm_ld="$(command -v wasm-ld 2>/dev/null || true)"
+            fi
+        fi
+        [ -n "$wasm_ld" ] && [ -x "$wasm_ld" ] || die "wasm-ld not found (install lld, or set BLOOD_WASM_LD)"
         log "Building Studio GPU UI WASM -> $STUDIO_WASM"
         if ! (cd "$ROOT" && BLOOD_WASM_LD="$wasm_ld" \
             "$blood" build apps/studio_web --target wasm32-unknown-unknown --emit cdylib \

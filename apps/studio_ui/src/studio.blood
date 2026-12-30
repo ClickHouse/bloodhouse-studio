@@ -24,6 +24,8 @@ pub const KEY_RUN_SHORTCUT: u32 = 12u32
 pub const KEY_SAVE_SHORTCUT: u32 = 13u32
 pub const KEY_SIDEBAR_SHORTCUT: u32 = 15u32
 pub const KEY_NEW_QUERY_SHORTCUT: u32 = 16u32
+pub const KEY_PAGE_UP: u32 = 17u32
+pub const KEY_PAGE_DOWN: u32 = 18u32
 pub const KEY_COPY: u32 = 14u32
 
 @derive(Copy, Eq, Show)
@@ -58,6 +60,32 @@ pub enum ExplorerTab {
 }
 
 @derive(Copy, Eq)
+pub enum NativeSlot {
+    ResourceSearch
+    QueryName
+    ParamValue(u64)
+    SqlEditor { height: f32, code_pt: f32 }
+    ResultSearch { width: f32 }
+    JsonView
+    ExpressionInput
+}
+
+pub trait NativeHost<M> {
+    fn wrap_msg(h: Self, move msg: Msg) -> M
+    fn draw_slot(h: Self, slot: NativeSlot, mut v: ui.View<M>)
+    fn content_inset_top(h: Self) -> f32
+}
+
+@derive(Copy)
+priv struct WebHost {}
+
+impl NativeHost<Msg> for WebHost {
+    fn wrap_msg(_h: WebHost, move msg: Msg) -> Msg { msg }
+    fn draw_slot(_h: WebHost, _slot: NativeSlot, mut _v: ui.View<Msg>) {}
+    fn content_inset_top(_h: WebHost) -> f32 { 0.0 }
+}
+
+@derive(Eq)
 pub enum Msg {
     OpenConnection
     CloseConnection
@@ -102,6 +130,26 @@ pub enum Msg {
     NextCols
     PrevPage
     NextPage
+    InspectCell(u64, u64)
+    SortColumn(u64)
+    OpenCellMenu(u64, u64, i32, i32)
+    CloseCellMenu
+    ApplyCellFilter(result_view.FilterOp)
+    OpenColumnMenu(u64, i32, i32)
+    CloseColumnMenu
+    OpenExpressionEditor(u64)
+    EditExpressionFilter(u64)
+    CloseExpressionEditor
+    SetExpressionDraft(str)
+    FocusExpressionInput
+    ApplyExpressionFilter
+    RemoveExpressionFilter(u64)
+    RemoveViewFilter(u64)
+    RemoveSort(u64)
+    ClearSort
+    ClearView
+    DismissError
+    DismissErrorToast
 }
 
 @derive(Eq, Show, std.Json)
@@ -145,6 +193,8 @@ pub struct PendingAction {
     pub service_name: str = ""
     pub expected_epoch: u64 = 0
     pub connection_id: str = ""
+    pub view: result_view.GridView = result_view.GridView {}
+    pub view_columns: Vec<domain.ColumnMeta> = []
 }
 
 pub struct QueryTab {
@@ -169,6 +219,33 @@ pub struct QueryTab {
     pub row_page: u64
     pub status_text: str
     pub is_error: bool
+    pub view_sorts: Vec<result_view.SortSpec> = []
+    pub view_filters: Vec<result_view.FilterSpec> = []
+    pub view_expressions: Vec<result_view.ExpressionFilter> = []
+}
+
+@derive(Copy)
+pub struct CellMenuState {
+    pub row: u64
+    pub col: u64
+    pub x: f32
+    pub y: f32
+    pub is_null: bool
+    pub kind: result_view.ColumnKind
+}
+
+@derive(Copy)
+pub struct ColumnMenuState {
+    pub col: u64
+    pub x: f32
+    pub y: f32
+}
+
+pub struct ExpressionEditorState {
+    pub column: u64
+    pub edit_index: Option<u64>
+    pub draft: str
+    pub error: Option<str>
 }
 
 pub struct ConnectionWorkspace {
@@ -178,14 +255,40 @@ pub struct ConnectionWorkspace {
     pub connection_id: str
     pub target_summary: str
     pub tables: Vec<domain.TableMeta>
+    pub catalog: sql_intel.CatalogSnapshot
     pub selected_db: Option<str>
     pub expanded_dbs: Vec<str>
     pub expanded_tables: Vec<str>
     pub resource_search: str
     pub queries: Vec<domain.SavedQuery>
+    pub query_titles: Vec<QueryTitle>
     pub tabs: Vec<QueryTab>
     pub active_tab_idx: u64
     pub next_tab_seq: u64
+}
+
+pub struct QueryTitle {
+    pub name: str
+    pub title: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionOption {
+    pub label: str
+    pub kind: str
+    pub detail: str
+    pub documentation: str
+    pub new_text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CompletionState {
+    pub open: bool
+    pub selected: u64
+    pub start: u64
+    pub end: u64
+    pub caret: u64
+    pub items: Vec<CompletionOption>
 }
 
 pub struct StudioApp {
@@ -223,6 +326,15 @@ pub struct StudioApp {
     pub pending_exec_ms: Option<u64>
     pub pending_actions: Vec<PendingAction>
     pub param_cursor: u64
+    pub completion_open: bool
+    pub completion_items: Vec<sql_intel.CompletionItem>
+    pub completion_selected: u64
+    pub completion_start: u64
+    pub completion_end: u64
+    pub cell_menu: Option<CellMenuState> = .None
+    pub column_menu: Option<ColumnMenuState> = .None
+    pub expression_editor: Option<ExpressionEditorState> = .None
+    pub error_toast: Option<str> = .None
 }
 
 priv fn starter_sql_for(engine: domain.EngineKind) -> str {
@@ -284,6 +396,46 @@ priv fn make_blank_tab(id: u64) -> QueryTab {
     }
 }
 
+priv fn catalog_default_database(engine: domain.EngineKind) -> str {
+    match engine {
+        .ClickHouse => "default"
+        .Postgres => "public"
+    }
+}
+
+priv fn build_catalog(
+    engine: domain.EngineKind,
+    tables: [domain.TableMeta],
+    version: u64,
+    connection_epoch: u64,
+) -> sql_intel.CatalogSnapshot {
+    let ctables: Vec<sql_intel.CatalogTable> = []
+    for t in tables {
+        let cols: Vec<sql_intel.CatalogColumn> = []
+        for c in t.columns {
+            cols.push(sql_intel.CatalogColumn {
+                name: c.name.clone()
+                data_type: c.data_type.clone()
+                nullable: c.nullable
+            })
+        }
+        ctables.push(sql_intel.CatalogTable {
+            database: t.schema.clone()
+            name: t.name.clone()
+            columns: move cols
+        })
+    }
+    sql_intel.CatalogSnapshot {
+        version
+        connection_epoch
+        default_database: catalog_default_database(engine)
+        tables: move ctables
+        functions: sql_intel.clickhouse_functions()
+        types: sql_intel.clickhouse_types()
+        settings: sql_intel.clickhouse_settings()
+    }
+}
+
 priv fn make_workspace(
     workspace_id: str,
     label: str,
@@ -298,11 +450,13 @@ priv fn make_workspace(
         connection_id: connection_id.clone()
         target_summary: target_summary.clone()
         tables: []
+        catalog: build_catalog(engine, [], 0u64, 0u64)
         selected_db: .None
         expanded_dbs: []
         expanded_tables: []
         resource_search: ""
         queries: []
+        query_titles: []
         tabs: [make_starter_tab(engine, 1u64)]
         active_tab_idx: 0u64
         next_tab_seq: 2u64
@@ -354,6 +508,11 @@ pub fn StudioApp.seeded() -> StudioApp {
             PendingAction { kind: "load_services" },
         ]
         param_cursor: 0u64
+        completion_open: false
+        completion_items: []
+        completion_selected: 0u64
+        completion_start: 0u64
+        completion_end: 0u64
     }
 }
 
@@ -730,6 +889,30 @@ priv fn active_query_slug(tab: QueryTab) -> str {
     }
 }
 
+priv fn remember_query_title(mut app: StudioApp, wi: u64, name: str, title: str) {
+    for i in 0u64..app.workspaces[wi].query_titles.len() {
+        if app.workspaces[wi].query_titles[i].name == name {
+            app.workspaces[wi].query_titles[i].title = title.clone()
+            return
+        }
+    }
+    app.workspaces[wi].query_titles.push(QueryTitle { name: name.clone(), title: title.clone() })
+}
+
+priv fn query_display_title(ws: ConnectionWorkspace, name: str) -> str {
+    for qt in ws.query_titles {
+        if qt.name == name {
+            return qt.title.clone()
+        }
+    }
+    for tab in ws.tabs {
+        if tab.saved_query_name == .Some(name.clone()) {
+            return tab.title.clone()
+        }
+    }
+    name.clone()
+}
+
 priv fn endpoint_path(ws: ConnectionWorkspace, tab: QueryTab) -> str {
     let slug: str = engine_slug(ws.engine)
     let qname: str = active_query_slug(tab)
@@ -741,6 +924,24 @@ priv fn endpoint_path(ws: ConnectionWorkspace, tab: QueryTab) -> str {
     }
 }
 
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes >= 1_073_741_824u64 {
+        let whole: u64 = bytes / 1_073_741_824u64
+        let tenths: u64 = ((bytes % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
+        "${whole}.${tenths} GB"
+    } else if bytes >= 1_048_576u64 {
+        let whole: u64 = bytes / 1_048_576u64
+        let tenths: u64 = ((bytes % 1_048_576u64) * 10u64) / 1_048_576u64
+        "${whole}.${tenths} MB"
+    } else if bytes >= 1024u64 {
+        let whole: u64 = bytes / 1024u64
+        let tenths: u64 = ((bytes % 1024u64) * 10u64) / 1024u64
+        "${whole}.${tenths} KB"
+    } else {
+        "$bytes B"
+    }
+}
+
 priv fn cell_to_display(cell: domain.CellValue) -> str {
     match cell {
         .Null => "NULL"
@@ -748,6 +949,7 @@ priv fn cell_to_display(cell: domain.CellValue) -> str {
         .Int64(n) => "$n"
         .Float64(f) => "$f"
         .Bool(b) => if b { "true" } else { "false" }
+        .Blob(b) => "[${format_byte_size(b.byte_len)}] ${b.preview}"
     }
 }
 
@@ -856,9 +1058,8 @@ pub fn matching_row_indices(res: domain.QueryResult, filter: str) -> Vec<u64> {
         return out
     }
     for ri in 0u64..res.rows.len() {
-        let row: Vec<domain.CellValue> = res.rows[ri].clone()
-        let hit: bool = for ci in 0u64..row.len() {
-            if contains_ignore_ascii_case(cell_to_display(row[ci].clone()), q) {
+        let hit: bool = for ci in 0u64..res.rows[ri].len() {
+            if contains_ignore_ascii_case(cell_to_display(res.rows[ri][ci].clone()), q) {
                 break true
             }
         } else {
@@ -993,6 +1194,14 @@ priv fn runs_saved_query(tab: QueryTab) -> bool {
     tab.saved_query_name.is_some() && !tab.dirty
 }
 
+priv fn set_tab_error(mut app: StudioApp, message: str) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.workspaces[wi].tabs[ti].status_text = message.clone()
+    app.workspaces[wi].tabs[ti].is_error = true
+    app.error_toast = .Some(message.clone())
+}
+
 priv fn queue_run(mut app: StudioApp) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
@@ -1000,8 +1209,7 @@ priv fn queue_run(mut app: StudioApp) {
     let ws_engine: domain.EngineKind = app.workspaces[wi].engine
     let ws_conn_id: str = app.workspaces[wi].connection_id.clone()
     if tab.sql.trim().is_empty() {
-        app.workspaces[wi].tabs[ti].status_text = "Enter SQL before running"
-        app.workspaces[wi].tabs[ti].is_error = true
+        set_tab_error(mut app, "Enter SQL before running")
         return
     }
     let saved: bool = runs_saved_query(tab)
@@ -1017,6 +1225,18 @@ priv fn queue_run(mut app: StudioApp) {
     app.workspaces[wi].tabs[ti].is_error = false
     app.workspaces[wi].tabs[ti].result_tab = .Table
     app.workspaces[wi].tabs[ti].result_json = ""
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.expression_editor = .None
+    let view: result_view.GridView = result_view.GridView {
+        sort: tab.view_sorts.clone()
+        filters: tab.view_filters.clone()
+        expressions: tab.view_expressions.clone()
+    }
+    let view_columns: Vec<domain.ColumnMeta> = match tab.result {
+        .Some(r) => r.columns.clone()
+        .None => []
+    }
     app.pending_actions.push(PendingAction {
         kind: if saved { "run" } else { "run_sql" }
         engine: engine_slug(ws_engine)
@@ -1027,6 +1247,8 @@ priv fn queue_run(mut app: StudioApp) {
         param_name: primary_name
         param_value: primary_value
         param_pairs: move pairs
+        view: move view
+        view_columns: move view_columns
     })
 }
 
@@ -1036,11 +1258,12 @@ priv fn queue_save(mut app: StudioApp) {
     let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
     let ws_engine: domain.EngineKind = app.workspaces[wi].engine
     if tab.sql.trim().is_empty() {
-        app.workspaces[wi].tabs[ti].status_text = "Enter SQL before saving"
-        app.workspaces[wi].tabs[ti].is_error = true
+        set_tab_error(mut app, "Enter SQL before saving")
         return
     }
     let save_name: str = active_query_slug(tab)
+    let display_title: str = if tab.title.trim().is_empty() { save_name.clone() } else { tab.title.clone() }
+    remember_query_title(mut app, wi, save_name, display_title)
     let detected: Vec<str> = extract_sql_params(tab.sql)
     let pairs: Vec<ParamDraft> = tab.params.clone()
     let primary_name: str = if pairs.is_empty() { "" } else { pairs[0].name.clone() }
@@ -1060,6 +1283,223 @@ priv fn queue_save(mut app: StudioApp) {
     })
 }
 
+priv fn completion_dialect(engine: domain.EngineKind) -> sql_intel.Dialect {
+    match engine {
+        .ClickHouse => .ClickHouse
+        .Postgres => .Postgres
+    }
+}
+
+pub fn StudioApp.dismiss_completion(mut app: StudioApp) {
+    if !app.completion_open && app.completion_items.is_empty() {
+        return
+    }
+    app.completion_open = false
+    app.completion_items = []
+    app.completion_selected = 0u64
+    app.completion_start = 0u64
+    app.completion_end = 0u64
+}
+
+priv fn completion_request_for(
+    app: StudioApp,
+    sql: str,
+    offset: u64,
+    kind: sql_intel.TriggerKind,
+) -> sql_intel.CompletionRequest {
+    let wi: u64 = app.active_ws
+    let engine: domain.EngineKind = app.workspaces[wi].engine
+    let tab_id: u64 = app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].id
+    sql_intel.CompletionRequest {
+        document: sql_intel.DocumentSnapshot {
+            id: "tab:$tab_id"
+            version: 0u64
+            text: sql.clone()
+        }
+        offset
+        dialect: completion_dialect(engine)
+        trigger: sql_intel.CompletionTrigger { kind, character: "" }
+    }
+}
+
+priv fn apply_completion_list(mut app: StudioApp, list: sql_intel.CompletionList) {
+    if list.items.is_empty() {
+        app.dismiss_completion()
+        return
+    }
+    let first: sql_intel.CompletionItem = list.items[0].clone()
+    app.completion_open = true
+    app.completion_items = list.items.clone()
+    app.completion_selected = 0u64
+    app.completion_start = first.text_edit.start
+    app.completion_end = first.text_edit.end
+}
+
+pub fn StudioApp.update_completion_for_typing(mut app: StudioApp) {
+    if app.connection_open || app.focus != .SqlEditor {
+        app.dismiss_completion()
+        return
+    }
+    let wi: u64 = app.active_ws
+    if wi >= app.workspaces.len() {
+        app.dismiss_completion()
+        return
+    }
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if ti >= app.workspaces[wi].tabs.len() {
+        app.dismiss_completion()
+        return
+    }
+    let sql: str = app.workspaces[wi].tabs[ti].sql.clone()
+    let caret: u64 = clamp_caret(sql, app.workspaces[wi].tabs[ti].caret)
+    let dialect: sql_intel.Dialect = completion_dialect(app.workspaces[wi].engine)
+    let .Some(ctx) = sql_intel.analyze(sql, caret, dialect) else {
+        app.dismiss_completion()
+        return
+    }
+    let at_dot: bool = caret > 0u64 && sql.byte(caret - 1u64) == '.'
+    let opens_on_empty: bool = (at_dot && !ctx.qualifier.is_empty()) || ctx.expected == .Relation
+    if ctx.prefix.is_empty() && !opens_on_empty {
+        app.dismiss_completion()
+        return
+    }
+    let request: sql_intel.CompletionRequest = completion_request_for(app, sql, caret, .Typing)
+    let list: sql_intel.CompletionList = sql_intel.complete_from_context(
+        app.workspaces[wi].catalog,
+        request,
+        ctx,
+    )
+    apply_completion_list(mut app, list)
+}
+
+pub fn StudioApp.invoke_completion(mut app: StudioApp) -> bool {
+    if app.connection_open || app.focus != .SqlEditor {
+        app.dismiss_completion()
+        return false
+    }
+    let wi: u64 = app.active_ws
+    if wi >= app.workspaces.len() {
+        return false
+    }
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if ti >= app.workspaces[wi].tabs.len() {
+        return false
+    }
+    let sql: str = app.workspaces[wi].tabs[ti].sql.clone()
+    let caret: u64 = clamp_caret(sql, app.workspaces[wi].tabs[ti].caret)
+    let dialect: sql_intel.Dialect = completion_dialect(app.workspaces[wi].engine)
+    let .Some(ctx) = sql_intel.analyze(sql, caret, dialect) else {
+        app.dismiss_completion()
+        return false
+    }
+    let request: sql_intel.CompletionRequest = completion_request_for(app, sql, caret, .Invoked)
+    let list: sql_intel.CompletionList = sql_intel.complete_from_context(
+        app.workspaces[wi].catalog,
+        request,
+        ctx,
+    )
+    apply_completion_list(mut app, list)
+    app.completion_open
+}
+
+pub fn StudioApp.move_completion_selection(mut app: StudioApp, delta: i64) -> bool {
+    if !app.completion_open || app.completion_items.is_empty() {
+        return false
+    }
+    let len: u64 = app.completion_items.len()
+    let cur: u64 = if app.completion_selected < len { app.completion_selected } else { 0u64 }
+    let next: u64 = if delta < 0i64 {
+        let step: u64 = (0i64 - delta).to_u64()
+        if step >= cur { 0u64 } else { cur - step }
+    } else {
+        let step: u64 = delta.to_u64()
+        let raw: u64 = cur + step
+        if raw >= len { len - 1u64 } else { raw }
+    }
+    app.completion_selected = next
+    true
+}
+
+pub fn StudioApp.select_completion(mut app: StudioApp, index: u64) -> bool {
+    if !app.completion_open || index >= app.completion_items.len() {
+        return false
+    }
+    app.completion_selected = index
+    true
+}
+
+pub fn StudioApp.accept_completion_index(mut app: StudioApp, index: u64) -> bool {
+    if !app.completion_open || index >= app.completion_items.len() {
+        return false
+    }
+    let item: sql_intel.CompletionItem = app.completion_items[index].clone()
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let sql: str = app.workspaces[wi].tabs[ti].sql.clone()
+    let n: u64 = sql.len()
+    let raw_start: u64 = if item.text_edit.start > n { n } else { item.text_edit.start }
+    let raw_end: u64 = if item.text_edit.end > n { n } else { item.text_edit.end }
+    let start: u64 = clamp_caret(sql, if raw_start < raw_end { raw_start } else { raw_end })
+    let end: u64 = clamp_caret(sql, if raw_start < raw_end { raw_end } else { raw_start })
+    let before: str = sql[0u64..start].clone()
+    let after: str = sql[end..n].clone()
+    let new_text: str = item.text_edit.new_text.clone()
+    app.workspaces[wi].tabs[ti].sql = "${before}${new_text}${after}"
+    app.workspaces[wi].tabs[ti].caret = start + new_text.len()
+    app.workspaces[wi].tabs[ti].dirty = true
+    app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
+    app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+    app.workspaces[wi].tabs[ti].is_error = false
+    app.dismiss_completion()
+    invalidate_view_for_sql_edit(mut app)
+    sync_tab_params(mut app)
+    true
+}
+
+pub fn StudioApp.accept_completion(mut app: StudioApp) -> bool {
+    if !app.completion_open {
+        return false
+    }
+    let index: u64 = app.completion_selected
+    app.accept_completion_index(index)
+}
+
+pub fn StudioApp.completion_view(app: StudioApp) -> CompletionState {
+    let options: Vec<CompletionOption> = []
+    for item in app.completion_items {
+        options.push(CompletionOption {
+            label: item.label.clone()
+            kind: sql_intel.completion_kind_label(item.kind)
+            detail: item.detail.clone()
+            documentation: item.documentation.clone()
+            new_text: item.text_edit.new_text.clone()
+        })
+    }
+    let caret: u64 = 0u64
+    let wi: u64 = app.active_ws
+    if wi < app.workspaces.len() {
+        let ti: u64 = app.workspaces[wi].active_tab_idx
+        if ti < app.workspaces[wi].tabs.len() {
+            caret = clamp_caret(
+                app.workspaces[wi].tabs[ti].sql,
+                app.workspaces[wi].tabs[ti].caret,
+            )
+        }
+    }
+    CompletionState {
+        open: app.completion_open
+        selected: app.completion_selected
+        start: app.completion_start
+        end: app.completion_end
+        caret
+        items: move options
+    }
+}
+
+pub fn StudioApp.completion_state_json(app: StudioApp) -> str {
+    std.json.encode<CompletionState>(app.completion_view())
+}
+
 pub fn StudioApp.insert_text(mut app: StudioApp, text: str) {
     if text.is_empty() || (app.connection_open && app.connecting) {
         return
@@ -1068,6 +1508,13 @@ pub fn StudioApp.insert_text(mut app: StudioApp, text: str) {
     let ti: u64 = app.workspaces[wi].active_tab_idx
     match app.focus {
         .SqlEditor => {
+            app.dismiss_completion()
+            app.cell_menu = .None
+            app.column_menu = .None
+            app.expression_editor = .None
+            app.workspaces[wi].tabs[ti].view_sorts = []
+            app.workspaces[wi].tabs[ti].view_filters = []
+            app.workspaces[wi].tabs[ti].view_expressions = []
             let cur_sql: str = app.workspaces[wi].tabs[ti].sql.clone()
             let p: u64 = clamp_caret(cur_sql, app.workspaces[wi].tabs[ti].caret)
             let before: str = cur_sql[0u64..p].clone()
@@ -1081,10 +1528,9 @@ pub fn StudioApp.insert_text(mut app: StudioApp, text: str) {
             sync_tab_params(mut app)
         }
         .QueryName => {
-            let clean: str = sanitize_query_name(text)
             let cur_title: str = app.workspaces[wi].tabs[ti].title.clone()
-            if !clean.is_empty() && cur_title.len() + clean.len() <= 64u64 {
-                app.workspaces[wi].tabs[ti].title = "${cur_title}${clean}"
+            if !text.is_empty() && cur_title.len() + text.len() <= 64u64 {
+                app.workspaces[wi].tabs[ti].title = "${cur_title}${text}"
                 app.workspaces[wi].tabs[ti].saved_query_name = .None
                 app.workspaces[wi].tabs[ti].dirty = true
                 app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
@@ -1154,18 +1600,22 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
         return
     }
     if key_code == KEY_NEW_QUERY_SHORTCUT {
+        app.dismiss_completion()
         open_new_tab_in_active(mut app)
         return
     }
     if key_code == KEY_SIDEBAR_SHORTCUT && !app.is_mobile() {
+        app.dismiss_completion()
         app.show_explorer = !app.show_explorer
         return
     }
     if key_code == KEY_RUN_SHORTCUT || (key_code == KEY_ENTER && (mods & 9u32) != 0u32) {
+        app.dismiss_completion()
         queue_run(mut app)
         return
     }
     if key_code == KEY_SAVE_SHORTCUT {
+        app.dismiss_completion()
         queue_save(mut app)
         return
     }
@@ -1174,6 +1624,26 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
         return
     }
     if key_code == KEY_ESCAPE {
+        if app.expression_editor.is_some() {
+            app.expression_editor = .None
+            return
+        }
+        if app.column_menu.is_some() {
+            app.column_menu = .None
+            return
+        }
+        if app.cell_menu.is_some() {
+            app.cell_menu = .None
+            return
+        }
+        if app.completion_open {
+            app.dismiss_completion()
+            return
+        }
+        if app.error_toast.is_some() {
+            app.dismiss_error_toast()
+            return
+        }
         app.focus = .None
         app.service_menu_open = false
         return
@@ -1183,6 +1653,24 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
     let ti: u64 = app.workspaces[wi].active_tab_idx
     match app.focus {
         .SqlEditor => {
+            if app.completion_open {
+                if key_code == KEY_UP {
+                    let _ = app.move_completion_selection(-1i64)
+                    return
+                } else if key_code == KEY_DOWN {
+                    let _ = app.move_completion_selection(1i64)
+                    return
+                } else if key_code == KEY_PAGE_UP {
+                    let _ = app.move_completion_selection(-8i64)
+                    return
+                } else if key_code == KEY_PAGE_DOWN {
+                    let _ = app.move_completion_selection(8i64)
+                    return
+                } else if key_code == KEY_ENTER || key_code == KEY_TAB {
+                    let _ = app.accept_completion()
+                    return
+                }
+            }
             let cur_sql: str = app.workspaces[wi].tabs[ti].sql.clone()
             let cur_caret: u64 = app.workspaces[wi].tabs[ti].caret
             if key_code == KEY_BACKSPACE {
@@ -1192,10 +1680,19 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
                     let before: str = cur_sql[0u64..prev].clone()
                     let after: str = cur_sql[p..cur_sql.len()].clone()
                     app.workspaces[wi].tabs[ti].sql = "${before}${after}"
+                    app.workspaces[wi].tabs[ti].view_sorts = []
+                    app.workspaces[wi].tabs[ti].view_filters = []
+                    app.workspaces[wi].tabs[ti].view_expressions = []
+                    app.cell_menu = .None
+                    app.column_menu = .None
+                    app.expression_editor = .None
                     app.workspaces[wi].tabs[ti].caret = prev
                     app.workspaces[wi].tabs[ti].dirty = true
                     app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
                     sync_tab_params(mut app)
+                    app.update_completion_for_typing()
+                } else {
+                    app.dismiss_completion()
                 }
             } else if key_code == KEY_DELETE {
                 let p: u64 = clamp_caret(cur_sql, cur_caret)
@@ -1204,23 +1701,37 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
                     let before: str = cur_sql[0u64..p].clone()
                     let after: str = cur_sql[next..cur_sql.len()].clone()
                     app.workspaces[wi].tabs[ti].sql = "${before}${after}"
+                    app.workspaces[wi].tabs[ti].view_sorts = []
+                    app.workspaces[wi].tabs[ti].view_filters = []
+                    app.workspaces[wi].tabs[ti].view_expressions = []
+                    app.cell_menu = .None
+                    app.column_menu = .None
+                    app.expression_editor = .None
                     app.workspaces[wi].tabs[ti].dirty = true
                     app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
                     sync_tab_params(mut app)
+                    app.update_completion_for_typing()
+                } else {
+                    app.dismiss_completion()
                 }
             } else if key_code == KEY_ENTER {
                 app.insert_text("\n")
             } else if key_code == KEY_TAB {
                 app.insert_text("  ")
             } else if key_code == KEY_LEFT {
+                app.dismiss_completion()
                 app.workspaces[wi].tabs[ti].caret = prev_char_boundary(cur_sql, cur_caret)
             } else if key_code == KEY_RIGHT {
+                app.dismiss_completion()
                 app.workspaces[wi].tabs[ti].caret = next_char_boundary(cur_sql, cur_caret)
             } else if key_code == KEY_HOME {
+                app.dismiss_completion()
                 app.workspaces[wi].tabs[ti].caret = line_start_offset(cur_sql, cur_caret)
             } else if key_code == KEY_END {
+                app.dismiss_completion()
                 app.workspaces[wi].tabs[ti].caret = line_end_offset(cur_sql, cur_caret)
             } else if key_code == KEY_UP {
+                app.dismiss_completion()
                 let cur_start: u64 = line_start_offset(cur_sql, cur_caret)
                 if cur_start > 0u64 {
                     let col: u64 = cur_caret - cur_start
@@ -1233,6 +1744,7 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
                     app.workspaces[wi].tabs[ti].caret = 0u64
                 }
             } else if key_code == KEY_DOWN {
+                app.dismiss_completion()
                 let cur_start: u64 = line_start_offset(cur_sql, cur_caret)
                 let cur_end: u64 = line_end_offset(cur_sql, cur_caret)
                 let n: u64 = cur_sql.len()
@@ -1427,7 +1939,7 @@ pub fn highlight_sql_line(line: str) -> Vec<(str, syntax.Tone)> {
     out
 }
 
-priv fn tone_color(tone: syntax.Tone) -> ui.Color {
+pub fn tone_color(tone: syntax.Tone) -> ui.Color {
     match tone {
         .Keyword => ui.Color.srgb(122u8, 174u8, 248u8, 1.0)
         .StringLit => ui.Color.srgb(134u8, 239u8, 172u8, 1.0)
@@ -1493,7 +2005,6 @@ pub fn StudioApp.apply_services_json(mut app: StudioApp, raw: str) -> bool {
 
 pub fn StudioApp.apply_queries_json(mut app: StudioApp, raw: str) -> bool {
     let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
     let decoded: Vec<domain.SavedQuery> = try {
         let env: QueriesEnvelope = std.json.decode<QueriesEnvelope>(raw)?
         env.queries
@@ -1503,8 +2014,7 @@ pub fn StudioApp.apply_queries_json(mut app: StudioApp, raw: str) -> bool {
                 std.json.decode<Vec<domain.SavedQuery>>(raw)?
             } catch {
                 std.json.Bad { .. } => {
-                    app.workspaces[wi].tabs[ti].status_text = "Failed to decode Saved Queries JSON"
-                    app.workspaces[wi].tabs[ti].is_error = true
+                    set_tab_error(mut app, "Failed to decode Saved Queries JSON")
                     return false
                 }
             }
@@ -1516,7 +2026,6 @@ pub fn StudioApp.apply_queries_json(mut app: StudioApp, raw: str) -> bool {
 
 pub fn StudioApp.apply_schema_json(mut app: StudioApp, raw: str) -> bool {
     let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
     let decoded: Vec<domain.TableMeta> = try {
         let env: SchemaEnvelope = std.json.decode<SchemaEnvelope>(raw)?
         env.tables
@@ -1526,14 +2035,19 @@ pub fn StudioApp.apply_schema_json(mut app: StudioApp, raw: str) -> bool {
                 std.json.decode<Vec<domain.TableMeta>>(raw)?
             } catch {
                 std.json.Bad { .. } => {
-                    app.workspaces[wi].tabs[ti].status_text = "Failed to decode Schema JSON"
-                    app.workspaces[wi].tabs[ti].is_error = true
+                    set_tab_error(mut app, "Failed to decode Schema JSON")
                     return false
                 }
             }
         }
     }
+    let next_version: u64 = app.workspaces[wi].catalog.version + 1u64
+    let epoch: u64 = app.connection_epoch
+    let engine: domain.EngineKind = app.workspaces[wi].engine
+    let catalog: sql_intel.CatalogSnapshot = build_catalog(engine, decoded.view_of(), next_version, epoch)
     app.workspaces[wi].tables = move decoded
+    app.workspaces[wi].catalog = catalog
+    app.dismiss_completion()
     if app.workspaces[wi].selected_db is .Some(sel_db) {
         let dbs: Vec<str> = distinct_databases(app.workspaces[wi].tables.view_of())
         let still_exists: bool = for d in dbs {
@@ -1569,12 +2083,13 @@ pub fn StudioApp.set_result_search(mut app: StudioApp, filter: str) {
 }
 
 // Materialize the filtered rows only while JSON is visible, never per GPU frame.
+// Cap at 1,000 rows so large query results (e.g. 500k rows) stay responsive.
 priv fn StudioApp.refresh_json_view(mut app: StudioApp) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     let text: str = if app.workspaces[wi].tabs[ti].result_tab == .Json {
         match app.workspaces[wi].tabs[ti].result {
-            .Some(res) => rows_json(res, app.workspaces[wi].tabs[ti].result_search)
+            .Some(res) => rows_json_capped(res, app.workspaces[wi].tabs[ti].result_search, 1000u64)
             .None => ""
         }
     } else { "" }
@@ -1587,18 +2102,9 @@ priv fn queue_json_copy(mut app: StudioApp) {
     app.pending_actions.push(PendingAction { kind: "copy_result_json" })
 }
 
-pub fn StudioApp.apply_result_json(mut app: StudioApp, raw: str) -> bool {
+pub fn StudioApp.apply_result(mut app: StudioApp, move decoded: domain.QueryResult) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
-    let decoded: domain.QueryResult = try {
-        std.json.decode<domain.QueryResult>(raw)?
-    } catch {
-        std.json.Bad { .. } => {
-            app.workspaces[wi].tabs[ti].status_text = "Failed to decode QueryResult JSON"
-            app.workspaces[wi].tabs[ti].is_error = true
-            return false
-        }
-    }
     let rows: u64 = decoded.row_count
     let cols: u64 = decoded.columns.len()
     let ms: Option<u64> = app.pending_exec_ms
@@ -1614,9 +2120,24 @@ pub fn StudioApp.apply_result_json(mut app: StudioApp, raw: str) -> bool {
         .None => "$rows rows • $cols cols"
     }
     app.workspaces[wi].tabs[ti].is_error = false
+    app.error_toast = .None
+    app.cell_menu = .None
+    sanitize_view_state(mut app, wi, ti)
     if app.is_mobile() {
         app.mobile_tab = .Results
     }
+}
+
+pub fn StudioApp.apply_result_json(mut app: StudioApp, raw: str) -> bool {
+    let decoded: domain.QueryResult = try {
+        std.json.decode<domain.QueryResult>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            set_tab_error(mut app, "Failed to decode QueryResult JSON")
+            return false
+        }
+    }
+    app.apply_result(move decoded)
     true
 }
 
@@ -1627,8 +2148,7 @@ pub fn StudioApp.apply_saved_query_json(mut app: StudioApp, raw: str) -> bool {
         std.json.decode<domain.SavedQuery>(raw)?
     } catch {
         std.json.Bad { .. } => {
-            app.workspaces[wi].tabs[ti].status_text = "Failed to decode saved query response"
-            app.workspaces[wi].tabs[ti].is_error = true
+            set_tab_error(mut app, "Failed to decode saved query response")
             return false
         }
     }
@@ -1638,13 +2158,24 @@ pub fn StudioApp.apply_saved_query_json(mut app: StudioApp, raw: str) -> bool {
         .Some(sig) => "${sig.alg} • v$qver ✓"
         .None => "v$qver"
     }
-    app.workspaces[wi].tabs[ti].title = qname.clone()
+    let cur_title: str = app.workspaces[wi].tabs[ti].title.clone()
+    let mapped_title: str = query_display_title(app.workspaces[wi], qname)
+    let title_matches: bool = !cur_title.trim().is_empty() && sanitize_query_name(cur_title) == qname
+    let display_title: str = if mapped_title != qname {
+        mapped_title
+    } else if title_matches {
+        cur_title
+    } else {
+        qname.clone()
+    }
+    app.workspaces[wi].tabs[ti].title = display_title.clone()
     app.workspaces[wi].tabs[ti].saved_query_name = .Some(qname.clone())
     app.workspaces[wi].tabs[ti].saved_version = .Some(qver)
     app.workspaces[wi].tabs[ti].dirty = false
     app.workspaces[wi].tabs[ti].signature_badge = badge
-    app.workspaces[wi].tabs[ti].status_text = "Saved & signed $qname v$qver (ML-DSA-65)"
+    app.workspaces[wi].tabs[ti].status_text = "Saved & signed $display_title v$qver (ML-DSA-65)"
     app.workspaces[wi].tabs[ti].is_error = false
+    remember_query_title(mut app, wi, qname, display_title)
 
     let replaced: bool = for i in 0u64..app.workspaces[wi].queries.len() {
         if app.workspaces[wi].queries[i].name == qname {
@@ -1661,6 +2192,8 @@ pub fn StudioApp.apply_saved_query_json(mut app: StudioApp, raw: str) -> bool {
 }
 
 priv fn select_or_create_workspace(mut app: StudioApp, resp: ConnectionResponse) {
+    app.dismiss_completion()
+    clear_view_overlays(mut app)
     let ws_id: str = match resp.active_service_id {
         .Some(sid) => if sid.is_empty() { resp.connection_id.clone() } else { sid.clone() }
         .None => resp.connection_id.clone()
@@ -1754,6 +2287,12 @@ priv fn ingest_connection_status(mut app: StudioApp, raw: str, switch_response: 
 
     let changed: bool = prev_conn_id.is_empty() || prev_conn_id != response.connection_id || prev_epoch != response.epoch
     select_or_create_workspace(mut app, response)
+    let active: u64 = app.active_ws
+    let active_engine: domain.EngineKind = app.workspaces[active].engine
+    let active_default_db: str = catalog_default_database(active_engine)
+    app.workspaces[active].catalog.connection_epoch = app.connection_epoch
+    app.workspaces[active].catalog.default_database = active_default_db
+    app.dismiss_completion()
 
     if switch_response {
         app.connecting = false
@@ -1798,10 +2337,26 @@ pub fn StudioApp.set_error(mut app: StudioApp, message: str) {
         app.connection_state = "Unavailable"
         app.connection_open = true
     }
+    set_tab_error(mut app, message)
+}
+
+/// Clears the inline Query Error banner and its transient toast for the active tab.
+pub fn StudioApp.dismiss_error(mut app: StudioApp) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
-    app.workspaces[wi].tabs[ti].status_text = message.clone()
-    app.workspaces[wi].tabs[ti].is_error = true
+    if app.workspaces[wi].tabs[ti].is_error {
+        app.workspaces[wi].tabs[ti].is_error = false
+        app.workspaces[wi].tabs[ti].status_text = match app.workspaces[wi].tabs[ti].result {
+            .Some(r) => "${r.row_count} rows • ${r.columns.len()} cols"
+            .None => "Ready"
+        }
+    }
+    app.error_toast = .None
+}
+
+/// Clears only the error toast while leaving the inline Query Error banner visible.
+pub fn StudioApp.dismiss_error_toast(mut app: StudioApp) {
+    app.error_toast = .None
 }
 
 pub fn StudioApp.reject_connection(mut app: StudioApp, message: str) {
@@ -1812,6 +2367,7 @@ pub fn StudioApp.reject_connection(mut app: StudioApp, message: str) {
 }
 
 pub fn StudioApp.open_connection(mut app: StudioApp) {
+    app.dismiss_completion()
     app.connection_open = true
     app.service_menu_open = false
     app.focus = .Connection
@@ -1831,6 +2387,7 @@ pub fn StudioApp.dismiss_connection(mut app: StudioApp) {
     if app.connecting {
         return
     }
+    app.dismiss_completion()
     app.connection_open = false
     app.connection_fields[3] = ""
     app.focus = .None
@@ -1967,6 +2524,7 @@ pub fn StudioApp.submit_connection(mut app: StudioApp) {
             kind: "connect"
             connection_target: "custom"
             engine: engine_slug(app.draft_engine)
+            service_name: app.connection_fields[5].trim()
             host: parts.0
             port: parts.1
             user: parts.2
@@ -1982,6 +2540,7 @@ pub fn StudioApp.connect_to_service(mut app: StudioApp, id: str) {
         return
     }
     app.connecting = true
+    app.dismiss_completion()
     app.service_menu_open = false
     app.dialog_status = "Connecting to service..."
     app.dialog_is_error = false
@@ -2003,8 +2562,17 @@ pub fn StudioApp.delete_service(mut app: StudioApp, id: str) {
 }
 
 pub fn StudioApp.set_sql(mut app: StudioApp, sql: str) {
+    app.dismiss_completion()
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.expression_editor = .None
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
+    if app.workspaces[wi].tabs[ti].sql != sql {
+        app.workspaces[wi].tabs[ti].view_sorts = []
+        app.workspaces[wi].tabs[ti].view_filters = []
+        app.workspaces[wi].tabs[ti].view_expressions = []
+    }
     app.workspaces[wi].tabs[ti].sql = sql.clone()
     app.workspaces[wi].tabs[ti].caret = sql.len()
     app.workspaces[wi].tabs[ti].dirty = true
@@ -2012,21 +2580,81 @@ pub fn StudioApp.set_sql(mut app: StudioApp, sql: str) {
     sync_tab_params(mut app)
 }
 
+pub fn StudioApp.set_sql_with_caret(mut app: StudioApp, sql: str, caret: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let clamped: u64 = clamp_caret(sql, caret)
+    app.focus = .SqlEditor
+    if sql != app.workspaces[wi].tabs[ti].sql {
+        app.workspaces[wi].tabs[ti].sql = sql.clone()
+        app.workspaces[wi].tabs[ti].caret = clamped
+        app.workspaces[wi].tabs[ti].dirty = true
+        app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
+        app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+        app.workspaces[wi].tabs[ti].is_error = false
+        app.cell_menu = .None
+        app.column_menu = .None
+        app.expression_editor = .None
+        app.workspaces[wi].tabs[ti].view_sorts = []
+        app.workspaces[wi].tabs[ti].view_filters = []
+        app.workspaces[wi].tabs[ti].view_expressions = []
+        sync_tab_params(mut app)
+        app.update_completion_for_typing()
+    } else {
+        if app.completion_open && app.workspaces[wi].tabs[ti].caret != clamped {
+            app.dismiss_completion()
+        }
+        app.workspaces[wi].tabs[ti].caret = clamped
+    }
+}
+
+pub fn StudioApp.set_sql_caret(mut app: StudioApp, caret: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let clamped: u64 = clamp_caret(app.workspaces[wi].tabs[ti].sql, caret)
+    if app.completion_open && app.workspaces[wi].tabs[ti].caret != clamped {
+        app.dismiss_completion()
+    }
+    app.focus = .SqlEditor
+    app.workspaces[wi].tabs[ti].caret = clamped
+}
+
+pub fn StudioApp.set_resource_search(mut app: StudioApp, filter: str) {
+    let wi: u64 = app.active_ws
+    app.dismiss_completion()
+    app.focus = .ResourceSearch
+    app.workspaces[wi].resource_search = filter.clone()
+}
+
 pub fn StudioApp.set_query_name(mut app: StudioApp, name: str) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.dismiss_completion()
+    app.focus = .QueryName
     app.workspaces[wi].tabs[ti].title = name.clone()
     app.workspaces[wi].tabs[ti].saved_query_name = .None
     app.workspaces[wi].tabs[ti].dirty = true
+    app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
 }
 
 pub fn StudioApp.set_param_value(mut app: StudioApp, value: str) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     let idx: u64 = app.workspaces[wi].tabs[ti].focused_param
+    app.set_param_value_at(idx, value)
+}
+
+pub fn StudioApp.set_param_value_at(mut app: StudioApp, idx: u64, value: str) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.dismiss_completion()
     if idx < app.workspaces[wi].tabs[ti].params.len() {
+        app.workspaces[wi].tabs[ti].focused_param = idx
+        app.focus = .ParamValue
         let pname: str = app.workspaces[wi].tabs[ti].params[idx].name.clone()
-        app.workspaces[wi].tabs[ti].params[idx] = ParamDraft { name: pname, value: value.clone() }
+        app.workspaces[wi].tabs[ti].params[idx] = ParamDraft { name: pname.clone(), value: value.clone() }
+        app.workspaces[wi].tabs[ti].status_text = "Param :${pname} = ${value}"
+        app.workspaces[wi].tabs[ti].is_error = false
     }
 }
 
@@ -2043,7 +2671,15 @@ pub fn StudioApp.take_pending_action_json(mut app: StudioApp) -> Option<str> {
     .Some(std.json.encode(first))
 }
 
+priv fn clear_view_overlays(mut app: StudioApp) {
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.expression_editor = .None
+}
+
 priv fn open_new_tab_in_active(mut app: StudioApp) {
+    app.dismiss_completion()
+    clear_view_overlays(mut app)
     let wi: u64 = app.active_ws
     let seq: u64 = app.workspaces[wi].next_tab_seq
     app.workspaces[wi].next_tab_seq = seq + 1u64
@@ -2062,6 +2698,8 @@ priv fn close_tab_in_active(mut app: StudioApp, idx: u64) {
     if idx >= count {
         return
     }
+    app.dismiss_completion()
+    clear_view_overlays(mut app)
     if count == 1u64 {
         let seq: u64 = app.workspaces[wi].next_tab_seq
         app.workspaces[wi].next_tab_seq = seq + 1u64
@@ -2088,6 +2726,8 @@ priv fn close_tab_in_active(mut app: StudioApp, idx: u64) {
 }
 
 priv fn open_saved_query_tab(mut app: StudioApp, qidx: u64) {
+    app.dismiss_completion()
+    clear_view_overlays(mut app)
     let wi: u64 = app.active_ws
     if qidx >= app.workspaces[wi].queries.len() {
         return
@@ -2118,7 +2758,7 @@ priv fn open_saved_query_tab(mut app: StudioApp, qidx: u64) {
             let sql_len: u64 = q.sql.len()
             app.workspaces[wi].tabs.push(QueryTab {
                 id: seq
-                title: q.name.clone()
+                title: query_display_title(app.workspaces[wi], q.name)
                 description: q.description.clone()
                 sql: q.sql.clone()
                 caret: sql_len
@@ -2177,6 +2817,8 @@ priv struct ConsoleStyles {
     shortcut: ui.StyleId
     qtab_active: ui.StyleId
     qtab_idle: ui.StyleId
+    qtab_title_active: ui.StyleId
+    qtab_title_idle: ui.StyleId
     qtab_close: ui.StyleId
     qtab_close_idle: ui.StyleId
     qtab_add: ui.StyleId
@@ -2245,7 +2887,7 @@ priv struct ConsoleStyles {
     empty_box: ui.StyleId
 }
 
-priv fn tab_close_style(bg: ui.Color, ink: ui.Color, hover: ui.Color) -> ui.Style {
+priv fn tab_close_style(bg: ui.Color, ink: ui.Color, hover: ui.Color, pad: ui.Insets) -> ui.Style {
     ui.Style {
         bg: .Some(bg),
         hover_bg: .Some(bg),
@@ -2253,11 +2895,29 @@ priv fn tab_close_style(bg: ui.Color, ink: ui.Color, hover: ui.Color) -> ui.Styl
         color: .Some(ink),
         hover_color: .Some(hover),
         text_align: .Some(.Center),
+        pad,
         font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true },
     }
 }
 
-priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> ConsoleStyles {
+priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: bool) -> ConsoleStyles {
+    let tab_height: f32 = if mobile { 40.0 } else { TOP_TAB_BAR_H }
+    // Native button labels start at the top of their text box.
+    let tab_pad: f32 = if native { (tab_height - 14.0) / 2.0 } else { 0.0 }
+    let tab_icon_pad: ui.Insets = if native { ui.Insets.xy(0.0, (tab_height - 17.0) / 2.0) } else { ui.Insets.unset() }
+    let tab_close_pad: ui.Insets = ui.Insets {
+        left: 0.0
+        top: if native { (tab_height - 17.0) / 2.0 } else { 0.0 }
+        right: 6.0
+        bottom: if native { (tab_height - 17.0) / 2.0 } else { 0.0 }
+    }
+    let shortcut_pad: ui.Insets = ui.Insets {
+        left: 10.0
+        top: if native { 6.0 } else { 0.0 }
+        right: 10.0
+        bottom: if native { 6.0 } else { 0.0 }
+    }
+    let sidebar_pad_x: f32 = if compact { 10.0 } else { 14.0 }
     let bg_canvas: ui.Color = ui.Color.srgb(26u8, 26u8, 24u8, 1.0)
     let bg_tabstrip: ui.Color = ui.Color.srgb(27u8, 27u8, 25u8, 1.0)
     let bg_editor: ui.Color = ui.Color.srgb(32u8, 32u8, 29u8, 1.0)       // #20201d warm editor+toolbar+active tab
@@ -2327,60 +2987,66 @@ priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> Consol
         })
         sidebar_hdr: v.style(ui.Style {
             bg: .Some(bg_sidebar),
-            pad: ui.Insets { left: if compact { 8.0 } else { 10.0 }, top: 0.0, right: if compact { 8.0 } else { 10.0 }, bottom: 0.0 },
+            pad: ui.Insets { left: sidebar_pad_x, top: 0.0, right: sidebar_pad_x, bottom: 0.0 },
         })
         svc_btn: v.style(ui.Style {
             bg: .Some(bg_input),
             hover_bg: .Some(bg_hover),
             border: .Some(border_strong),
             border_w: 1.0,
-            radius: 5.0,
-            pad: ui.Insets { left: 8.0, top: 5.0, right: 7.0, bottom: 5.0 },
+            radius: 6.0,
+            pad: ui.Insets { left: 10.0, top: 6.0, right: 8.0, bottom: 6.0 },
         })
         refresh_btn: v.style(ui.Style {
             bg: .Some(bg_input),
             hover_bg: .Some(bg_hover),
             border: .Some(border_strong),
             border_w: 1.0,
-            radius: 5.0,
+            radius: 6.0,
             color: .Some(text_primary),
             text_align: .Some(.Center),
+            pad: ui.Insets { left: 0.0, top: if native { 5.0 } else { 0.0 }, right: 0.0, bottom: 0.0 },
             font: ui.Font { face: ui.FACE_REGULAR, size_pt: 17.0, explicit_face: true },
         })
         svc_menu: v.style(ui.Style {
-            bg: .Some(bg_tabstrip),
+            bg: .Some(bg_editor),
             border: .Some(border_strong),
             border_w: 1.0,
-            radius: 6.0,
-            pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+            radius: 8.0,
+            pad: ui.Insets.all(6.0),
+            shadow_blur: 16.0,
+            shadow_dy: 6.0,
+            shadow_alpha: 0.42,
+            overlay: native,
+            blocks_input: native,
         })
         svc_item_active: v.style(ui.Style {
-            bg: .Some(ch_tint),
-            border: .Some(ch_border),
+            bg: .Some(bg_elevated),
+            border: .Some(border_strong),
             border_w: 1.0,
-            radius: 4.0,
-            color: .Some(ch_yellow),
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.0, explicit_face: true },
-        })
-        svc_item_idle: v.style(ui.Style {
-            bg: .Some(bg_tabstrip),
-            hover_bg: .Some(bg_hover),
-            radius: 4.0,
+            radius: 5.0,
             color: .Some(text_primary),
             pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.0, explicit_face: true },
+            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
+        })
+        svc_item_idle: v.style(ui.Style {
+            bg: .Some(bg_editor),
+            hover_bg: .Some(bg_hover),
+            radius: 5.0,
+            color: .Some(text_primary),
+            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
+            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
         })
         svc_new_btn: v.style(ui.Style {
             text_align: .Some(.Center),
             bg: .Some(bg_elevated),
             hover_bg: .Some(bg_hover),
-            border: .Some(hairline),
+            border: .Some(border_strong),
             border_w: 1.0,
-            radius: 4.0,
-            color: .Some(ch_yellow),
-            pad: ui.Insets { left: 7.0, top: 5.0, right: 7.0, bottom: 5.0 },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.0, explicit_face: true },
+            radius: 5.0,
+            color: .Some(text_primary),
+            pad: ui.Insets { left: 8.0, top: if native { 8.0 } else { 5.0 }, right: 8.0, bottom: if native { 8.0 } else { 5.0 } },
+            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
         })
         exp_tab_wrap: v.style(ui.Style {
             bg: .Some(bg_sidebar),
@@ -2405,14 +3071,14 @@ priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> Consol
             border: .Some(border_strong),
             border_w: 1.0,
             radius: 5.0,
-            pad: ui.Insets { left: 8.0, top: 5.0, right: 6.0, bottom: 5.0 },
+            pad: ui.Insets { left: 10.0, top: 6.0, right: 8.0, bottom: 6.0 },
         })
         search_box_focused: v.style(ui.Style {
             bg: .Some(bg_input),
             border: .Some(ch_yellow),
             border_w: 1.0,
             radius: 5.0,
-            pad: ui.Insets { left: 8.0, top: 5.0, right: 6.0, bottom: 5.0 },
+            pad: ui.Insets { left: 10.0, top: 6.0, right: 8.0, bottom: 6.0 },
         })
         search_clear: v.style(ui.Style {
             bg: .Some(bg_input),
@@ -2463,31 +3129,39 @@ priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> Consol
             hover_bg: .Some(bg_hover),
             color: .Some(text_secondary),
             text_align: .Some(.Center),
-            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 },
+            pad: shortcut_pad,
             font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
         })
         qtab_active: v.style(ui.Style {
             bg: .Some(bg_editor),
             color: .Some(text_primary),
-            pad: ui.Insets { left: if compact { 8.0 } else { 12.0 }, top: 0.0, right: if compact { 8.0 } else { 12.0 }, bottom: 0.0 },
-            text_align: .Some(.Center),
+            pad: ui.Insets { left: if compact { 10.0 } else { 12.0 }, top: tab_pad, right: 6.0, bottom: tab_pad },
             font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
         })
         qtab_idle: v.style(ui.Style {
             bg: .Some(bg_tabstrip),
             hover_bg: .Some(bg_elevated),
             color: .Some(text_secondary),
-            pad: ui.Insets { left: if compact { 8.0 } else { 12.0 }, top: 0.0, right: if compact { 8.0 } else { 12.0 }, bottom: 0.0 },
+            pad: ui.Insets { left: if compact { 10.0 } else { 12.0 }, top: tab_pad, right: 6.0, bottom: tab_pad },
             text_align: .Some(.Center),
             font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
         })
-        qtab_close: v.style(tab_close_style(bg_editor, text_dim, text_primary))
-        qtab_close_idle: v.style(tab_close_style(bg_tabstrip, text_dim, text_primary))
+        qtab_title_active: v.style(ui.Style {
+            color: .Some(text_primary),
+            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
+        })
+        qtab_title_idle: v.style(ui.Style {
+            color: .Some(text_secondary),
+            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
+        })
+        qtab_close: v.style(tab_close_style(bg_editor, text_dim, text_primary, tab_close_pad))
+        qtab_close_idle: v.style(tab_close_style(bg_tabstrip, text_dim, text_primary, tab_close_pad))
         qtab_add: v.style(ui.Style {
             bg: .Some(bg_tabstrip),
             hover_bg: .Some(bg_hover),
             color: .Some(text_secondary),
             text_align: .Some(.Center),
+            pad: tab_icon_pad,
             font: ui.Font { face: ui.FACE_REGULAR, size_pt: 14.0, explicit_face: true },
         })
         toolbar: v.style(ui.Style {
@@ -2732,33 +3406,33 @@ priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> Consol
         row_active: v.style(ui.Style {
             bg: .Some(ch_tint),
             radius: 4.0,
-            pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
             color: .Some(ch_yellow),
         })
         row_idle: v.style(ui.Style {
             bg: .Some(bg_sidebar),
             hover_bg: .Some(bg_hover),
             radius: 4.0,
-            pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0 },
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
             color: .Some(text_primary),
         })
         tbl_row: v.style(ui.Style {
             bg: .Some(bg_sidebar),
             hover_bg: .Some(bg_hover),
             radius: 4.0,
-            pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
         })
         tbl_row_expanded: v.style(ui.Style {
             bg: .Some(bg_elevated),
             hover_bg: .Some(bg_hover),
             radius: 4.0,
-            pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 },
+            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
         })
         col_row: v.style(ui.Style {
             bg: .Some(bg_sidebar),
             hover_bg: .Some(bg_hover),
             radius: 3.0,
-            pad: ui.Insets { left: 6.0, top: 2.5, right: 4.0, bottom: 2.5 },
+            pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0 },
         })
         col_name: v.style(ui.Style {
             color: .Some(text_primary),
@@ -2896,90 +3570,129 @@ priv fn build_styles(mut v: ui.View<Msg>, mobile: bool, compact: bool) -> Consol
             border: .Some(hairline),
             border_w: 1.0,
             radius: 6.0,
-            pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 },
+            pad: ui.Insets.all(12.0),
         })
     }
 }
 
-priv fn draw_service_header(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<Msg>, compact: bool) {
+priv fn draw_service_header<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, host: H) {
     let dot_st: ui.StyleId = if s.connection_state == "Connected" || s.connection_state == "Demo/Memory" { st.dot_green } else { st.dot_amber }
     let svc_label: str = if compact && (ws.label == "Local ClickHouse" || ws.label == "Local PostgreSQL") {
         engine_display_name(ws.engine)
     } else {
-        truncate_text(ws.label, if compact { 13u64 } else { 21u64 })
+        truncate_text(ws.label, if compact { 10u64 } else { 15u64 })
     }
-    let inset: f32 = if compact { 8.0 } else { 10.0 }
-
     v.row("sb_top_hdr", ui.Box { w: .Fill, h: .Fixed { pt: TOP_TAB_BAR_H }, gap: 6.0, align: .Center, style: st.sidebar_hdr }) { mut v =>
-        v.row("svc_card", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center, justify: .SpaceBetween, style: st.svc_btn }) { mut v =>
-            v.on_click(Msg.ToggleServiceMenu)
+        v.row("svc_card", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, justify: .SpaceBetween, style: st.svc_btn }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.ToggleServiceMenu))
             v.row("svc_name_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("svc_dot", "●", dot_st)
                 v.text("svc_name", svc_label, st.body_semi)
             }
             v.text("svc_chev", if s.service_menu_open { "▴" } else { "▾" }, st.muted)
         }
-        v.button_box("btn_refresh_schema", "↻", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st.refresh_btn, Msg.RefreshSchema)
+        v.button_box("btn_refresh_schema", "↻", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, st.refresh_btn, host.wrap_msg(Msg.RefreshSchema))
     }
     v.spacer_styled("sb_hdr_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+}
 
-    if s.service_menu_open {
-        v.col("svc_dropdown_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: inset, top: 0.0, right: inset, bottom: 6.0 } }) { mut v =>
-            v.col("svc_dropdown", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st.svc_menu }) { mut v =>
-                for si in 0u64..s.services.len() {
-                    let svc: ServiceInfo = s.services[si].clone()
-                    let is_cur: bool = s.active_service_id == .Some(svc.id.clone())
-                    let item_st: ui.StyleId = if is_cur { st.svc_item_active } else { st.svc_item_idle }
-                    v.row("svc_opt_$si", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: item_st }) { mut v =>
-                        v.on_click(Msg.SwitchToService(si))
-                        v.text("svc_title_$si", truncate_text(svc.name, if compact { 16u64 } else { 23u64 }), if is_cur { st.body_semi } else { st.body })
-                        v.text("svc_tag_$si", engine_short_tag(svc.engine), st.muted)
-                    }
-                }
-                v.button_box("svc_add_new", "Manage services", .Fill, .Fixed { pt: 32.0 }, st.svc_new_btn, Msg.OpenConnection)
-            }
+priv fn draw_service_options<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, host: H) {
+    for si in 0u64..s.services.len() {
+        let svc: ServiceInfo = s.services[si].clone()
+        let is_cur: bool = s.active_service_id == .Some(svc.id.clone())
+        let item_st: ui.StyleId = if is_cur { st.svc_item_active } else { st.svc_item_idle }
+        let tag_st: ui.StyleId = if svc.engine == .Postgres { st.pill_pg } else { st.pill_ch }
+        v.row("svc_opt_$si", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: item_st }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.SwitchToService(si)))
+            v.text("svc_title_$si", truncate_text(svc.name, if compact { 14u64 } else { 20u64 }), if is_cur { st.body_semi } else { st.body })
+            v.text("svc_tag_$si", engine_short_tag(svc.engine), tag_st)
         }
     }
 }
 
-priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<Msg>, compact: bool) {
-    draw_service_header(s, ws, st, mut v, compact)
+priv fn draw_service_menu<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, overlay: bool, host: H) {
+    let inset: f32 = if compact { 10.0 } else { 14.0 }
+    let top: f32 = if overlay { TOP_TAB_BAR_H + 4.0 } else { 0.0 }
+    let wrap_st: ui.StyleId = if overlay {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(26u8, 26u8, 24u8, 0.55))
+            overlay: true
+            blocks_input: true
+        })
+    } else {
+        v.style(ui.Style {})
+    }
+    v.col("svc_dropdown_wrap", ui.Box { w: .Fill, h: if overlay { .Fill } else { .Hug }, pad: ui.Insets { left: inset, top, right: inset, bottom: 6.0 }, style: wrap_st }) { mut v =>
+        if overlay {
+            v.on_click(host.wrap_msg(Msg.ToggleServiceMenu))
+        }
+        v.col("svc_dropdown", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st.svc_menu }) { mut v =>
+            let options_h: f32 = s.services.len().to_f32() * 38.0 - 4.0
+            let options_limit: f32 = s.viewport_h * 0.42
+            if overlay && options_h > options_limit {
+                v.scroll("svc_options", ui.Box { w: .Fill, h: .Fixed { pt: options_limit }, gap: 4.0 }) { mut v =>
+                    draw_service_options(s, st, mut v, compact, host)
+                }
+            } else {
+                draw_service_options(s, st, mut v, compact, host)
+            }
+            v.button_box("svc_add_new", "Manage services", .Fill, .Fixed { pt: 32.0 }, st.svc_new_btn, host.wrap_msg(Msg.OpenConnection))
+        }
+    }
+}
+
+priv fn draw_explorer_content<M, H: NativeHost<M>>(
+    s: StudioApp,
+    ws: ConnectionWorkspace,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    compact: bool,
+    use_slots: bool,
+    host: H,
+) {
+    draw_service_header(s, ws, st, mut v, compact, host)
+    if s.service_menu_open && !use_slots {
+        draw_service_menu(s, st, mut v, compact, false, host)
+    }
 
     // Underlined Tables | Queries tabs
-    v.row("exp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+    let pad_x: f32 = if compact { 10.0 } else { 14.0 }
+    v.row("exp_tabs", ui.Box { w: .Fill, h: .Hug, gap: 0.0, pad: ui.Insets { left: pad_x, top: 0.0, right: pad_x, bottom: 0.0 } }) { mut v =>
         let t_active: bool = s.explorer_tab == .Tables
         let q_active: bool = s.explorer_tab == .Queries
         v.col("etab_t_col", ui.Box { w: .Fill, h: .Hug, align: .Center, style: st.exp_tab_wrap }) { mut v =>
-            v.on_click(Msg.SetExplorerTab(.Tables))
+            v.on_click(host.wrap_msg(Msg.SetExplorerTab(.Tables)))
             v.text("etab_t", "Tables", if t_active { st.exp_tab_txt_active } else { st.exp_tab_txt_idle })
             v.row("etab_t_ln", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if t_active { st.exp_tab_line_active } else { st.exp_tab_line_idle } }) { mut _v => }
         }
         v.col("etab_q_col", ui.Box { w: .Fill, h: .Hug, align: .Center, style: st.exp_tab_wrap }) { mut v =>
-            v.on_click(Msg.SetExplorerTab(.Queries))
+            v.on_click(host.wrap_msg(Msg.SetExplorerTab(.Queries)))
             v.text("etab_q", "Queries", if q_active { st.exp_tab_txt_active } else { st.exp_tab_txt_idle })
             v.row("etab_q_ln", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if q_active { st.exp_tab_line_active } else { st.exp_tab_line_idle } }) { mut _v => }
         }
     }
 
-    let pad_x: f32 = if compact { 8.0 } else { 10.0 }
-    v.col("exp_body", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { left: pad_x, top: 10.0, right: pad_x, bottom: 10.0 } }) { mut v =>
-        // Working Search resources box
-        let sr_focused: bool = s.focus == .ResourceSearch
-        let sr_st: ui.StyleId = if sr_focused { st.search_box_focused } else { st.search_box }
-        let sr_has_text: bool = !ws.resource_search.is_empty()
-        let sr_max: u64 = if compact { 14u64 } else { 20u64 }
-        let sr_disp: str = if sr_focused {
-            "⌕ ${truncate_text(ws.resource_search, sr_max)}▎"
-        } else if sr_has_text {
-            "⌕ ${truncate_text(ws.resource_search, sr_max)}"
+    v.col("exp_body", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: pad_x, top: 12.0, right: pad_x, bottom: 14.0 } }) { mut v =>
+        if use_slots {
+            host.draw_slot(.ResourceSearch, mut v)
         } else {
-            if compact { "⌕ Search..." } else { "⌕ Search resources" }
-        }
-        v.row("res_search_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: sr_st }) { mut v =>
-            v.on_click(Msg.FocusResourceSearch)
-            v.text("res_search_txt", sr_disp, if sr_focused || sr_has_text { st.body } else { st.dim })
-            if sr_has_text {
-                v.button_box("res_search_clr", "×", .Hug, .Hug, st.search_clear, Msg.ClearResourceSearch)
+            let sr_focused: bool = s.focus == .ResourceSearch
+            let sr_st: ui.StyleId = if sr_focused { st.search_box_focused } else { st.search_box }
+            let sr_has_text: bool = !ws.resource_search.is_empty()
+            let sr_max: u64 = if compact { 14u64 } else { 20u64 }
+            let sr_disp: str = if sr_focused {
+                "⌕ ${truncate_text(ws.resource_search, sr_max)}▎"
+            } else if sr_has_text {
+                "⌕ ${truncate_text(ws.resource_search, sr_max)}"
+            } else {
+                if compact { "⌕ Search..." } else { "⌕ Search resources" }
+            }
+            v.row("res_search_box", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: sr_st }) { mut v =>
+                v.on_click(host.wrap_msg(Msg.FocusResourceSearch))
+                v.text("res_search_txt", sr_disp, if sr_focused || sr_has_text { st.body } else { st.dim })
+                if sr_has_text {
+                    v.button_box("res_search_clr", "×", .Hug, .Hug, st.search_clear, host.wrap_msg(Msg.ClearResourceSearch))
+                }
             }
         }
 
@@ -2988,14 +3701,14 @@ priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: Console
             if dbs.len() > 1u64 {
                 v.row("db_pills", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     let all_st: ui.StyleId = if ws.selected_db.is_none() { st.db_pill_active } else { st.db_pill_idle }
-                    v.button_box("db_all", "All", .Hug, .Hug, all_st, Msg.SelectDb(-1i64))
+                    v.button_box("db_all", "All", .Hug, .Hug, all_st, host.wrap_msg(Msg.SelectDb(-1i64)))
                     let max_pills: u64 = if compact { 2u64 } else if dbs.len() > 3u64 { 3u64 } else { dbs.len() }
                     let lim: u64 = if dbs.len() < max_pills { dbs.len() } else { max_pills }
                     for di in 0u64..lim {
                         let dbname: str = dbs[di].clone()
                         let is_sel: bool = ws.selected_db == .Some(dbname.clone())
                         let pst: ui.StyleId = if is_sel { st.db_pill_active } else { st.db_pill_idle }
-                        v.button_box("db_p_$di", truncate_text(dbname, 8u64), .Hug, .Hug, pst, Msg.SelectDb(di.to_i64()))
+                        v.button_box("db_p_$di", truncate_text(dbname, 8u64), .Hug, .Hug, pst, host.wrap_msg(Msg.SelectDb(di.to_i64())))
                     }
                 }
             }
@@ -3006,7 +3719,7 @@ priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: Console
                 if ws.tables.is_empty() {
                     v.col("tbl_empty_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.empty_box }) { mut v =>
                         v.text("tbl_e_title", "No tables loaded", st.body_semi)
-                        v.button_box("btn_starter", "Inspect system tables", .Fill, .Hug, st.btn_mini, Msg.RunStarterQuery)
+                        v.button_box("btn_starter", "Inspect system tables", .Fill, .Hug, st.btn_mini, host.wrap_msg(Msg.RunStarterQuery))
                     }
                 } else {
                     let matched_tbls: Vec<u64> = []
@@ -3038,22 +3751,22 @@ priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: Console
                             let row_st: ui.StyleId = if expanded { st.tbl_row_expanded } else { st.tbl_row }
                             let tname_max: u64 = if compact { 12u64 } else { 17u64 }
                             v.row("tbl_$ti", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
-                                v.on_click(Msg.ToggleTable(ti))
+                                v.on_click(host.wrap_msg(Msg.ToggleTable(ti)))
                                 v.text("tbl_n_$ti", truncate_text(tbl.name, tname_max), st.body_semi)
                                 v.text("tbl_b_$ti", "${tbl.columns.len()}", st.meta_badge)
                             }
                             if expanded {
-                                v.col("tcols_$ti", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 2.0, top: 2.0, right: 0.0, bottom: 6.0 } }) { mut v =>
-                                    v.row("tact_$ti", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 4.0, top: 1.0, right: 2.0, bottom: 3.0 } }) { mut v =>
+                                v.col("tcols_$ti", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 8.0 } }) { mut v =>
+                                    v.row("tact_$ti", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 6.0, top: 2.0, right: 4.0, bottom: 4.0 } }) { mut v =>
                                         v.text("tsch_$ti", truncate_text(tbl.schema, if compact { 9u64 } else { 14u64 }), st.dim)
-                                        v.button_box("tprev_$ti", "Preview", .Hug, .Hug, st.btn_mini, Msg.PreviewTable(ti))
+                                        v.button_box("tprev_$ti", "Preview", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.PreviewTable(ti)))
                                     }
                                     let cname_max: u64 = if compact { 10u64 } else { 14u64 }
                                     let ctype_max: u64 = if compact { 8u64 } else { 12u64 }
                                     for ci in 0u64..tbl.columns.len() {
                                         let col: domain.ColumnMeta = tbl.columns[ci].clone()
                                         v.row("tcol_${ti}_${ci}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: st.col_row }) { mut v =>
-                                            v.on_click(Msg.InsertColumn(ti, ci))
+                                            v.on_click(host.wrap_msg(Msg.InsertColumn(ti, ci)))
                                             v.text("tcn_${ti}_${ci}", truncate_text(col.name, cname_max), st.col_name)
                                             v.text("tct_${ti}_${ci}", truncate_text(col.data_type, ctype_max), st.col_type)
                                         }
@@ -3085,17 +3798,16 @@ priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: Console
                 } else if matched_qs.is_empty() {
                     v.text("q_no_match", "No matching queries", st.dim)
                 } else {
-                    let active_tab: QueryTab = s.active_tab_view()
+                    let active_ti: u64 = if ws.active_tab_idx < ws.tabs.len() { ws.active_tab_idx } else { 0u64 }
                     let qname_max: u64 = if compact { 12u64 } else { 16u64 }
                     for mi in 0u64..matched_qs.len() {
                         let i: u64 = matched_qs[mi]
-                        let q: domain.SavedQuery = ws.queries[i].clone()
-                        let is_active: bool = active_tab.saved_query_name == .Some(q.name.clone())
+                        let is_active: bool = ws.tabs[active_ti].saved_query_name == .Some(ws.queries[i].name.clone())
                         let row_st: ui.StyleId = if is_active { st.row_active } else { st.row_idle }
                         v.row("sq_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
-                            v.on_click(Msg.SelectQuery(i))
-                            v.text("sqn_$i", truncate_text(q.name, qname_max), if is_active { st.body_semi } else { st.body })
-                            v.text("sqv_$i", "v${q.version}", st.meta_badge)
+                            v.on_click(host.wrap_msg(Msg.SelectQuery(i)))
+                            v.text("sqn_$i", truncate_text(query_display_title(ws, ws.queries[i].name), qname_max), if is_active { st.body_semi } else { st.body })
+                            v.text("sqv_$i", "v${ws.queries[i].version}", st.meta_badge)
                         }
                     }
                 }
@@ -3104,8 +3816,8 @@ priv fn draw_explorer_content(s: StudioApp, ws: ConnectionWorkspace, st: Console
     }
 }
 
-priv fn draw_highlighted_line_with_caret(
-    mut v: ui.View<Msg>,
+priv fn draw_highlighted_line_with_caret<M>(
+    mut v: ui.View<M>,
     li: u64,
     dl: DisplaySqlLine,
     show_caret: bool,
@@ -3154,7 +3866,7 @@ priv fn draw_highlighted_line_with_caret(
     }
 }
 
-priv fn draw_tab_bar(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<Msg>, mobile: bool, compact: bool) {
+priv fn draw_tab_bar<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<M>, mobile: bool, compact: bool, host: H) {
     let bar_h: f32 = if mobile { 40.0 } else { TOP_TAB_BAR_H }
     v.row("top_tabbar", ui.Box { w: .Fill, h: .Fixed { pt: bar_h }, gap: 0.0, align: .Center, justify: .SpaceBetween, style: st.tabbar }) { mut v =>
         v.row("tabs_left", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
@@ -3162,50 +3874,72 @@ priv fn draw_tab_bar(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, m
             let shown: u64 = if ws.tabs.len() < max_tabs { ws.tabs.len() } else { max_tabs }
             let title_max: u64 = if mobile || compact { 10u64 } else { 16u64 }
             for ti in 0u64..shown {
-                let t: QueryTab = ws.tabs[ti].clone()
                 let active: bool = ti == ws.active_tab_idx
                 let tst: ui.StyleId = if active { st.qtab_active } else { st.qtab_idle }
-                let dot: str = if t.dirty { " ●" } else { "" }
-                let tlbl: str = "${truncate_text(t.title, title_max)}${dot}"
+                let title_st: ui.StyleId = if active { st.qtab_title_active } else { st.qtab_title_idle }
+                let tlbl: str = truncate_text(ws.tabs[ti].title, title_max)
                 v.row("qtab_grp_$ti", ui.Box { w: .Hug, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
-                    v.button_box("qtab_$ti", tlbl, .Hug, .Fill, tst, Msg.SelectTab(ti))
+                    v.row("qtab_$ti", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center, style: tst }) { mut v =>
+                        v.on_click(host.wrap_msg(Msg.SelectTab(ti)))
+                        v.text("qtab_title_$ti", tlbl, title_st)
+                        if ws.tabs[ti].dirty {
+                            v.text("qtab_dot_$ti", "●", title_st)
+                        }
+                    }
                     if ws.tabs.len() > 1u64 {
-                        v.button_box("qtab_x_$ti", "×", .Fixed { pt: 24.0 }, .Fill, if active { st.qtab_close } else { st.qtab_close_idle }, Msg.CloseTab(ti))
+                        v.button_box("qtab_x_$ti", "×", .Hug, .Fill, if active { st.qtab_close } else { st.qtab_close_idle }, host.wrap_msg(Msg.CloseTab(ti)))
                     }
                     v.spacer_styled("qtab_div_$ti", .Fixed { pt: 1.0 }, .Fill, st.divider_v)
                 }
             }
-            v.button_box("qtab_add", "+", .Fixed { pt: 34.0 }, .Fill, st.qtab_add, Msg.NewTab)
+            v.button_box("qtab_add", "+", .Fixed { pt: 34.0 }, .Fill, st.qtab_add, host.wrap_msg(Msg.NewTab))
         }
     }
     v.spacer_styled("tabbar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
 }
 
-priv fn draw_editor_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, st: ConsoleStyles, mut v: ui.View<Msg>, mobile: bool, compact: bool) {
+priv fn draw_editor_pane<M, H: NativeHost<M>>(
+    s: StudioApp,
+    ws: ConnectionWorkspace,
+    tab: QueryTab,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    mobile: bool,
+    compact: bool,
+    use_slots: bool,
+    host: H,
+) {
     let code_pt: f32 = if mobile || compact { 12.0 } else { 13.0 }
     let ed_focused: bool = s.focus == .SqlEditor
     let name_focused: bool = s.focus == .QueryName
     let param_focused: bool = s.focus == .ParamValue
 
-    // Second horizontal strip: query name left; compact connection selector, yellow Run, Save, Copy right
+    // Keep the query name separate from the right-aligned actions.
     v.row("ed_toolbar", ui.Box { w: .Fill, h: .Fixed { pt: TOOLBAR_H }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st.toolbar }) { mut v =>
-        let name_max: u64 = if mobile { 12u64 } else if compact { 13u64 } else { 24u64 }
-        let name_lbl: str = if name_focused { "${tab.title}▎" } else { truncate_text(tab.title, name_max) }
-        let n_st: ui.StyleId = if name_focused { st.name_chip_focused } else { st.name_chip }
-        v.button_box("ed_name_chip", name_lbl, .Fill, .Hug, n_st, Msg.FocusQueryName)
+        if use_slots {
+            let max_name_w: f32 = if mobile { 160.0 } else { 240.0 }
+            v.col("query_name", ui.Box { w: .Fill, h: .Hug, max_w: max_name_w }) { mut v =>
+                host.draw_slot(.QueryName, mut v)
+            }
+        } else {
+            let name_max: u64 = if mobile { 12u64 } else if compact { 13u64 } else { 24u64 }
+            let name_lbl: str = if name_focused { "${tab.title}▎" } else { truncate_text(tab.title, name_max) }
+            let n_st: ui.StyleId = if name_focused { st.name_chip_focused } else { st.name_chip }
+            v.button_box("ed_name_chip", name_lbl, .Fill, .Hug, n_st, host.wrap_msg(Msg.FocusQueryName))
+        }
 
         v.row("tb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            if !mobile {
+            if !use_slots && !mobile {
                 let conn_lbl: str = if compact {
                     "${engine_display_name(ws.engine)} ▾"
                 } else {
                     "${truncate_text(ws.label, 20u64)} ▾"
                 }
-                v.button_box("btn_conn_sel", conn_lbl, .Hug, .Hug, st.conn_sel, Msg.OpenConnection)
+                v.button_box("btn_conn_sel", conn_lbl, .Hug, .Hug, st.conn_sel, host.wrap_msg(Msg.OpenConnection))
             }
-            v.button_box("btn_run", "▶ Run", .Hug, .Hug, st.btn_run, Msg.RunQuery)
-            v.button_box("btn_save", if mobile || compact { "Save" } else { "Save Query" }, .Hug, .Hug, st.btn_secondary, Msg.SaveQuery)
-            v.button_box("btn_copy_sql", "Copy", .Hug, .Hug, st.btn_ghost, Msg.CopySql)
+            v.button_box("btn_run", "▶ Run", .Hug, .Hug, st.btn_run, host.wrap_msg(Msg.RunQuery))
+            v.button_box("btn_save", if mobile || compact { "Save" } else { "Save Query" }, .Hug, .Hug, st.btn_secondary, host.wrap_msg(Msg.SaveQuery))
+            v.button_box("btn_copy_sql", "Copy", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.CopySql))
         }
     }
     v.spacer_styled("toolbar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
@@ -3215,19 +3949,28 @@ priv fn draw_editor_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, s
         v.row("param_strip", ui.Box { w: .Fill, h: .Fixed { pt: PARAM_BAR_H }, gap: 6.0, align: .Center, style: st.param_bar }) { mut v =>
             v.text("p_lbl", "PARAMS", st.section_lbl)
             for pi in 0u64..tab.params.len() {
-                let p: ParamDraft = tab.params[pi].clone()
-                let this_focused: bool = param_focused && tab.focused_param == pi
-                let p_lbl: str = if this_focused { ":${p.name} = ${p.value}▎" } else { ":${p.name} = ${p.value}" }
-                let p_st: ui.StyleId = if this_focused { st.param_chip_focused } else { st.param_chip }
-                v.button_box("btn_param_$pi", p_lbl, .Hug, .Hug, p_st, Msg.FocusParamValue(pi))
+                if use_slots {
+                    host.draw_slot(.ParamValue(pi), mut v)
+                } else {
+                    let p: ParamDraft = tab.params[pi].clone()
+                    let this_focused: bool = param_focused && tab.focused_param == pi
+                    let p_lbl: str = if this_focused { ":${p.name} = ${p.value}▎" } else { ":${p.name} = ${p.value}" }
+                    let p_st: ui.StyleId = if this_focused { st.param_chip_focused } else { st.param_chip }
+                    v.button_box("btn_param_$pi", p_lbl, .Hug, .Hug, p_st, host.wrap_msg(Msg.FocusParamValue(pi)))
+                }
             }
-            v.button_box("btn_param_cyc", "↻", .Hug, .Hug, st.btn_ghost, Msg.CycleParamValue)
+            v.button_box("btn_param_cyc", "↻", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.CycleParamValue))
         }
         v.spacer_styled("param_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
     }
 
     // Warm #20201d SQL editor sized so tab + toolbar + [params] + editor total ~46% of viewport height
     let editor_h: f32 = s.editor_surface_height(!tab.params.is_empty())
+    if use_slots {
+        host.draw_slot(.SqlEditor { height: editor_h, code_pt }, mut v)
+        v.spacer_styled("editor_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+        return
+    }
     let sb_w: f32 = s.sidebar_width()
     let code_avail_pt: f32 = if mobile {
         s.viewport_w - 64.0
@@ -3282,12 +4025,12 @@ priv fn draw_editor_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, s
                     0u64
                 }
                 v.row("sql_line_$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st.code_line_btn }) { mut v =>
-                    v.on_click(Msg.FocusSqlLine(li))
+                    v.on_click(host.wrap_msg(Msg.FocusSqlLine(li)))
                     draw_highlighted_line_with_caret(mut v, li, dl, show_caret, local_caret, code_pt, st)
                 }
             }
             v.col("sql_focus_pad", ui.Box { w: .Fill, h: .Fill, style: st.code_empty_btn }) { mut v =>
-                v.on_click(Msg.FocusEditorEnd)
+                v.on_click(host.wrap_msg(Msg.FocusEditorEnd))
             }
         }
     }
@@ -3301,10 +4044,244 @@ priv fn cell_style_for(cell: domain.CellValue, alt: bool, st: ConsoleStyles) -> 
         .Float64(_) => if alt { st.cell_int_b } else { st.cell_int_a }
         .Bool(_) => if alt { st.cell_bool_b } else { st.cell_bool_a }
         .Text(_) => if alt { st.cell_text_b } else { st.cell_text_a }
+        .Blob(_) => if alt { st.cell_bool_b } else { st.cell_bool_a }
     }
 }
 
-priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, st: ConsoleStyles, mut v: ui.View<Msg>, mobile: bool, compact: bool) {
+priv fn sort_header_mark(sorts: [result_view.SortSpec], column: u64) -> str {
+    for i in 0u64..sorts.len() {
+        if sorts[i].column == column {
+            let arrow: str = if sorts[i].direction == .Asc { "▲" } else { "▼" }
+            if sorts.len() > 1u64 {
+                return " ${arrow}${i + 1u64}"
+            }
+            return " ${arrow}"
+        }
+    }
+    ""
+}
+
+priv fn filter_op_symbol(op: result_view.FilterOp) -> str {
+    match op {
+        .Eq => "="
+        .Neq => "≠"
+        .Gt => ">"
+        .Gte => "≥"
+        .Lt => "<"
+        .Lte => "≤"
+        .IsNull => "IS NULL"
+        .IsNotNull => "IS NOT NULL"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ViewChipKind {
+    Sort(u64)
+    Filter(u64)
+    Expr(u64)
+    ExprRemove(u64)
+}
+
+priv fn view_chip_col_max(mobile: bool, compact: bool) -> u64 {
+    if mobile {
+        12u64
+    } else if compact {
+        15u64
+    } else {
+        18u64
+    }
+}
+
+priv fn view_chip_val_max(mobile: bool, compact: bool) -> u64 {
+    if mobile {
+        9u64
+    } else if compact {
+        12u64
+    } else {
+        16u64
+    }
+}
+
+priv fn view_chip_expr_max(mobile: bool, compact: bool) -> u64 {
+    if mobile {
+        14u64
+    } else if compact {
+        22u64
+    } else {
+        32u64
+    }
+}
+
+priv fn view_filter_chip_label(cols: [domain.ColumnMeta], f: result_view.FilterSpec, mobile: bool, compact: bool) -> str {
+    let col_max: u64 = view_chip_col_max(mobile, compact)
+    let val_max: u64 = view_chip_val_max(mobile, compact)
+    let cname: str = if f.column < cols.len() { truncate_text(cols[f.column].name, col_max) } else { "col_${f.column}" }
+    if f.op == .IsNull {
+        "$cname IS NULL  ×"
+    } else if f.op == .IsNotNull {
+        "$cname IS NOT NULL  ×"
+    } else {
+        "$cname ${filter_op_symbol(f.op)} ${truncate_text(f.value, val_max)}  ×"
+    }
+}
+
+priv fn view_chip_specs(tab: QueryTab) -> Vec<ViewChipKind> {
+    let out: Vec<ViewChipKind> = []
+    for si in 0u64..tab.view_sorts.len() {
+        out.push(.Sort(si))
+    }
+    for fi in 0u64..tab.view_filters.len() {
+        out.push(.Filter(fi))
+    }
+    for ei in 0u64..tab.view_expressions.len() {
+        out.push(.Expr(ei))
+        out.push(.ExprRemove(ei))
+    }
+    out
+}
+
+priv fn view_chip_label(
+    tab: QueryTab,
+    cols: [domain.ColumnMeta],
+    kind: ViewChipKind,
+    mobile: bool,
+    compact: bool,
+) -> str {
+    let col_max: u64 = view_chip_col_max(mobile, compact)
+    let expr_max: u64 = view_chip_expr_max(mobile, compact)
+    match kind {
+        .Sort(si) => {
+            if si >= tab.view_sorts.len() {
+                return "Sort"
+            }
+            let spec: result_view.SortSpec = tab.view_sorts[si]
+            let arrow: str = if spec.direction == .Asc { "▲" } else { "▼" }
+            let sname: str = if spec.column < cols.len() { truncate_text(cols[spec.column].name, col_max) } else { "col_${spec.column}" }
+            let order_lbl: str = if tab.view_sorts.len() > 1u64 { " ${si + 1u64}:" } else { ":" }
+            "Sort$order_lbl $sname $arrow  ×"
+        }
+        .Filter(fi) => {
+            if fi >= tab.view_filters.len() {
+                return "Filter"
+            }
+            view_filter_chip_label(cols, tab.view_filters[fi], mobile, compact)
+        }
+        .Expr(ei) => {
+            if ei >= tab.view_expressions.len() {
+                return "ƒ"
+            }
+            let ecol: u64 = tab.view_expressions[ei].column
+            let ecname: str = if ecol < cols.len() { truncate_text(cols[ecol].name, col_max) } else { "col_$ecol" }
+            let texpr: str = truncate_text(tab.view_expressions[ei].expression, expr_max)
+            "ƒ $ecname: $texpr  ✎"
+        }
+        .ExprRemove(_) => "×"
+    }
+}
+
+priv fn estimate_view_chip_width(label: str) -> f32 {
+    let w: f32 = label.len().to_f32() * 7.0 + 18.0
+    if w < 44.0 {
+        44.0
+    } else {
+        w
+    }
+}
+
+priv fn layout_view_chip_rows(
+    specs: [ViewChipKind],
+    tab: QueryTab,
+    cols: [domain.ColumnMeta],
+    mobile: bool,
+    compact: bool,
+    max_w: f32,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let row: u64 = 0u64
+    let cur_w: f32 = 0.0
+    for kind in specs {
+        let label: str = view_chip_label(tab, cols, kind, mobile, compact)
+        let raw_w: f32 = estimate_view_chip_width(label)
+        let w: f32 = if raw_w > max_w { max_w } else { raw_w }
+        let need: f32 = if cur_w <= 0.0 { w } else { cur_w + 6.0 + w }
+        if cur_w > 0.0 && need > max_w {
+            row += 1u64
+            cur_w = w
+        } else {
+            cur_w = need
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn draw_view_bar<M, H: NativeHost<M>>(
+    tab: QueryTab,
+    engine: domain.EngineKind,
+    cols: [domain.ColumnMeta],
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    mobile: bool,
+    compact: bool,
+    avail_w: f32,
+    host: H,
+) {
+    let row_max_w: f32 = if avail_w - 28.0 > 140.0 { avail_w - 28.0 } else { 140.0 }
+    let specs: Vec<ViewChipKind> = view_chip_specs(tab)
+    let rows: Vec<u64> = layout_view_chip_rows(specs.view_of(), tab, cols, mobile, compact, row_max_w)
+    let row_count: u64 = if rows.is_empty() { 0u64 } else { rows[rows.len() - 1u64] + 1u64 }
+    let max_visible_rows: u64 = if mobile { 2u64 } else { 3u64 }
+    let visible_rows: u64 = if row_count > max_visible_rows { max_visible_rows } else { row_count }
+    let scroll_h: f32 = if visible_rows == 0u64 {
+        0.0
+    } else {
+        visible_rows.to_f32() * 26.0 + (visible_rows - 1u64).to_f32() * 4.0 + 6.0
+    }
+
+    v.col("view_bar", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st.results_bar }) { mut v =>
+        v.row("view_bar_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
+            v.row("view_head_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("view_lbl", "VIEW", st.section_lbl)
+                if result_view.query_has_limit_for(tab.sql, engine) {
+                    v.text("view_limit_warn", "SQL LIMIT re-applied", st.dim)
+                }
+            }
+            v.button_box("view_clear", "Clear view", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.ClearView))
+        }
+        v.scroll("view_chips_scroll", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: 0.0, style: st.results_bar }) { mut v =>
+            v.col("view_chips", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+                for ri in 0u64..row_count {
+                    v.row("view_chip_row_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center }) { mut v =>
+                        for ci in 0u64..specs.len() {
+                            if rows[ci] == ri {
+                                let kind: ViewChipKind = specs[ci]
+                                let lbl: str = view_chip_label(tab, cols, kind, mobile, compact)
+                                match kind {
+                                    .Sort(si) => v.button_box("view_sort_chip_$si", lbl, .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.RemoveSort(si)))
+                                    .Filter(fi) => v.button_box("view_filter_$fi", lbl, .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.RemoveViewFilter(fi)))
+                                    .Expr(ei) => v.button_box("view_expr_$ei", lbl, .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.EditExpressionFilter(ei)))
+                                    .ExprRemove(ei) => v.button_box("view_expr_x_$ei", lbl, .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.RemoveExpressionFilter(ei)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_results_pane<M, H: NativeHost<M>>(
+    s: StudioApp,
+    ws: ConnectionWorkspace,
+    tab: QueryTab,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    mobile: bool,
+    compact: bool,
+    use_slots: bool,
+    host: H,
+) {
     let slug: str = engine_slug(ws.engine)
     let qname: str = active_query_slug(tab)
     let st_stat: ui.StyleId = if tab.is_error { st.status_err } else { st.status_ok }
@@ -3317,12 +4294,16 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
         .Some(r) => r.rows.len()
         .None => 0u64
     }
-    let filtered_indices: Vec<u64> = match tab.result {
-        .Some(r) => matching_row_indices(r, tab.result_search)
-        .None => []
-    }
-    let filtered_rows: u64 = filtered_indices.len()
     let has_filter: bool = !tab.result_search.trim().is_empty()
+    let filtered_indices: Vec<u64> = if has_filter {
+        match tab.result {
+            .Some(r) => matching_row_indices(r, tab.result_search)
+            .None => []
+        }
+    } else {
+        []
+    }
+    let filtered_rows: u64 = if has_filter { filtered_indices.len() } else { total_rows }
 
     let metrics: (u64, f32, f32) = grid_metrics(s, total_cols)
     let vis_cols: u64 = metrics.0
@@ -3346,23 +4327,27 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
     // Results Bar (40px): functional Search results + stats left; Table | JSON | API + Copy right
     v.row("res_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
         v.row("res_bar_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            let rs_focused: bool = s.focus == .ResultSearch
-            let rs_st: ui.StyleId = if rs_focused { st.search_box_focused } else { st.search_box }
-            let rs_has_text: bool = !tab.result_search.is_empty()
             let rs_w: f32 = if mobile { 120.0 } else if compact { 126.0 } else { 188.0 }
-            let rs_max: u64 = if mobile || compact { 12u64 } else { 20u64 }
-            let rs_disp: str = if rs_focused {
-                "⌕ ${truncate_text(tab.result_search, rs_max)}▎"
-            } else if rs_has_text {
-                "⌕ ${truncate_text(tab.result_search, rs_max)}"
+            if use_slots {
+                host.draw_slot(.ResultSearch { width: rs_w }, mut v)
             } else {
-                if mobile || compact { "⌕ Search..." } else { "⌕ Search results..." }
-            }
-            v.row("res_search_box", ui.Box { w: .Fixed { pt: rs_w }, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: rs_st }) { mut v =>
-                v.on_click(Msg.FocusResultSearch)
-                v.text("res_search_txt", rs_disp, if rs_focused || rs_has_text { st.body } else { st.dim })
-                if rs_has_text {
-                    v.button_box("res_search_clr", "×", .Hug, .Hug, st.search_clear, Msg.ClearResultSearch)
+                let rs_focused: bool = s.focus == .ResultSearch
+                let rs_st: ui.StyleId = if rs_focused { st.search_box_focused } else { st.search_box }
+                let rs_has_text: bool = !tab.result_search.is_empty()
+                let rs_max: u64 = if mobile || compact { 12u64 } else { 20u64 }
+                let rs_disp: str = if rs_focused {
+                    "⌕ ${truncate_text(tab.result_search, rs_max)}▎"
+                } else if rs_has_text {
+                    "⌕ ${truncate_text(tab.result_search, rs_max)}"
+                } else {
+                    if mobile || compact { "⌕ Search..." } else { "⌕ Search results..." }
+                }
+                v.row("res_search_box", ui.Box { w: .Fixed { pt: rs_w }, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: rs_st }) { mut v =>
+                    v.on_click(host.wrap_msg(Msg.FocusResultSearch))
+                    v.text("res_search_txt", rs_disp, if rs_focused || rs_has_text { st.body } else { st.dim })
+                    if rs_has_text {
+                        v.button_box("res_search_clr", "×", .Hug, .Hug, st.search_clear, host.wrap_msg(Msg.ClearResultSearch))
+                    }
                 }
             }
 
@@ -3398,9 +4383,9 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
                 let t_tbl: ui.StyleId = if tab.result_tab == .Table { st.seg_active } else { st.seg_idle }
                 let t_jsn: ui.StyleId = if tab.result_tab == .Json { st.seg_active } else { st.seg_idle }
                 let t_ep: ui.StyleId = if tab.result_tab == .Endpoints { st.seg_active } else { st.seg_idle }
-                v.button_box("rtab_tbl", "Table", .Hug, .Hug, t_tbl, Msg.SetResultTab(.Table))
-                v.button_box("rtab_json", "JSON", .Hug, .Hug, t_jsn, Msg.SetResultTab(.Json))
-                v.button_box("rtab_ep", "API", .Hug, .Hug, t_ep, Msg.SetResultTab(.Endpoints))
+                v.button_box("rtab_tbl", "Table", .Hug, .Hug, t_tbl, host.wrap_msg(Msg.SetResultTab(.Table)))
+                v.button_box("rtab_json", "JSON", .Hug, .Hug, t_jsn, host.wrap_msg(Msg.SetResultTab(.Json)))
+                v.button_box("rtab_ep", "API", .Hug, .Hug, t_ep, host.wrap_msg(Msg.SetResultTab(.Endpoints)))
             }
             let can_copy: bool = match tab.result_tab {
                 .Table => tab.result.is_some()
@@ -3408,16 +4393,31 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
                 .Endpoints => true
             }
             if can_copy && !mobile {
-                v.button_box("btn_copy_result", "Copy", .Hug, .Hug, st.btn_ghost, Msg.CopyResult)
+                v.button_box("btn_copy_result", "Copy", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.CopyResult))
             }
         }
     }
     v.spacer_styled("res_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
 
+    let has_view: bool = !tab.view_sorts.is_empty() || !tab.view_filters.is_empty() || !tab.view_expressions.is_empty()
+    if has_view {
+        let view_cols: Vec<domain.ColumnMeta> = match tab.result {
+            .Some(r) => r.columns.clone()
+            .None => []
+        }
+        let sb_w: f32 = if mobile { 0.0 } else { s.sidebar_width() }
+        let view_avail_w: f32 = s.viewport_w - sb_w
+        draw_view_bar(tab, ws.engine, view_cols.view_of(), st, mut v, mobile, compact, view_avail_w, host)
+        v.spacer_styled("view_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+    }
+
     if tab.is_error {
         v.col("err_wrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 4.0 } }) { mut v =>
             v.col("err_card", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st.err_banner }) { mut v =>
-                v.text("err_h", "Query Error", st.status_err)
+                v.row("err_head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("err_h", "Query Error", st.status_err)
+                    v.button_box("err_dismiss", "Dismiss", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.DismissError))
+                }
                 v.text("err_body", truncate_text(tab.status_text, 140u64), st.body)
             }
         }
@@ -3431,11 +4431,23 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
                     v.text_box("gh_num", "#", .Fixed { pt: row_num_w }, .Fill, st.grid_hdr_num)
                     for ci in col_start..col_end {
                         let col: domain.ColumnMeta = res.columns[ci].clone()
-                        let cname: str = truncate_for_width(col.name, col_w, 7.2)
+                        let sort_mark: str = sort_header_mark(tab.view_sorts.view_of(), ci)
+                        let cname: str = "${truncate_for_width(col.name, col_w, 7.2)}${sort_mark}"
                         let ctype: str = truncate_for_width(col.data_type, col_w, 6.2)
                         v.col("gh_$ci", ui.Box { w: .Fixed { pt: col_w }, h: .Fill, gap: 1.0, justify: .Center, style: st.grid_hdr_cell }) { mut v =>
+                            v.on_click(host.wrap_msg(Msg.SortColumn(ci)))
                             v.text("ghn_$ci", cname, st.grid_hdr_name)
                             v.text("ght_$ci", ctype, st.grid_hdr_type)
+                        }
+                        v.on_input { move ev =>
+                            let px: i32 = (ev.rect.x + ev.x).to_i32()
+                            let py: i32 = (ev.rect.y + ev.y).to_i32()
+                            let shifted: bool = ev.mods.shift
+                            match ev.kind {
+                                .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py)))
+                                .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py))) } else { ui.Reply.Pass }
+                                _ => ui.Reply.Pass
+                            }
                         }
                     }
                 }
@@ -3448,26 +4460,38 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
                     } else if filtered_rows == 0u64 {
                         v.row("grid_no_match", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
                             v.text("grid_nm_txt", "No rows match \"${truncate_text(tab.result_search, 32u64)}\"", st.muted)
-                            v.button_box("grid_nm_clr", "Clear filter", .Hug, .Hug, st.btn_mini, Msg.ClearResultSearch)
+                            v.button_box("grid_nm_clr", "Clear filter", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.ClearResultSearch))
                         }
                     } else {
                         for idx in row_start..row_end {
-                            let ri: u64 = filtered_indices[idx]
-                            let row: Vec<domain.CellValue> = res.rows[ri].clone()
+                            let ri: u64 = if has_filter { filtered_indices[idx] } else { idx }
                             let alt: bool = (idx - row_start) % 2u64 == 1u64
                             let rnum_st: ui.StyleId = if alt { st.cell_num_b } else { st.cell_num_a }
                             let row_num: u64 = ri + 1u64
                             v.row("gr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
                                 v.text_box("gi_$ri", "$row_num", .Fixed { pt: row_num_w }, .Hug, rnum_st)
                                 for ci in col_start..col_end {
-                                    if ci < row.len() {
-                                        let cell: domain.CellValue = row[ci].clone()
-                                        let cst: ui.StyleId = cell_style_for(cell, alt, st)
-                                        let txt: str = truncate_for_width(cell_to_display(cell), col_w, 7.0)
-                                        v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst)
+                                    if ci < res.rows[ri].len() {
+                                        let cst: ui.StyleId = cell_style_for(res.rows[ri][ci], alt, st)
+                                        let txt: str = truncate_for_width(cell_to_display(res.rows[ri][ci]), col_w, 7.0)
+                                        if res.rows[ri][ci] is .Blob(_) {
+                                            v.button_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst, host.wrap_msg(Msg.InspectCell(ri, ci)))
+                                        } else {
+                                            v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst)
+                                        }
                                     } else {
                                         let null_st: ui.StyleId = if alt { st.cell_null_b } else { st.cell_null_a }
                                         v.text_box("gc_${ri}_${ci}", "NULL", .Fixed { pt: col_w }, .Hug, null_st)
+                                    }
+                                    v.on_input { move ev =>
+                                        let px: i32 = (ev.rect.x + ev.x).to_i32()
+                                        let py: i32 = (ev.rect.y + ev.y).to_i32()
+                                        let shifted: bool = ev.mods.shift
+                                        match ev.kind {
+                                            .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py)))
+                                            .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py))) } else { ui.Reply.Pass }
+                                            _ => ui.Reply.Pass
+                                        }
                                     }
                                 }
                             }
@@ -3486,6 +4510,8 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
             v.col("json_empty_wrap", ui.Box { w: .Fill, h: .Fill, style: st.code_bg }) { mut v =>
                 v.text("json_empty", "Run a query to inspect JSON output.", st.mono_dim)
             }
+        } else if use_slots {
+            host.draw_slot(.JsonView, mut v)
         } else {
             v.col("json_view", ui.Box { w: .Fill, h: .Fill, style: st.code_bg }) { mut _v => }
         }
@@ -3521,18 +4547,21 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
 
         if tab.result_tab == .Table && total_pages > 1u64 {
             v.row("row_pager", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                v.button_box("btn_rprev", "◀", .Hug, .Hug, st.btn_pager, Msg.PrevPage)
+                v.button_box("btn_rprev", "◀", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.PrevPage))
                 v.text("row_pg_lbl", "${cur_page + 1u64} / ${total_pages}", st.mono_dim)
-                v.button_box("btn_rnext", "▶", .Hug, .Hug, st.btn_pager, Msg.NextPage)
+                v.button_box("btn_rnext", "▶", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.NextPage))
             }
         }
 
-        v.row("ftr_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("ftr_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if !mobile && !compact && !has_view && tab.result_tab == .Table && tab.result is .Some(_) {
+                v.text("ftr_cell_hint", "Right-click or Shift+click a cell to filter", st.dim)
+            }
             if tab.result_tab == .Table && total_cols > vis_cols && vis_cols > 0u64 {
                 v.row("col_pager", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    v.button_box("btn_cprev", "◀", .Hug, .Hug, st.btn_pager, Msg.PrevCols)
+                    v.button_box("btn_cprev", "◀", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.PrevCols))
                     v.text("col_pg_lbl", "Cols ${col_start + 1u64}–${col_end}/${total_cols}", st.mono_dim)
-                    v.button_box("btn_cnext", "▶", .Hug, .Hug, st.btn_pager, Msg.NextCols)
+                    v.button_box("btn_cnext", "▶", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.NextCols))
                 }
             }
             if !mobile && !compact {
@@ -3542,94 +4571,908 @@ priv fn draw_results_pane(s: StudioApp, ws: ConnectionWorkspace, tab: QueryTab, 
     }
 }
 
-impl ui.App<Msg> for StudioApp {
-    fn draw(s: StudioApp, mut v: ui.View<Msg>) {
-        let mobile: bool = s.is_mobile()
-        let compact: bool = s.is_compact_desktop()
-        let st: ConsoleStyles = build_styles(mut v, mobile, compact)
-        let ws: ConnectionWorkspace = s.active_workspace_view()
-        let tab: QueryTab = s.active_tab_view()
+priv fn draw_explorer<M, H: NativeHost<M>>(
+    s: StudioApp,
+    ws: ConnectionWorkspace,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    key: str,
+    width: ui.Sizing,
+    compact: bool,
+    use_slots: bool,
+    host: H,
+) {
+    v.stack(key, ui.Box { w: width, h: .Fill, style: st.sidebar }) { mut v =>
+        v.col("sidebar_content", ui.Box.fill()) { mut v =>
+            draw_explorer_content(s, ws, st, mut v, compact, use_slots, host)
+        }
+        if use_slots && s.service_menu_open {
+            draw_service_menu(s, st, mut v, compact, true, host)
+        }
+    }
+}
 
-        if mobile {
-            v.col("root_mobile", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
-                v.row("m_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.toolbar }) { mut v =>
-                    v.row("m_brand", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        v.text("m_bb", "BB", st.brand_badge)
-                        v.text("m_svc", truncate_text(ws.label, 16u64), st.body_semi)
-                    }
-                    v.button_box("m_conn", "Services ▾", .Hug, .Hug, st.conn_sel, Msg.OpenConnection)
-                }
-                v.spacer_styled("m_top_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
-                draw_tab_bar(s, ws.clone(), st, mut v, true, false)
-                v.col("m_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                    if s.mobile_tab == .Explorer {
-                        v.col("m_exp", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st.sidebar }) { mut v =>
-                            draw_explorer_content(s, ws, st, mut v, false)
-                        }
-                    } else if s.mobile_tab == .Editor {
-                        v.col("m_ed", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                            draw_editor_pane(s, ws, tab.clone(), st, mut v, true, false)
-                            v.row("m_stat", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: st.results_footer }) { mut v =>
-                                let s_st: ui.StyleId = if tab.is_error { st.status_err } else { st.status_ok }
-                                v.text("m_stat_txt", truncate_text(tab.status_text, 48u64), s_st)
-                            }
-                        }
-                    } else {
-                        v.col("m_res", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                            draw_results_pane(s, ws, tab, st, mut v, true, false)
-                        }
-                    }
-                }
-                v.row("m_nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.bottom_bar }) { mut v =>
-                    let n_exp: ui.StyleId = if s.mobile_tab == .Explorer { st.nav_active } else { st.nav_idle }
-                    let n_ed: ui.StyleId = if s.mobile_tab == .Editor { st.nav_active } else { st.nav_idle }
-                    let n_res: ui.StyleId = if s.mobile_tab == .Results { st.nav_active } else { st.nav_idle }
-                    let res_lbl: str = match tab.result {
-                        .Some(r) => "Results (${r.row_count})"
-                        .None => "Results"
-                    }
-                    v.button_box("nav_exp", "Explorer", .Fill, .Hug, n_exp, Msg.SetMobileTab(.Explorer))
-                    v.button_box("nav_ed", "SQL Editor", .Fill, .Hug, n_ed, Msg.SetMobileTab(.Editor))
-                    v.button_box("nav_res", res_lbl, .Fill, .Hug, n_res, Msg.SetMobileTab(.Results))
-                }
-            }
-        } else {
-            v.col("desktop", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
-                v.row("root_desktop", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
-                    if s.show_explorer {
-                        let sb_w: f32 = s.sidebar_width()
-                        v.col("d_sidebar", ui.Box { w: .Fixed { pt: sb_w }, h: .Fill, style: st.sidebar }) { mut v =>
-                            draw_explorer_content(s, ws.clone(), st, mut v, compact)
-                        }
-                        v.spacer_styled("sb_right_div", .Fixed { pt: 1.0 }, .Fill, st.divider_v)
-                    }
-                    v.col("d_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        draw_tab_bar(s, ws.clone(), st, mut v, false, compact)
-                        draw_editor_pane(s, ws.clone(), tab.clone(), st, mut v, false, compact)
-                        v.col("d_results", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
-                            draw_results_pane(s, ws, tab, st, mut v, false, compact)
-                        }
-                    }
-                }
-                v.row("footer_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.divider_h }) { mut _v => }
-                v.row("shortcut_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: st.tabbar }) { mut v =>
-                    let modifier: str = if s.mac_shortcuts { "⌘" } else { "Ctrl+" }
-                    let new_query_keys: str = if s.mac_shortcuts { "⌘⌥N" } else { "Ctrl+Alt+N" }
-                    let sidebar: str = if s.show_explorer { "Hide sidebar" } else { "Show sidebar" }
-                    v.row("shortcut_actions", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-                        v.button_box("btn_toggle_exp", "$sidebar  ${modifier}B", .Hug, .Fill, st.shortcut, Msg.ToggleExplorer)
-                        v.button_box("footer_new", "New query  $new_query_keys", .Hug, .Fill, st.shortcut, Msg.NewTab)
-                        v.button_box("footer_run", "Run  ${modifier}Enter", .Hug, .Fill, st.shortcut, Msg.RunQuery)
-                        v.button_box("footer_save", "Save  ${modifier}S", .Hug, .Fill, st.shortcut, Msg.SaveQuery)
-                    }
-                    v.button_box("footer_connection", "${engine_display_name(s.active_engine)}  ·  ${s.connection_state}", .Hug, .Fill, st.shortcut, Msg.OpenConnection)
+priv fn cell_filter_menu_label(op: result_view.FilterOp) -> str {
+    match op {
+        .Eq => "Filter by this value"
+        .Neq => "Exclude this value"
+        .Gt => "Greater than (>) this value"
+        .Gte => "Greater than or equal (≥)"
+        .Lt => "Less than (<) this value"
+        .Lte => "Less than or equal (≤)"
+        .IsNull => "Filter: IS NULL"
+        .IsNotNull => "Exclude: IS NOT NULL"
+    }
+}
+
+priv fn draw_cell_menu<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, native: bool, mut v: ui.View<M>, host: H) {
+    let .Some(menu) = s.cell_menu else { return }
+    let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
+    let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
+    let .Some(res) = s.workspaces[wi].tabs[ti].result else { return }
+    if menu.col >= res.columns.len() || menu.row >= res.rows.len() || menu.col >= res.rows[menu.row].len() {
+        return
+    }
+    let ops: Vec<result_view.FilterOp> = result_view.ops_for(menu.kind, menu.is_null)
+    if ops.is_empty() {
+        return
+    }
+    let col_name: str = truncate_text(res.columns[menu.col].name, 20u64)
+    let preview: str = truncate_text(cell_to_display(res.rows[menu.row][menu.col]), 16u64)
+    let title: str = if menu.is_null { "$col_name = NULL" } else { "$col_name = $preview" }
+    let row_h: f32 = 28.0
+    let card_w: f32 = 228.0
+    let max_h: f32 = 12.0 + 24.0 + ops.len().to_f32() * (row_h + 2.0)
+    let margin: f32 = 8.0
+    let top_inset: f32 = host.content_inset_top()
+    let view_h: f32 = std.num.max(0.0, s.viewport_h - top_inset)
+    let max_x: f32 = std.num.max(margin, s.viewport_w - card_w - margin)
+    let max_y: f32 = std.num.max(margin, view_h - max_h - margin)
+    let local_y: f32 = std.num.max(0.0, menu.y - top_inset)
+    let mx: f32 = std.num.clamp(menu.x, margin, max_x)
+    let my: f32 = std.num.clamp(local_y, margin, max_y)
+
+    let overlay_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
+        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 16.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.42
+    })
+    let title_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(168u8, 168u8, 160u8, 1.0))
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.5, explicit_face: true }
+        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0 }
+    })
+    let item_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
+        radius: 4.0
+        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
+        pad: ui.Insets { left: 8.0, top: if native { 6.0 } else { 2.0 }, right: 8.0, bottom: 2.0 }
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+
+    v.stack("cell_menu_root", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        v.col("cell_menu_backdrop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.CloseCellMenu))
+        }
+        v.row("cell_menu_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: my, right: 0.0, bottom: 0.0 }, align: .Start, justify: .Start }) { mut v =>
+            v.col("cell_menu_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+                v.text("cell_menu_title", title, title_st)
+                for oi in 0u64..ops.len() {
+                    let op: result_view.FilterOp = ops[oi]
+                    v.button_box("cell_menu_item_$oi", cell_filter_menu_label(op), .Fill, .Fixed { pt: row_h }, item_st, host.wrap_msg(Msg.ApplyCellFilter(op)))
                 }
             }
         }
     }
+}
+
+priv fn draw_column_menu<M, H: NativeHost<M>>(s: StudioApp, native: bool, mut v: ui.View<M>, host: H) {
+    let .Some(menu) = s.column_menu else { return }
+    let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
+    let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
+    let .Some(res) = s.workspaces[wi].tabs[ti].result else { return }
+    if menu.col >= res.columns.len() {
+        return
+    }
+    let col_name: str = truncate_text(res.columns[menu.col].name, 20u64)
+    let col_type: str = truncate_text(res.columns[menu.col].data_type, 18u64)
+    let title: str = "$col_name · $col_type"
+    let row_h: f32 = 28.0
+    let card_w: f32 = 228.0
+    let max_h: f32 = 12.0 + 24.0 + row_h + 2.0
+    let margin: f32 = 8.0
+    let top_inset: f32 = host.content_inset_top()
+    let view_h: f32 = std.num.max(0.0, s.viewport_h - top_inset)
+    let max_x: f32 = std.num.max(margin, s.viewport_w - card_w - margin)
+    let max_y: f32 = std.num.max(margin, view_h - max_h - margin)
+    let local_y: f32 = std.num.max(0.0, menu.y - top_inset)
+    let mx: f32 = std.num.clamp(menu.x, margin, max_x)
+    let my: f32 = std.num.clamp(local_y, margin, max_y)
+
+    let overlay_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
+        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+        shadow_blur: 16.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.42
+    })
+    let title_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(168u8, 168u8, 160u8, 1.0))
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.5, explicit_face: true }
+        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0 }
+    })
+    let item_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
+        radius: 4.0
+        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
+        pad: ui.Insets { left: 8.0, top: if native { 6.0 } else { 2.0 }, right: 8.0, bottom: 2.0 }
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+
+    v.stack("col_menu_root", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        v.col("col_menu_backdrop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.CloseColumnMenu))
+        }
+        v.row("col_menu_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: my, right: 0.0, bottom: 0.0 }, align: .Start, justify: .Start }) { mut v =>
+            v.col("col_menu_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+                v.text("col_menu_title", title, title_st)
+                v.button_box("col_menu_item_expr", "Add expression filter…", .Fill, .Fixed { pt: row_h }, item_st, host.wrap_msg(Msg.OpenExpressionEditor(menu.col)))
+            }
+        }
+    }
+}
+
+priv fn draw_expression_dialog<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, use_slots: bool, host: H) {
+    let .Some(editor) = s.expression_editor.clone() else { return }
+    let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
+    let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
+    let cols: Vec<domain.ColumnMeta> = match s.workspaces[wi].tabs[ti].result {
+        .Some(r) => r.columns.clone()
+        .None => []
+    }
+    let raw_col_name: str = if editor.column < cols.len() { cols[editor.column].name.clone() } else { "col_${editor.column}" }
+    let col_name: str = truncate_text(raw_col_name, 28u64)
+    let col_type: str = if editor.column < cols.len() { truncate_text(cols[editor.column].data_type, 24u64) } else { "" }
+    let col_context: str = if col_type.is_empty() { col_name.clone() } else { "$col_name  ($col_type)" }
+    let draft_text: str = editor.draft.clone()
+    let error_text: Option<str> = editor.error.clone()
+    let engine: domain.EngineKind = s.workspaces[wi].engine
+    let compiled_ref: str = "\"_bb\".\"_c${editor.column}\""
+    let preview_text: str = match result_view.compile_expression(engine, draft_text, compiled_ref) {
+        .Ok(compiled) => "Preview: ${truncate_text(compiled, 96u64)}"
+        .Err(_) => ""
+    }
+
+    let dialog_w: f32 = std.num.min(520.0, std.num.max(260.0, s.viewport_w - 32.0))
+    let top_inset: f32 = host.content_inset_top()
+
+    let overlay_root_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
+    let backdrop_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55))
+    })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
+        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 22.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.48
+    })
+    let title_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(238u8, 238u8, 233u8, 1.0))
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.0, explicit_face: true }
+    })
+    let ctx_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(168u8, 168u8, 160u8, 1.0))
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true }
+    })
+    let help_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(138u8, 138u8, 130u8, 1.0))
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.0, explicit_face: true }
+    })
+    let input_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(30u8, 30u8, 28u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(40u8, 40u8, 38u8, 1.0))
+        border: .Some(ui.Color.srgb(92u8, 92u8, 84u8, 1.0))
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(ui.Color.srgb(238u8, 238u8, 233u8, 1.0))
+        text_align: .Some(.Left)
+        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 12.0, explicit_face: true }
+    })
+    let err_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0))
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true }
+    })
+    let preview_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(134u8, 239u8, 172u8, 1.0))
+        font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, explicit_face: true }
+    })
+    let cancel_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(44u8, 44u8, 41u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
+        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
+        text_align: .Some(.Center)
+        pad: ui.Insets { left: 14.0, top: if use_slots { 8.0 } else { 5.0 }, right: 14.0, bottom: if use_slots { 8.0 } else { 5.0 } }
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true }
+    })
+    let apply_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(250u8, 255u8, 105u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(238u8, 243u8, 88u8, 1.0))
+        radius: 6.0
+        color: .Some(ui.Color.srgb(20u8, 20u8, 18u8, 1.0))
+        text_align: .Some(.Center)
+        pad: ui.Insets { left: 16.0, top: if use_slots { 8.0 } else { 5.0 }, right: 16.0, bottom: if use_slots { 8.0 } else { 5.0 } }
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true }
+    })
+
+    v.stack("expr_dialog_root", ui.Box { w: .Fill, h: .Fill, style: overlay_root_st }) { mut v =>
+        v.col("expr_dialog_backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.CloseExpressionEditor))
+        }
+        v.row("expr_dialog_pos", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets { left: 16.0, top: top_inset + 16.0, right: 16.0, bottom: 16.0 }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.col("expr_dialog_card", ui.Box { w: .Fixed { pt: dialog_w }, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+                v.text("expr_title", "Expression filter", title_st)
+                v.text("expr_col_ctx", col_context, ctx_st)
+                v.text("expr_help", "Use {{col}} to reference this column. Any SQL expression supported by the active database is allowed.", help_st)
+                if use_slots {
+                    v.col("expr_input", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        host.draw_slot(.ExpressionInput, mut v)
+                    }
+                } else {
+                    let input_lbl: str = if draft_text.is_empty() { "e.g. {{col}} > 10" } else { draft_text.clone() }
+                    v.button_box("expr_input", input_lbl, .Fill, .Fixed { pt: 34.0 }, input_st, host.wrap_msg(Msg.FocusExpressionInput))
+                }
+                if error_text is .Some(err_msg) {
+                    v.text("expr_error", err_msg, err_st)
+                }
+                if !preview_text.is_empty() {
+                    v.text("expr_preview", preview_text, preview_st)
+                }
+                v.row("expr_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                    v.button_box("expr_cancel", "Cancel", .Hug, .Hug, cancel_st, host.wrap_msg(Msg.CloseExpressionEditor))
+                    v.button_box("expr_apply", "Apply", .Hug, .Hug, apply_st, host.wrap_msg(Msg.ApplyExpressionFilter))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_error_toast<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    let .Some(message) = s.error_toast else { return }
+    let toast_w: f32 = if s.viewport_w < 520.0 {
+        std.num.max(220.0, s.viewport_w - 24.0)
+    } else {
+        360.0
+    }
+    let top_inset: f32 = host.content_inset_top()
+    let root_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(44u8, 24u8, 24u8, 1.0))
+        border: .Some(ui.Color.srgb(115u8, 44u8, 44u8, 1.0))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, top: 9.0, right: 8.0, bottom: 9.0 }
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.46
+    })
+    let title_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0))
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 12.0, explicit_face: true }
+    })
+    let msg_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
+        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
+    })
+    let btn_st: ui.StyleId = v.style(ui.Style {
+        overlay: true
+        bg: .Some(ui.Color.srgb(44u8, 24u8, 24u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(74u8, 38u8, 38u8, 1.0))
+        border: .Some(ui.Color.srgb(115u8, 44u8, 44u8, 1.0))
+        border_w: 1.0
+        radius: 5.0
+        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
+        text_align: .Some(.Center)
+        font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 13.0, explicit_face: true }
+    })
+    v.stack("error_toast_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("error_toast_pos", ui.Box {
+            w: .Fill
+            h: .Fill
+            pad: ui.Insets { left: 16.0, top: top_inset + 12.0, right: 16.0, bottom: 0.0 }
+            align: .Start
+            justify: .End
+        }) { mut v =>
+            v.row("error_toast_card", ui.Box { w: .Fixed { pt: toast_w }, h: .Hug, gap: 10.0, align: .Start, style: card_st }) { mut v =>
+                v.col("error_toast_copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("error_toast_title", "Error", title_st)
+                    v.text("error_toast_msg", truncate_text(message, 150u64), msg_st)
+                }
+                v.button_box("error_toast_dismiss", "×", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, btn_st, host.wrap_msg(Msg.DismissErrorToast))
+            }
+        }
+    }
+}
+
+priv fn draw_layout<M, H: NativeHost<M>>(
+    s: StudioApp,
+    mut v: ui.View<M>,
+    use_slots: bool,
+    host: H,
+) {
+    let mobile: bool = s.is_mobile()
+    let compact: bool = s.is_compact_desktop()
+    let st: ConsoleStyles = build_styles(mut v, mobile, compact, use_slots)
+    let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
+    let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
+
+    if mobile {
+        v.stack("mobile_overlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root_mobile", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
+            v.row("m_topbar", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.toolbar }) { mut v =>
+                v.row("m_brand", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("m_bb", "BB", st.brand_badge)
+                    v.text("m_svc", truncate_text(s.workspaces[wi].label, 16u64), st.body_semi)
+                }
+                v.button_box("m_conn", "Services ▾", .Hug, .Hug, st.conn_sel, host.wrap_msg(Msg.OpenConnection))
+            }
+            v.spacer_styled("m_top_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+            draw_tab_bar(s, s.workspaces[wi], st, mut v, true, false, host)
+            v.col("m_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                if s.mobile_tab == .Explorer {
+                    draw_explorer(s, s.workspaces[wi], st, mut v, "m_exp", .Fill, false, use_slots, host)
+                } else if s.mobile_tab == .Editor {
+                    v.col("m_ed", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_editor_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, true, false, use_slots, host)
+                        v.row("m_stat", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, style: st.results_footer }) { mut v =>
+                            let s_st: ui.StyleId = if s.workspaces[wi].tabs[ti].is_error { st.status_err } else { st.status_ok }
+                            v.text("m_stat_txt", truncate_text(s.workspaces[wi].tabs[ti].status_text, 48u64), s_st)
+                        }
+                    }
+                } else {
+                    v.col("m_res", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        draw_results_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, true, false, use_slots, host)
+                    }
+                }
+            }
+            v.row("m_nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.bottom_bar }) { mut v =>
+                let n_exp: ui.StyleId = if s.mobile_tab == .Explorer { st.nav_active } else { st.nav_idle }
+                let n_ed: ui.StyleId = if s.mobile_tab == .Editor { st.nav_active } else { st.nav_idle }
+                let n_res: ui.StyleId = if s.mobile_tab == .Results { st.nav_active } else { st.nav_idle }
+                let res_lbl: str = match s.workspaces[wi].tabs[ti].result {
+                    .Some(r) => "Results (${r.row_count})"
+                    .None => "Results"
+                }
+                v.button_box("nav_exp", "Explorer", .Fill, .Hug, n_exp, host.wrap_msg(Msg.SetMobileTab(.Explorer)))
+                v.button_box("nav_ed", "SQL Editor", .Fill, .Hug, n_ed, host.wrap_msg(Msg.SetMobileTab(.Editor)))
+                v.button_box("nav_res", res_lbl, .Fill, .Hug, n_res, host.wrap_msg(Msg.SetMobileTab(.Results)))
+            }
+        }
+        draw_column_menu(s, use_slots, mut v, host)
+        draw_cell_menu(s, st, use_slots, mut v, host)
+        draw_expression_dialog(s, mut v, use_slots, host)
+        draw_error_toast(s, mut v, host)
+        }
+    } else {
+        v.col("desktop", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
+            v.stack("desktop_overlay", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("desktop_layers", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("root_desktop", ui.Box { w: .Fill, h: .Fill, style: st.root }) { mut v =>
+                if s.show_explorer {
+                    let sb_w: f32 = s.sidebar_width()
+                    draw_explorer(s, s.workspaces[wi], st, mut v, "d_sidebar", .Fixed { pt: sb_w }, compact, use_slots, host)
+                    v.spacer_styled("sb_right_div", .Fixed { pt: 1.0 }, .Fill, st.divider_v)
+                }
+                v.col("d_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_tab_bar(s, s.workspaces[wi], st, mut v, false, compact, host)
+                    draw_editor_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, compact, use_slots, host)
+                    v.col("d_results", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
+                        draw_results_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, compact, use_slots, host)
+                    }
+                }
+            }
+            v.row("footer_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st.divider_h }) { mut _v => }
+            v.row("shortcut_bar", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, style: st.tabbar }) { mut v =>
+                let modifier: str = if s.mac_shortcuts { "⌘" } else { "Ctrl+" }
+                let new_query_keys: str = if s.mac_shortcuts { "⌘⌥N" } else { "Ctrl+Alt+N" }
+                let sidebar: str = if s.show_explorer { "Hide sidebar" } else { "Show sidebar" }
+                v.row("shortcut_actions", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                    v.button_box("btn_toggle_exp", "$sidebar  ${modifier}B", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.ToggleExplorer))
+                    v.button_box("footer_new", "New query  $new_query_keys", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.NewTab))
+                    v.button_box("footer_run", "Run  ${modifier}Enter", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.RunQuery))
+                    v.button_box("footer_save", "Save  ${modifier}S", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.SaveQuery))
+                }
+                let connection_label: str = if use_slots {
+                    truncate_text(s.workspaces[wi].label, if compact { 16u64 } else { 28u64 })
+                } else {
+                    engine_display_name(s.active_engine)
+                }
+                v.button_box("footer_connection", "$connection_label  ·  ${s.connection_state}", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.OpenConnection))
+            }
+            }
+            draw_column_menu(s, use_slots, mut v, host)
+            draw_cell_menu(s, st, use_slots, mut v, host)
+            draw_expression_dialog(s, mut v, use_slots, host)
+            draw_error_toast(s, mut v, host)
+            }
+        }
+    }
+}
+
+pub fn StudioApp.draw_native<M, H: NativeHost<M>>(
+    s: StudioApp,
+    mut v: ui.View<M>,
+    host: H,
+) {
+    draw_layout(s, mut v, true, host)
+}
+
+impl ui.App<Msg> for StudioApp {
+    fn draw(s: StudioApp, mut v: ui.View<Msg>) {
+        draw_layout(s, mut v, false, WebHost {})
+    }
 
     fn on(mut s: StudioApp, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
         s.dispatch(msg)
+    }
+}
+
+
+priv fn sanitize_view_state(mut app: StudioApp, wi: u64, ti: u64) {
+    let cols: Vec<domain.ColumnMeta> = match app.workspaces[wi].tabs[ti].result {
+        .Some(r) => r.columns.clone()
+        .None => []
+    }
+    let kept_sorts: Vec<result_view.SortSpec> = []
+    for spec in app.workspaces[wi].tabs[ti].view_sorts {
+        if spec.column >= cols.len() || kept_sorts.len() >= result_view.MAX_SORTS {
+            continue
+        }
+        let duplicate: bool = for existing in kept_sorts {
+            if existing.column == spec.column {
+                break true
+            }
+        } else {
+            false
+        }
+        if !duplicate {
+            kept_sorts.push(spec)
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_sorts = move kept_sorts
+
+    let kept: Vec<result_view.FilterSpec> = []
+    for f in app.workspaces[wi].tabs[ti].view_filters {
+        if kept.len() >= result_view.MAX_FILTERS {
+            continue
+        }
+        if f.column < cols.len() {
+            let kind: result_view.ColumnKind = result_view.classify_column(cols[f.column].data_type)
+            if result_view.op_supported(kind, f.op) {
+                kept.push(f.clone())
+            }
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_filters = move kept
+
+    let kept_exprs: Vec<result_view.ExpressionFilter> = []
+    for e in app.workspaces[wi].tabs[ti].view_expressions {
+        if e.column >= cols.len() || kept_exprs.len() >= result_view.MAX_EXPRESSIONS {
+            continue
+        }
+        if result_view.validate_expression(app.workspaces[wi].engine, e.expression).is_ok() {
+            kept_exprs.push(e.clone())
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_expressions = move kept_exprs
+
+    if app.column_menu is .Some(menu) {
+        if menu.col >= cols.len() {
+            app.column_menu = .None
+        }
+    }
+    let editor_bad: bool = false
+    if app.expression_editor is .Some(ed) {
+        if ed.column >= cols.len() {
+            editor_bad = true
+        }
+        match ed.edit_index {
+            .Some(idx) => {
+                if idx >= app.workspaces[wi].tabs[ti].view_expressions.len() {
+                    editor_bad = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if editor_bad {
+        app.expression_editor = .None
+    }
+}
+
+priv fn invalidate_view_for_sql_edit(mut app: StudioApp) {
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.expression_editor = .None
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.workspaces[wi].tabs[ti].view_sorts = []
+    app.workspaces[wi].tabs[ti].view_filters = []
+    app.workspaces[wi].tabs[ti].view_expressions = []
+}
+
+priv fn requeue_after_view_change(mut app: StudioApp) {
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.expression_editor = .None
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.workspaces[wi].tabs[ti].row_page = 0u64
+    queue_run(mut app)
+}
+
+priv fn sort_column(mut app: StudioApp, col: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let .Some(r) = app.workspaces[wi].tabs[ti].result else { return }
+    if col >= r.columns.len() {
+        return
+    }
+    let current: Vec<result_view.SortSpec> = app.workspaces[wi].tabs[ti].view_sorts.clone()
+    let found: Option<u64> = for i in 0u64..current.len() {
+        if current[i].column == col {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let next: Vec<result_view.SortSpec> = []
+    match found {
+        .Some(idx) => {
+            if current[idx].direction == .Asc {
+                for i in 0u64..current.len() {
+                    if i == idx {
+                        next.push(result_view.SortSpec { column: col, direction: .Desc })
+                    } else {
+                        next.push(current[i])
+                    }
+                }
+            } else {
+                for i in 0u64..current.len() {
+                    if i != idx {
+                        next.push(current[i])
+                    }
+                }
+            }
+        }
+        .None => {
+            if current.len() >= result_view.MAX_SORTS {
+                return
+            }
+            for spec in current {
+                next.push(spec)
+            }
+            next.push(result_view.SortSpec { column: col, direction: .Asc })
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_sorts = move next
+    requeue_after_view_change(mut app)
+}
+
+priv fn open_cell_menu(mut app: StudioApp, row: u64, col: u64, x: i32, y: i32) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let .Some(r) = app.workspaces[wi].tabs[ti].result else { return }
+    if col >= r.columns.len() || row >= r.rows.len() || col >= r.rows[row].len() {
+        return
+    }
+    let cell: domain.CellValue = r.rows[row][col].clone()
+    let data_type: str = r.columns[col].data_type.clone()
+    if !result_view.cell_filterable(cell, data_type) && !(cell is .Null) {
+        return
+    }
+    let kind: result_view.ColumnKind = result_view.classify_column(data_type)
+    if kind == .Other && !(cell is .Null) {
+        return
+    }
+    app.cell_menu = .Some(CellMenuState {
+        row
+        col
+        x: x.to_f32()
+        y: y.to_f32()
+        is_null: cell is .Null
+        kind
+    })
+}
+
+priv fn view_error_label(err: result_view.ViewError) -> str {
+    match err {
+        .TooManyExpressions => "At most 8 expression filters are allowed."
+        .ExpressionEmpty => "Expression cannot be empty."
+        .ExpressionTooLong => "Expression is too long (maximum 4096 bytes)."
+        .ExpressionMissingColumn => "Include {{col}} to reference the column."
+        .ExpressionUnbalanced => "Unbalanced brackets or quotes in expression."
+        .ExpressionForbiddenToken => "Expression contains a forbidden token (;, --, /*, # or NUL)."
+        .EmptyQuery => "Enter SQL before running."
+        .UnsupportedQuery => "This query cannot be filtered or sorted."
+        .TooManyFilters => "Too many filters are allowed."
+        .TooManySorts => "Too many sort keys are allowed."
+        .ColumnOutOfRange => "Column is no longer available."
+        .UnsupportedOperator => "This operator is not supported for the column type."
+        .InvalidValue => "Enter a valid value for this filter."
+        .ValueTooLong => "Filter value is too long."
+        .ParamMismatch => "Query parameters do not match."
+    }
+}
+
+priv fn open_column_menu(mut app: StudioApp, col: u64, x: i32, y: i32) {
+    app.dismiss_completion()
+    app.cell_menu = .None
+    app.expression_editor = .None
+    app.column_menu = .Some(ColumnMenuState {
+        col
+        x: x.to_f32()
+        y: y.to_f32()
+    })
+}
+
+priv fn open_expression_editor(mut app: StudioApp, col: u64) {
+    app.dismiss_completion()
+    app.column_menu = .None
+    app.cell_menu = .None
+    app.expression_editor = .Some(ExpressionEditorState {
+        column: col
+        edit_index: .None
+        draft: "{{col}}"
+        error: .None
+    })
+}
+
+priv fn edit_expression_filter(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if idx >= app.workspaces[wi].tabs[ti].view_expressions.len() {
+        return
+    }
+    let col: u64 = app.workspaces[wi].tabs[ti].view_expressions[idx].column
+    let expr: str = app.workspaces[wi].tabs[ti].view_expressions[idx].expression.clone()
+    app.dismiss_completion()
+    app.column_menu = .None
+    app.cell_menu = .None
+    app.expression_editor = .Some(ExpressionEditorState {
+        column: col
+        edit_index: .Some(idx)
+        draft: expr
+        error: .None
+    })
+}
+
+pub fn StudioApp.set_expression_draft(mut app: StudioApp, text: str) {
+    let .Some(editor) = std.mem.replace(mut app.expression_editor, .None) else { return }
+    app.expression_editor = .Some(ExpressionEditorState {
+        column: editor.column
+        edit_index: editor.edit_index
+        draft: text.clone()
+        error: .None
+    })
+}
+
+priv fn apply_expression_filter(mut app: StudioApp) {
+    let .Some(editor) = std.mem.replace(mut app.expression_editor, .None) else { return }
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let trimmed: str = editor.draft.trim().clone()
+    let engine: domain.EngineKind = app.workspaces[wi].engine
+    match result_view.validate_expression(engine, trimmed) {
+        .Ok(_) => ()
+        .Err(err) => {
+            app.expression_editor = .Some(ExpressionEditorState {
+                column: editor.column
+                edit_index: editor.edit_index
+                draft: editor.draft.clone()
+                error: .Some(view_error_label(err))
+            })
+            return
+        }
+    }
+    let is_edit: bool = match editor.edit_index {
+        .Some(idx) => idx < app.workspaces[wi].tabs[ti].view_expressions.len()
+        .None => false
+    }
+    if !is_edit && app.workspaces[wi].tabs[ti].view_expressions.len() >= result_view.MAX_EXPRESSIONS {
+        app.expression_editor = .Some(ExpressionEditorState {
+            column: editor.column
+            edit_index: editor.edit_index
+            draft: editor.draft.clone()
+            error: .Some(view_error_label(.TooManyExpressions))
+        })
+        return
+    }
+    match editor.edit_index {
+        .Some(idx) => {
+            if idx < app.workspaces[wi].tabs[ti].view_expressions.len() {
+                app.workspaces[wi].tabs[ti].view_expressions[idx] = result_view.ExpressionFilter {
+                    column: editor.column
+                    expression: trimmed.clone()
+                }
+            } else {
+                app.workspaces[wi].tabs[ti].view_expressions.push(result_view.ExpressionFilter {
+                    column: editor.column
+                    expression: trimmed.clone()
+                })
+            }
+        }
+        .None => {
+            app.workspaces[wi].tabs[ti].view_expressions.push(result_view.ExpressionFilter {
+                column: editor.column
+                expression: trimmed
+            })
+        }
+    }
+    requeue_after_view_change(mut app)
+}
+
+priv fn remove_expression_filter(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if idx >= app.workspaces[wi].tabs[ti].view_expressions.len() {
+        return
+    }
+    let kept: Vec<result_view.ExpressionFilter> = []
+    for i in 0u64..app.workspaces[wi].tabs[ti].view_expressions.len() {
+        if i != idx {
+            kept.push(app.workspaces[wi].tabs[ti].view_expressions[i].clone())
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_expressions = move kept
+    app.expression_editor = .None
+    requeue_after_view_change(mut app)
+}
+
+priv fn apply_cell_filter(mut app: StudioApp, op: result_view.FilterOp) {
+    let .Some(menu) = std.mem.replace(mut app.cell_menu, .None) else { return }
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let .Some(r) = app.workspaces[wi].tabs[ti].result else { return }
+    if menu.col >= r.columns.len() || menu.row >= r.rows.len() || menu.col >= r.rows[menu.row].len() {
+        return
+    }
+    if !result_view.op_supported(menu.kind, op) {
+        return
+    }
+    if menu.is_null && op != .IsNull && op != .IsNotNull {
+        return
+    }
+    if !menu.is_null && (op == .IsNull || op == .IsNotNull) {
+        return
+    }
+    let cell: domain.CellValue = r.rows[menu.row][menu.col].clone()
+    let value: str = if op.requires_value() { result_view.canonical_cell_value(cell) } else { "" }
+    let duplicate: bool = for f in app.workspaces[wi].tabs[ti].view_filters {
+        if f.column == menu.col && f.op == op && f.value == value {
+            break true
+        }
+    } else {
+        false
+    }
+    if duplicate {
+        app.cell_menu = .None
+        return
+    }
+    if app.workspaces[wi].tabs[ti].view_filters.len() >= result_view.MAX_FILTERS {
+        app.cell_menu = .None
+        set_tab_error(mut app, "Filter limit reached (maximum ${result_view.MAX_FILTERS} filters)")
+        return
+    }
+    app.workspaces[wi].tabs[ti].view_filters.push(result_view.FilterSpec {
+        column: menu.col
+        op
+        value
+    })
+    requeue_after_view_change(mut app)
+}
+
+priv fn remove_view_filter(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if idx >= app.workspaces[wi].tabs[ti].view_filters.len() {
+        return
+    }
+    let kept: Vec<result_view.FilterSpec> = []
+    for i in 0u64..app.workspaces[wi].tabs[ti].view_filters.len() {
+        if i != idx {
+            kept.push(app.workspaces[wi].tabs[ti].view_filters[i].clone())
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_filters = move kept
+    requeue_after_view_change(mut app)
+}
+
+priv fn remove_sort(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if idx >= app.workspaces[wi].tabs[ti].view_sorts.len() {
+        return
+    }
+    let kept: Vec<result_view.SortSpec> = []
+    for i in 0u64..app.workspaces[wi].tabs[ti].view_sorts.len() {
+        if i != idx {
+            kept.push(app.workspaces[wi].tabs[ti].view_sorts[i])
+        }
+    }
+    app.workspaces[wi].tabs[ti].view_sorts = move kept
+    requeue_after_view_change(mut app)
+}
+
+priv fn clear_sort(mut app: StudioApp) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if app.workspaces[wi].tabs[ti].view_sorts.is_empty() {
+        return
+    }
+    app.workspaces[wi].tabs[ti].view_sorts = []
+    requeue_after_view_change(mut app)
+}
+
+priv fn clear_view_state(mut app: StudioApp) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let had: bool = !app.workspaces[wi].tabs[ti].view_sorts.is_empty()
+        || !app.workspaces[wi].tabs[ti].view_filters.is_empty()
+        || !app.workspaces[wi].tabs[ti].view_expressions.is_empty()
+    app.workspaces[wi].tabs[ti].view_sorts = []
+    app.workspaces[wi].tabs[ti].view_filters = []
+    app.workspaces[wi].tabs[ti].view_expressions = []
+    if had {
+        requeue_after_view_change(mut app)
+    } else {
+        app.cell_menu = .None
+        app.column_menu = .None
+        app.expression_editor = .None
     }
 }
 
@@ -3640,6 +5483,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .OpenConnection => s.open_connection(),
             .CloseConnection => s.dismiss_connection(),
             .ToggleServiceMenu => {
+                s.dismiss_completion()
                 s.service_menu_open = !s.service_menu_open
             }
             .SwitchToService(idx) => {
@@ -3673,12 +5517,16 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .ToggleExplorer => {
+                s.dismiss_completion()
                 s.show_explorer = !s.show_explorer
+                s.service_menu_open = false
             }
             .SetExplorerTab(etab) => {
+                s.dismiss_completion()
                 s.explorer_tab = etab
             }
             .FocusResourceSearch => {
+                s.dismiss_completion()
                 s.focus = .ResourceSearch
             }
             .ClearResourceSearch => {
@@ -3688,6 +5536,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .FocusResultSearch => {
+                s.dismiss_completion()
                 s.focus = .ResultSearch
             }
             .ClearResultSearch => {
@@ -3697,12 +5546,15 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .SetMobileTab(mtab) => {
+                s.dismiss_completion()
                 s.mobile_tab = mtab
+                if mtab != .Explorer { s.service_menu_open = false }
                 if mtab != .Editor {
                     s.focus = .None
                 }
             }
             .RefreshSchema => {
+                s.dismiss_completion()
                 s.pending_actions.push(PendingAction { kind: "load_schema" })
             }
             .SelectDb(idx) => {
@@ -3771,10 +5623,13 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                     })
                     s.workspaces[wi].active_tab_idx = new_idx
                     s.focus = .None
+                    s.dismiss_completion()
+                    clear_view_overlays(mut s)
                     queue_run(mut s)
                 }
             }
             .RunStarterQuery => {
+                s.dismiss_completion()
                 let eng: domain.EngineKind = s.workspaces[wi].engine
                 let sql: str = match eng {
                     .ClickHouse => "SELECT database, name, engine, total_rows\nFROM system.tables\nLIMIT 25"
@@ -3785,21 +5640,40 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.workspaces[wi].tabs[ti].caret = sql_len
                 s.workspaces[wi].tabs[ti].dirty = true
                 s.workspaces[wi].tabs[ti].saved_query_name = .None
+                invalidate_view_for_sql_edit(mut s)
                 sync_tab_params(mut s)
                 queue_run(mut s)
             }
-            .NewTab => open_new_tab_in_active(mut s),
+            .NewTab => {
+                s.dismiss_completion()
+                open_new_tab_in_active(mut s)
+            }
             .SelectTab(idx) => {
                 if idx < s.workspaces[wi].tabs.len() {
+                    s.dismiss_completion()
+                    clear_view_overlays(mut s)
                     s.workspaces[wi].active_tab_idx = idx
                     s.focus = .None
                 }
             }
-            .CloseTab(idx) => close_tab_in_active(mut s, idx),
-            .SelectQuery(qidx) => open_saved_query_tab(mut s, qidx),
-            .RunQuery => queue_run(mut s),
-            .SaveQuery => queue_save(mut s),
+            .CloseTab(idx) => {
+                s.dismiss_completion()
+                close_tab_in_active(mut s, idx)
+            }
+            .SelectQuery(qidx) => {
+                s.dismiss_completion()
+                open_saved_query_tab(mut s, qidx)
+            }
+            .RunQuery => {
+                s.dismiss_completion()
+                queue_run(mut s)
+            }
+            .SaveQuery => {
+                s.dismiss_completion()
+                queue_save(mut s)
+            }
             .FocusSqlLine(li) => {
+                s.dismiss_completion()
                 let mobile: bool = s.is_mobile()
                 let compact: bool = s.is_compact_desktop()
                 let sb_w: f32 = s.sidebar_width()
@@ -3824,15 +5698,18 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .FocusEditorEnd => {
+                s.dismiss_completion()
                 s.focus = .SqlEditor
                 let n: u64 = s.workspaces[wi].tabs[ti].sql.len()
                 s.workspaces[wi].tabs[ti].caret = n
             }
             .FocusQueryName => {
+                s.dismiss_completion()
                 s.focus = .QueryName
             }
             .FocusParamValue(idx) => {
                 if idx < s.workspaces[wi].tabs[ti].params.len() {
+                    s.dismiss_completion()
                     s.workspaces[wi].tabs[ti].focused_param = idx
                     s.focus = .ParamValue
                 }
@@ -3859,6 +5736,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .CopySql => {
+                s.dismiss_completion()
                 let sql: str = s.workspaces[wi].tabs[ti].sql.clone()
                 queue_copy(mut s, sql, "SQL")
             }
@@ -3875,6 +5753,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .BlurInput => {
+                s.dismiss_completion()
                 s.focus = .None
                 s.service_menu_open = false
             }
@@ -3911,8 +5790,11 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             }
             .NextPage => {
                 if s.workspaces[wi].tabs[ti].result is .Some(r) {
-                    let filter: str = s.workspaces[wi].tabs[ti].result_search.clone()
-                    let total_rows: u64 = matching_row_indices(r, filter).len()
+                    let total_rows: u64 = if s.workspaces[wi].tabs[ti].result_search.trim().is_empty() {
+                        r.rows.len()
+                    } else {
+                        matching_row_indices(r, s.workspaces[wi].tabs[ti].result_search).len()
+                    }
                     let total_pages: u64 = if total_rows == 0u64 { 1u64 } else { (total_rows + GRID_PAGE_SIZE - 1u64) / GRID_PAGE_SIZE }
                     let cur: u64 = s.workspaces[wi].tabs[ti].row_page
                     if cur + 1u64 < total_pages {
@@ -3920,5 +5802,28 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                     }
                 }
             }
+            .InspectCell(_, _) => ()
+            .SortColumn(col) => sort_column(mut s, col)
+            .OpenCellMenu(row, col, x, y) => open_cell_menu(mut s, row, col, x, y)
+            .CloseCellMenu => s.cell_menu = .None
+            .ApplyCellFilter(op) => apply_cell_filter(mut s, op)
+            .OpenColumnMenu(col, x, y) => open_column_menu(mut s, col, x, y)
+            .CloseColumnMenu => s.column_menu = .None
+            .OpenExpressionEditor(col) => open_expression_editor(mut s, col)
+            .EditExpressionFilter(idx) => edit_expression_filter(mut s, idx)
+            .CloseExpressionEditor => s.expression_editor = .None
+            .SetExpressionDraft(text) => s.set_expression_draft(text)
+            .FocusExpressionInput => {
+                s.dismiss_completion()
+                s.focus = .None
+            }
+            .ApplyExpressionFilter => apply_expression_filter(mut s)
+            .RemoveExpressionFilter(idx) => remove_expression_filter(mut s, idx)
+            .RemoveViewFilter(idx) => remove_view_filter(mut s, idx)
+            .RemoveSort(idx) => remove_sort(mut s, idx)
+            .ClearSort => clear_sort(mut s)
+            .ClearView => clear_view_state(mut s)
+            .DismissError => s.dismiss_error()
+            .DismissErrorToast => s.dismiss_error_toast()
         }
 }
