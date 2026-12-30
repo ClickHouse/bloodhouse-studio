@@ -14,6 +14,7 @@ Package {
         Dep { name: "engine_router", source: .Path { path: "../../pkg/engine_router" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql_intel", source: .Path { path: "../../pkg/sql_intel" } }
         Dep { name: "studio_ui", source: .Path { path: "../studio_ui" } }
+        Dep { name: "arrow", source: .Blood }
         Dep { name: "syntax", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
@@ -23,11 +24,14 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: []
+        symbols: ["studio_prefers_reduced_motion"]
+        common: Link {
+            c_sources: ["native/motion.c"]
+        }
         macos: Link {
             c_sources: ["native/right_click.m"]
             c_flags: ["-std=c23", "-fobjc-arc"]
-            frameworks: ["AppKit"]
+            frameworks: ["AppKit", "CoreFoundation"]
         }
     }
 }

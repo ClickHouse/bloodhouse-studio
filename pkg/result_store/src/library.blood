@@ -1,0 +1,293 @@
+namespace result_store
+
+pub const DEFAULT_MAX_RESULT_BYTES: u64 = 1_073_741_824u64
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 5_368_709_120u64
+
+priv const RUN_DIR_PREFIX: str = "run-"
+priv const RUN_LOCK_NAME: str = "lock"
+priv const PRIVATE_DIR_MODE: u32 = 448u32
+
+/// Temporary folder for one run of the app. The lock marks it as in use, so another launch can tell
+/// a crashed run's folder from a live one.
+pub linear struct RunDir {
+    pub path: str
+    priv lock: std.os.Fd
+}
+
+pub fn RunDir.open(base: str, run_id: str) -> RunDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(base)?
+    let path: str = std.path.join(base, "${RUN_DIR_PREFIX}${run_id}")
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR_MODE)?
+    let lock: std.os.Fd = std.sys.Fs.open(std.path.join(path, RUN_LOCK_NAME), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    RunDir { path, lock }
+}
+
+/// Deletes the folder and everything in it.
+pub fn RunDir.close(move d: RunDir) needs { std.sys.Fs } {
+    let RunDir { path, lock } = move d
+    remove_tree_quiet(path)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _gone: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Deletes folders left by runs that crashed, and result files from before run folders existed.
+/// Returns how many entries were removed.
+pub fn sweep_abandoned(base: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => return 0u64
+    }
+    let removed: u64 = 0u64
+    for e in entries {
+        let path: str = std.path.join(base, e.name)
+        if e.kind == .Dir && e.name.starts_with(RUN_DIR_PREFIX) {
+            if is_abandoned(path) && remove_tree_quiet(path) {
+                removed += 1u64
+            }
+        } else if e.kind == .File && e.name.starts_with("result-") && e.name.ends_with(".spill") {
+            remove_file_quiet(path)
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// A folder without a lock file may belong to an app that is still starting, so it is left alone.
+priv fn is_abandoned(path: str) -> bool needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(std.path.join(path, RUN_LOCK_NAME), .ReadWrite) catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub enum ResultData {
+    /// The query is running and has not described its columns yet.
+    Pending
+    Paged(PagedFile)
+    /// Rows are in the tab; only oversized cells are on disk.
+    Spill(SpillStore)
+}
+
+pub struct ResultRecord {
+    pub id: u64
+    pub running: bool
+    pub data: ResultData
+    priv viewed: u64
+}
+
+/// Owns every result on disk. A result is kept only while a tab refers to it and the total fits.
+pub struct ResultLibrary {
+    pub dir: str
+    pub max_result_bytes: u64 = DEFAULT_MAX_RESULT_BYTES
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+    pub records: Vec<ResultRecord> = []
+    priv next_id: u64 = 1u64
+    priv view_clock: u64 = 1u64
+}
+
+pub fn ResultLibrary.new(dir: str) -> ResultLibrary {
+    ResultLibrary { dir: dir.clone() }
+}
+
+pub fn ResultLibrary.path_for(lib: ResultLibrary, id: u64) -> str {
+    std.path.join(lib.dir, "result-$id.arrow")
+}
+
+pub fn ResultLibrary.spill_path_for(lib: ResultLibrary, id: u64) -> str {
+    std.path.join(lib.dir, "result-$id.spill")
+}
+
+pub fn ResultLibrary.index_of(lib: ResultLibrary, id: u64) -> Option<u64> {
+    for i in 0u64..lib.records.len() {
+        if lib.records[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Registers a new running result and returns its ID.
+pub fn ResultLibrary.begin(mut lib: ResultLibrary) -> u64 {
+    let id: u64 = lib.next_id
+    lib.next_id += 1u64
+    lib.view_clock += 1u64
+    lib.records.push(ResultRecord { id, running: true, data: .Pending, viewed: lib.view_clock })
+    id
+}
+
+pub fn ResultLibrary.set_data(mut lib: ResultLibrary, id: u64, move data: ResultData) -> bool {
+    let .Some(i) = lib.index_of(id) else {
+        return false
+    }
+    lib.records[i].data = move data
+    true
+}
+
+pub fn ResultLibrary.add_batch(mut lib: ResultLibrary, id: u64, entry: BatchEntry) -> bool {
+    let .Some(i) = lib.index_of(id) else {
+        return false
+    }
+    match std.mem.replace(mut lib.records[i].data, .Pending) {
+        .Paged(f) => {
+            f.add_batch(entry)
+            lib.records[i].data = .Paged(move f)
+            true
+        }
+        other => {
+            lib.records[i].data = move other
+            false
+        }
+    }
+}
+
+pub fn ResultLibrary.finish(mut lib: ResultLibrary, id: u64) {
+    if lib.index_of(id) is .Some(i) {
+        lib.records[i].running = false
+    }
+}
+
+/// Marks a result as the most recently viewed.
+pub fn ResultLibrary.touch(mut lib: ResultLibrary, id: u64) {
+    if lib.index_of(id) is .Some(i) {
+        lib.view_clock += 1u64
+        lib.records[i].viewed = lib.view_clock
+    }
+}
+
+pub fn ResultRecord.disk_bytes(r: ResultRecord) -> u64 {
+    match r.data {
+        .Pending => 0u64
+        .Paged(f) => f.total_bytes
+        .Spill(s) => s.total_spilled_bytes()
+    }
+}
+
+pub fn ResultLibrary.total_bytes(lib: ResultLibrary) -> u64 {
+    let sum: u64 = 0u64
+    for r in lib.records {
+        sum += r.disk_bytes()
+    }
+    sum
+}
+
+pub fn ResultLibrary.remove(mut lib: ResultLibrary, id: u64) needs { std.sys.Fs } {
+    let .Some(i) = lib.index_of(id) else {
+        return
+    }
+    let _gone: ResultRecord = lib.records.remove(i) catch {
+        NotFound { .. } => return
+    }
+    remove_file_quiet(lib.path_for(id))
+    remove_file_quiet(lib.spill_path_for(id))
+}
+
+/// Deletes every result that no tab refers to. Returns the IDs that were still running.
+pub fn ResultLibrary.retain_only(mut lib: ResultLibrary, live: [u64]) -> Vec<u64> needs { std.sys.Fs } {
+    let dead: Vec<u64> = []
+    let stopped: Vec<u64> = []
+    for r in lib.records {
+        let keep: bool = for id in live {
+            if id == r.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !keep {
+            dead.push(r.id)
+            if r.running {
+                stopped.push(r.id)
+            }
+        }
+    }
+    for id in dead {
+        lib.remove(id)
+    }
+    stopped
+}
+
+/// Releases finished results, least recently viewed first, until the total fits. The visible result
+/// is never released. Returns the released IDs; check `over_total` afterwards.
+pub fn ResultLibrary.free_space(mut lib: ResultLibrary, visible: Option<u64>) -> Vec<u64> needs { std.sys.Fs } {
+    let released: Vec<u64> = []
+    while lib.over_total() {
+        let oldest: Option<u64> = .None
+        let oldest_viewed: u64 = std.u64.MAX
+        for r in lib.records {
+            if !r.running && visible != .Some(r.id) && r.disk_bytes() > 0u64 && r.viewed < oldest_viewed {
+                oldest = .Some(r.id)
+                oldest_viewed = r.viewed
+            }
+        }
+        let .Some(id) = oldest else {
+            break
+        }
+        lib.remove(id)
+        released.push(id)
+    }
+    released
+}
+
+pub fn ResultLibrary.over_total(lib: ResultLibrary) -> bool {
+    lib.total_bytes() > lib.max_total_bytes
+}
+
+/// Reads rows of a paged result. `.None` means the result is not paged or no longer exists.
+pub fn ResultLibrary.rows_at(mut lib: ResultLibrary, id: u64, row_ids: [u64]) -> Option<Vec<Vec<domain.CellValue>>> needs { std.sys.Fs } fails { ReadError } {
+    let .Some(i) = lib.index_of(id) else {
+        return .None
+    }
+    match std.mem.replace(mut lib.records[i].data, .Pending) {
+        .Paged(f) => {
+            let rows: Result<Vec<Vec<domain.CellValue>>, ReadError> = try f.rows_at(row_ids)
+            lib.records[i].data = .Paged(move f)
+            .Some(rows?)
+        }
+        other => {
+            lib.records[i].data = move other
+            .None
+        }
+    }
+}
+
+/// Full bytes of one text cell of a paged result.
+pub fn ResultLibrary.cell_bytes_at(mut lib: ResultLibrary, id: u64, row: u64, col: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ReadError } {
+    let .Some(i) = lib.index_of(id) else {
+        return .None
+    }
+    match std.mem.replace(mut lib.records[i].data, .Pending) {
+        .Paged(f) => {
+            let raw: Result<Option<Vec<u8>>, ReadError> = try f.cell_bytes_at(row, col)
+            lib.records[i].data = .Paged(move f)
+            raw?
+        }
+        other => {
+            lib.records[i].data = move other
+            .None
+        }
+    }
+}

@@ -7,6 +7,8 @@ Canonical ubiquitous language for Bloodhouse Studio. Pure domain definitions onl
 - **Saved Query:** A named, versioned, parameterized SQL statement persisted directly inside its target Engine and published as a callable HTTP endpoint and MCP tool.
 - **Parameter Spec:** The declared name, logical data type, required flag, and optional default value for one bindable input to a Saved Query.
 - **Query Execution:** A single invocation of a Saved Query (or ad-hoc Studio statement) against an Engine with bound parameter values and an authenticated Principal.
+- **Result:** The rows returned by one Query Execution in Studio. It belongs to one query tab and is discarded when that tab no longer needs it.
+- **Released Result:** A Result whose stored rows were removed to free space. Its tab keeps the last viewed page until the query is run again.
 - **Principal:** The verified caller identity (subject, roles, and claims) derived from an external Identity Provider token, used for authorization and trusted system query parameters.
 - **Access Policy:** The authorization rule attached to a Saved Query specifying which Principals may execute or modify it.
 - **Catalog:** The collection of Saved Queries and live table/column metadata exposed by an Engine.

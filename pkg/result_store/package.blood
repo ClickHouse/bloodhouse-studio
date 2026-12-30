@@ -4,5 +4,6 @@ Package {
     src: "src"
     deps: [
         Dep { name: "domain", source: .Path { path: "../domain" } }
+        Dep { name: "arrow", source: .Blood }
     ]
 }

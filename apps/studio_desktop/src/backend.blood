@@ -1,40 +1,48 @@
 namespace studio_desktop
 
+pub enum JobRequest {
+    Query(QueryJob)
+    Search(SearchJob)
+}
+
+@derive(Copy, Eq)
+pub struct StopRequest {
+    pub id: u64
+    pub kind: StopKind
+}
+
+priv struct RunningQuery {
+    id: u64
+    kill: KillJob
+    changes_schema: bool
+}
+
 pub struct DesktopSession {
     pub connected: bool = false
     pub active_ch: Option<engine_ch.Config> = .None
     pub saved_ch: Map<str, engine_ch.Config> = Map.new()
-    pub spill_dir: str = "/tmp/bloodhouse-studio"
-    pub next_spill_seq: u64 = 1u64
+    pub library: result_store.ResultLibrary
     pub max_spill_bytes: u64 = result_store.DEFAULT_MAX_SPILL_BYTES
-    pub active_spill: result_store.SpillStore
+    /// Work for the background tasks, sent by the main loop.
+    pub outbox: Vec<JobRequest> = []
+    pub kills: Vec<KillJob> = []
+    pub stops: Vec<StopRequest> = []
+    pub search_seq: u64 = 0u64
+    /// Cell open in the inspector.
+    pub cell_store: result_store.SpillStore
+    pub export_dir: str
+    priv running: Vec<RunningQuery> = []
+    priv query_prefix: str
+    priv counted_ms: u64 = 0u64
 }
 
-pub fn DesktopSession.new(spill_dir: str = "/tmp/bloodhouse-studio") -> DesktopSession {
+pub fn DesktopSession.new(dir: str = "/tmp/bloodhouse-studio", query_prefix: str = "bloodhouse-studio", export_dir: str = "/tmp") -> DesktopSession {
     DesktopSession {
-        connected: false
-        active_ch: .None
-        saved_ch: Map.new()
-        spill_dir: spill_dir.clone()
-        next_spill_seq: 1u64
-        max_spill_bytes: result_store.DEFAULT_MAX_SPILL_BYTES
-        active_spill: result_store.SpillStore.empty()
+        library: result_store.ResultLibrary.new(dir)
+        cell_store: result_store.SpillStore.empty()
+        export_dir: export_dir.clone()
+        query_prefix: query_prefix.clone()
     }
-}
-
-pub fn DesktopSession.next_spill_path(mut sess: DesktopSession) -> str {
-    let seq: u64 = sess.next_spill_seq
-    sess.next_spill_seq += 1u64
-    "${sess.spill_dir}/result-${seq}.spill"
-}
-
-pub fn DesktopSession.replace_spill(mut sess: DesktopSession, move next: result_store.SpillStore) needs { std.sys.Fs } {
-    sess.active_spill.cleanup()
-    sess.active_spill = move next
-}
-
-pub fn DesktopSession.cleanup(mut sess: DesktopSession) needs { std.sys.Fs } {
-    sess.active_spill.cleanup()
 }
 
 pub fn resolve_spill_dir() -> str needs { std.sys.Env } {
@@ -51,6 +59,18 @@ pub fn resolve_spill_dir() -> str needs { std.sys.Env } {
         }
         .None => "/tmp/bloodhouse-studio"
     }
+}
+
+/// Where exported cells go: Downloads when there is one, so they outlive the temporary folder.
+pub fn resolve_export_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let downloads: str = std.path.join(home, "Downloads")
+        if std.sys.Fs.exists(downloads) ?? false {
+            return downloads
+        }
+        return home.clone()
+    }
+    "/tmp"
 }
 
 priv fn is_integer_text(s: str) -> bool {
@@ -274,31 +294,15 @@ priv fn execute_clickhouse_streaming(
     bound: [(str, str)],
     spill_path: str,
     max_spill_bytes: u64,
+    query_id: str,
+    stopped: || -> bool from { stopped },
 ) -> Result<(domain.QueryResult, result_store.SpillStore), str> needs { http.Client, std.sys.Fs } {
     let url: str = engine_ch.build_query_url(cfg, "JSONCompactEachRowWithNamesAndTypes", bound)
-    let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: 10_000u64
-        headers_ms: 60_000u64
-        total_ms: 0u64
-        idle_ms: 60_000u64
-    }
-    let req: http.ClientRequest = http.ClientRequest.post(url)
-        .with_text_body(compiled.sql)
-        .with_timeout(timeout)
-
-    if !cfg.user.is_empty() {
-        req = try {
-            req.with_header("X-ClickHouse-User", cfg.user)?
-        } catch {
-            err => return .Err("Invalid ClickHouse user header: $err")
-        }
-    }
-    if !cfg.password.is_empty() {
-        req = try {
-            req.with_header("X-ClickHouse-Key", cfg.password)?
-        } catch {
-            err => return .Err("Invalid ClickHouse password header: $err")
-        }
+    url.push("&query_id=")
+    url.push(query_id)
+    let req: http.ClientRequest = match ch_request(cfg, url, compiled.sql, WAIT_MS) {
+        .Ok(r) => r
+        .Err(msg) => return .Err(msg)
     }
 
     let opened: http.OpenedResponse = try {
@@ -308,25 +312,11 @@ priv fn execute_clickhouse_streaming(
     }
     let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
     if status < 200u16 || status >= 300u16 {
-        let err_snippet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-        let _read_err: Result<(), http.ClientError> = try {
-            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, 512u64)?
-            err_snippet.push_bytes(chunk.data.view_of())
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        let _close_res: Result<(), http.ClientError> = try {
-            http.Client.close_body(move body)?
-            .Ok(())
-        } catch {
-            e => .Err(e)
-        }
-        let detail: str = std.text.from_utf8_lossy(err_snippet.view_of()).trim()
+        let detail: str = read_error_body(move body)
         if detail.is_empty() {
             return .Err("ClickHouse HTTP error (status $status)")
         }
-        return .Err("ClickHouse HTTP error ($status): $detail")
+        return .Err(detail)
     }
 
     let writer: result_store.SpillWriter = try {
@@ -346,6 +336,10 @@ priv fn execute_clickhouse_streaming(
     let dec: result_store.ChStreamDecoder = result_store.ChStreamDecoder.new()
     let stream_err: Option<str> = .None
     loop {
+        if stopped() {
+            stream_err = .Some("Query cancelled")
+            break
+        }
         let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
             .Ok(http.Client.read_body(mut body, result_store.STREAM_STAGE_BYTES)?)
         } catch {
@@ -413,58 +407,87 @@ priv fn execute_clickhouse_streaming(
     }
 }
 
-priv fn spill_query_result(
+/// Shows a result that arrived in one piece, moving oversized cells to disk.
+priv fn apply_direct_result(
+    mut app: studio_ui.StudioApp,
     mut sess: DesktopSession,
     move raw_res: domain.QueryResult,
-) -> Result<domain.QueryResult, str> needs { std.sys.Fs } {
-    // Fast-path: check whether any cell exceeds inline threshold before touching disk.
-    let has_large: bool = false
-    for ri in 0u64..raw_res.rows.len() {
-        for ci in 0u64..raw_res.rows[ri].len() {
-            if raw_res.rows[ri][ci] is .Text(s) {
-                if s.len() > result_store.DEFAULT_INLINE_THRESHOLD {
-                    has_large = true
-                    break
-                }
-            }
-        }
-        if has_large {
-            break
+) needs { std.sys.Fs } {
+    if !has_large_cell(raw_res) {
+        app.apply_result(move raw_res)
+        return
+    }
+    let id: u64 = sess.library.begin()
+    sess.library.finish(id)
+    let writer: result_store.SpillWriter = result_store.SpillWriter.open(sess.library.spill_path_for(id), sess.max_spill_bytes) catch {
+        err => {
+            sess.library.remove(id)
+            app.set_error(format_store_error(err))
+            return
         }
     }
-    if !has_large {
-        sess.replace_spill(result_store.SpillStore.empty())
-        return .Ok(move raw_res)
-    }
-    let path: str = sess.next_spill_path()
-    let writer: result_store.SpillWriter = try {
-        result_store.SpillWriter.open(path, sess.max_spill_bytes)?
-    } catch {
-        err => return .Err(format_store_error(err))
-    }
-    let spilled_res: Result<domain.QueryResult, result_store.StoreError> = try {
-        .Ok(result_store.spill_large_cells(mut writer, move raw_res)?)
-    } catch {
-        err => .Err(err)
-    }
-    match spilled_res {
+    let spilled: Result<domain.QueryResult, result_store.StoreError> = try result_store.spill_large_cells(mut writer, move raw_res)
+    match move spilled {
         .Ok(out) => {
-            let store: result_store.SpillStore = writer.finish()
-            sess.replace_spill(move store)
-            .Ok(move out)
+            let _set: bool = sess.library.set_data(id, .Spill(writer.finish()))
+            app.apply_result(move out)
+            app.own_result(id)
         }
         .Err(err) => {
             writer.abort()
-            .Err(format_store_error(err))
+            sess.library.remove(id)
+            app.set_error(format_store_error(err))
         }
     }
+}
+
+priv fn has_large_cell(res: domain.QueryResult) -> bool {
+    for row in res.rows {
+        for cell in row {
+            if cell is .Text(t) {
+                if t.len() > result_store.DEFAULT_INLINE_THRESHOLD {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Hands a ClickHouse query to the background tasks and starts showing its progress.
+priv fn start_query(
+    mut app: studio_ui.StudioApp,
+    mut sess: DesktopSession,
+    cfg: engine_ch.Config,
+    compiled: domain.CompiledSql,
+    move bound: Vec<(str, str)>,
+    act: studio_ui.PendingAction,
+    changes_schema: bool,
+) {
+    let id: u64 = sess.library.begin()
+    let query_id: str = "${sess.query_prefix}-$id"
+    sess.running.push(RunningQuery { id, kill: KillJob { query_id: query_id.clone(), cfg: cfg.clone() }, changes_schema })
+    sess.outbox.push(.Query(QueryJob {
+        id
+        query_id
+        cfg: cfg.clone()
+        compiled: compiled.clone()
+        bound
+        view: act.view.clone()
+        view_columns: act.view_columns.clone()
+        path: sess.library.path_for(id)
+        spill_path: sess.library.spill_path_for(id)
+        cap_bytes: sess.library.max_result_bytes
+        max_spill_bytes: sess.max_spill_bytes
+    }))
+    app.begin_run(id, app.clock_ms, act.target_page)
 }
 
 priv fn run_adhoc_sql(
     mut app: studio_ui.StudioApp,
     act: studio_ui.PendingAction,
     mut sess: DesktopSession,
-) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !sess.connected {
         app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
         app.open_connection()
@@ -522,49 +545,19 @@ priv fn run_adhoc_sql(
 
     let t0: u64 = std.sys.Clock.now()
     if pin.scope.engine == .ClickHouse && sess.active_ch is .Some(ch_cfg) {
-        let prepared: result_view.PreparedView = match result_view.prepare_query(pin.scope.engine, compiled, bound.view_of(), act.view_columns.view_of(), act.view) {
-            .Ok(p) => p
-            .Err(e) => {
-                app.set_error("Result view rejected: $e")
-                return
-            }
-        }
-        let spill_path: str = sess.next_spill_path()
-        match execute_clickhouse_streaming(ch_cfg, prepared.compiled, prepared.bound.view_of(), spill_path, sess.max_spill_bytes) {
-            .Ok(pair) => {
-                let (result, store): (domain.QueryResult, result_store.SpillStore) = move pair
-                let t1: u64 = std.sys.Clock.now()
-                sess.replace_spill(move store)
-                app.set_exec_ms(elapsed_ms(t0, t1))
-                app.apply_result(move result)
-                if is_ddl_sql(clean_sql) {
-                    let _ref: Result<(), engine.Error> = try {
-                        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
-                        let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
-                        .Ok(())
-                    } catch {
-                        e => .Err(e)
-                    }
-                }
-            }
-            .Err(msg) => app.set_error(msg)
-        }
+        let cfg: engine_ch.Config = ch_cfg.clone()
+        start_query(mut app, mut sess, cfg, compiled, move bound, act, is_ddl_sql(clean_sql))
         return
     }
 
     try {
         let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
         let t1: u64 = std.sys.Clock.now()
-        match spill_query_result(mut sess, move raw_result) {
-            .Ok(spilled) => {
-                app.set_exec_ms(elapsed_ms(t0, t1))
-                app.apply_result(move spilled)
-                if is_ddl_sql(clean_sql) {
-                    let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
-                    let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
-                }
-            }
-            .Err(msg) => app.set_error(msg)
+        app.set_exec_ms(elapsed_ms(t0, t1))
+        apply_direct_result(mut app, mut sess, move raw_result)
+        if is_ddl_sql(clean_sql) {
+            let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+            let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
         }
     } catch {
         err => app.set_error(format_engine_error(err))
@@ -575,7 +568,7 @@ priv fn run_saved_query(
     mut app: studio_ui.StudioApp,
     act: studio_ui.PendingAction,
     mut sess: DesktopSession,
-) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !sess.connected {
         app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
         app.open_connection()
@@ -622,36 +615,15 @@ priv fn run_saved_query(
     }
     let t0: u64 = std.sys.Clock.now()
     if pin.scope.engine == .ClickHouse && sess.active_ch is .Some(ch_cfg) {
-        let prepared: result_view.PreparedView = match result_view.prepare_query(pin.scope.engine, compiled, bound.view_of(), act.view_columns.view_of(), act.view) {
-            .Ok(p) => p
-            .Err(e) => {
-                app.set_error("Result view rejected: $e")
-                return
-            }
-        }
-        let spill_path: str = sess.next_spill_path()
-        match execute_clickhouse_streaming(ch_cfg, prepared.compiled, prepared.bound.view_of(), spill_path, sess.max_spill_bytes) {
-            .Ok(pair) => {
-                let (result, store): (domain.QueryResult, result_store.SpillStore) = move pair
-                let t1: u64 = std.sys.Clock.now()
-                sess.replace_spill(move store)
-                app.set_exec_ms(elapsed_ms(t0, t1))
-                app.apply_result(move result)
-            }
-            .Err(msg) => app.set_error(msg)
-        }
+        let cfg: engine_ch.Config = ch_cfg.clone()
+        start_query(mut app, mut sess, cfg, compiled, move bound, act, false)
         return
     }
     try {
         let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
         let t1: u64 = std.sys.Clock.now()
-        match spill_query_result(mut sess, move raw_result) {
-            .Ok(spilled) => {
-                app.set_exec_ms(elapsed_ms(t0, t1))
-                app.apply_result(move spilled)
-            }
-            .Err(msg) => app.set_error(msg)
-        }
+        app.set_exec_ms(elapsed_ms(t0, t1))
+        apply_direct_result(mut app, mut sess, move raw_result)
     } catch {
         err => app.set_error(format_engine_error(err))
     }
@@ -729,7 +701,7 @@ priv fn ch_config_from_action(act: studio_ui.PendingAction) -> Option<engine_ch.
 pub fn drain_pending_actions(
     mut app: studio_ui.StudioApp,
     mut sess: DesktopSession,
-) -> Option<str> needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) -> Option<str> needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let clipboard_out: Option<str> = .None
     loop (i: u64 = 0u64) {
         if i >= 64u64 {
@@ -777,7 +749,6 @@ pub fn drain_pending_actions(
             }
             try {
                 let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
-                sess.cleanup()
                 sess.connected = true
                 sess.active_ch = if status.engine == .ClickHouse {
                     sess.saved_ch.lookup(act.service_id)
@@ -812,7 +783,6 @@ pub fn drain_pending_actions(
                     expected_epoch: if sess.connected && act.expected_epoch > 0u64 { .Some(act.expected_epoch) } else { .None }
                 }
                 let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
-                sess.cleanup()
                 sess.connected = true
                 if ch_cfg_opt is .Some(ch_cfg) {
                     sess.saved_ch.insert(saved.id.clone(), ch_cfg.clone())
@@ -846,7 +816,6 @@ pub fn drain_pending_actions(
             }
             try {
                 let status: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(req)?
-                sess.cleanup()
                 sess.connected = true
                 sess.active_ch = ch_cfg_opt
                 if act.connection_target == "custom" && status.active_service_id.is_none() {
@@ -863,6 +832,14 @@ pub fn drain_pending_actions(
             run_adhoc_sql(mut app, act, mut sess)
         } else if act.kind == "save" {
             save_query_direct(mut app, act, sess.connected)
+        } else if act.kind == "cancel_run" {
+            cancel_active_run(mut app, mut sess)
+        } else if act.kind == "search_result" {
+            start_search(mut app, mut sess)
+        } else if act.kind == "load_result_json" {
+            load_result_json(mut app, mut sess)
+        } else if act.kind == "copy_result_table" {
+            clipboard_out = copy_result_table(mut app, mut sess)
         } else if act.kind == "copy_result_json" {
             let wi: u64 = app.active_ws
             let ti: u64 = app.workspaces[wi].active_tab_idx
@@ -877,4 +854,349 @@ pub fn drain_pending_actions(
 
 pub fn empty_placeholder_store() -> engine.MemoryStore {
     engine.MemoryStore.new(.ClickHouse)
+}
+
+priv const COPY_MAX_ROWS: u64 = 10_000u64
+priv const JSON_MAX_ROWS: u64 = 1_000u64
+
+priv fn active_tab_at(app: studio_ui.StudioApp) -> (u64, u64) {
+    let wi: u64 = app.active_ws
+    (wi, app.workspaces[wi].active_tab_idx)
+}
+
+pub fn DesktopSession.stop(mut sess: DesktopSession, id: u64, kind: StopKind) {
+    let known: Option<u64> = for i in 0u64..sess.running.len() {
+        if sess.running[i].id == id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(at) = known else {
+        return
+    }
+    for existing in sess.stops {
+        if existing.id == id && existing.kind == kind {
+            return
+        }
+    }
+    let kept: Vec<StopRequest> = [s for s in sess.stops if s.id != id]
+    kept.push(StopRequest { id, kind })
+    sess.stops = move kept
+    sess.kills.push(KillJob { query_id: sess.running[at].kill.query_id.clone(), cfg: sess.running[at].kill.cfg.clone() })
+}
+
+pub fn DesktopSession.running_kills(sess: DesktopSession) -> Vec<KillJob> {
+    [q.kill.clone() for q in sess.running]
+}
+
+priv fn cancel_active_run(mut app: studio_ui.StudioApp, mut sess: DesktopSession) {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let (id, rows): (u64, u64) = match app.workspaces[wi].tabs[ti].run {
+        .Some(r) => (r.id, r.rows)
+        .None => return
+    }
+    sess.stop(id, .Keep)
+    if rows == 0u64 {
+        // Nothing to keep, so there is no reason to wait for the server.
+        app.end_run(id, .Cancelled, "", app.clock_ms)
+    } else {
+        app.mark_cancelling(id)
+    }
+}
+
+/// Applies one event from a background task.
+pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, move ev: JobEvent, now: u64) needs { std.sys.Fs } {
+    match move ev {
+        .Described { id, columns, schema } => {
+            let path: str = sess.library.path_for(id)
+            app.note_run_columns(id, columns)
+            let _set: bool = sess.library.set_data(id, .Paged(result_store.PagedFile.new(path, move columns, move schema)))
+        }
+        .Batch { id, entry } => {
+            let _added: bool = sess.library.add_batch(id, entry)
+        }
+        .Inline { id, result, store } => {
+            // The tab may have closed while the last bytes were arriving.
+            if !sess.library.set_data(id, .Spill(store.clone())) {
+                store.cleanup()
+                return
+            }
+            app.end_run_inline(id, move result, now)
+        }
+        .Ended { id, state, detail } => {
+            note_progress(mut app, sess, id, now)
+            app.end_run(id, state, detail, now)
+            sess.library.finish(id)
+            let changed: bool = for q in sess.running {
+                if q.id == id {
+                    break q.changes_schema && state == .Complete
+                }
+            } else {
+                false
+            }
+            sess.forget_running(id)
+            if changed {
+                app.pending_actions.push(studio_ui.PendingAction { kind: "load_schema" })
+            }
+            let (wi, ti): (u64, u64) = active_tab_at(app)
+            if app.workspaces[wi].tabs[ti].store_id == .Some(id) {
+                if app.workspaces[wi].tabs[ti].result_tab == .Json && app.workspaces[wi].tabs[ti].paged.is_some() {
+                    load_result_json(mut app, mut sess)
+                }
+                if !app.workspaces[wi].tabs[ti].result_search.trim().is_empty() {
+                    start_search(mut app, mut sess)
+                }
+            }
+        }
+        .SearchProgress { id, seq, hits, scanned, done } => {
+            if seq != sess.search_seq {
+                return
+            }
+            let (wi, ti): (u64, u64) = active_tab_at(app)
+            if app.workspaces[wi].tabs[ti].store_id == .Some(id) {
+                app.set_search(wi, ti, .Some(studio_ui.SearchState { hits: move hits, scanned, done }))
+            }
+        }
+    }
+}
+
+priv fn DesktopSession.forget_running(mut sess: DesktopSession, id: u64) {
+    let left: Vec<RunningQuery> = []
+    for q in move std.mem.replace(mut sess.running, []) {
+        if q.id != id {
+            left.push(move q)
+        }
+    }
+    sess.running = move left
+    let stops: Vec<StopRequest> = [s for s in sess.stops if s.id != id]
+    sess.stops = move stops
+}
+
+priv fn note_progress(mut app: studio_ui.StudioApp, sess: DesktopSession, id: u64, now: u64) {
+    let .Some(i) = sess.library.index_of(id) else {
+        return
+    }
+    if sess.library.records[i].data is .Paged(f) {
+        app.note_run_progress(id, f.total_rows, f.total_bytes, now)
+    }
+}
+
+/// Brings the tabs, the files and the space limit back in line. Runs after every update.
+pub fn sync_results(mut app: studio_ui.StudioApp, mut sess: DesktopSession, now: u64) needs { std.sys.Fs } {
+    // First rows show at once. After that the count changes at a readable pace.
+    let due: bool = now >= sess.counted_ms + studio_ui.COUNT_INTERVAL_MS
+    let ids: Vec<u64> = [q.id for q in sess.running]
+    for id in ids {
+        let first: bool = match app.find_run(id) {
+            .Some(at) => match app.workspaces[at.0].tabs[at.1].run {
+                .Some(r) => !r.adopted
+                .None => false
+            }
+            .None => false
+        }
+        if first || due {
+            note_progress(mut app, sess, id, now)
+        }
+    }
+    if due {
+        sess.counted_ms = now
+    }
+
+    let live: Vec<u64> = app.live_results()
+    for id in sess.library.retain_only(live.view_of()) {
+        sess.stop(id, .Discard)
+    }
+    if app.visible_result() is .Some(id) {
+        sess.library.touch(id)
+    }
+    for id in sess.library.free_space(app.visible_result()) {
+        app.mark_released(id)
+    }
+    if sess.library.over_total() {
+        stop_largest(mut sess)
+    }
+    if due || sess.running.is_empty() {
+        app.results_bytes = sess.library.total_bytes()
+    }
+    load_visible_page(mut app, mut sess)
+}
+
+priv fn stop_largest(mut sess: DesktopSession) {
+    let largest: Option<u64> = .None
+    let size: u64 = 0u64
+    for rec in sess.library.records {
+        if rec.running && rec.disk_bytes() > size {
+            largest = .Some(rec.id)
+            size = rec.disk_bytes()
+        }
+    }
+    if largest is .Some(id) {
+        for s in sess.stops {
+            if s.id == id {
+                return
+            }
+        }
+        sess.stop(id, .NoSpace)
+    }
+}
+
+priv fn load_visible_page(mut app: studio_ui.StudioApp, mut sess: DesktopSession) needs { std.sys.Fs } {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let .Some(id) = app.workspaces[wi].tabs[ti].store_id else {
+        return
+    }
+    let wanted: Vec<u64> = app.workspaces[wi].tabs[ti].page_rows()
+    let loaded: bool = match app.workspaces[wi].tabs[ti].paged {
+        .Some(p) => p.window == wanted
+        .None => true
+    }
+    if loaded {
+        return
+    }
+    let rows: Option<Vec<Vec<domain.CellValue>>> = sess.library.rows_at(id, wanted.view_of()) catch {
+        err => {
+            app.fail_page(wi, ti, move wanted, format_read_error(err))
+            return
+        }
+    }
+    if move rows is .Some(data) {
+        app.set_page(wi, ti, move wanted, move data)
+    }
+}
+
+pub fn format_read_error(err: result_store.ReadError) -> str {
+    match err {
+        .Store(e) => "Could not read the saved result: ${format_store_error(e)}"
+        .Arrow(e) => "Could not read the saved result: ${arrow_error_text(e)}"
+        .RowOutOfRange(row) => "Row ${row + 1u64} is not available."
+    }
+}
+
+/// First `max` rows of the tab's result, or of its search matches, with the total they came from.
+priv fn first_rows(mut app: studio_ui.StudioApp, mut sess: DesktopSession, max: u64) -> Option<(domain.QueryResult, u64)> needs { std.sys.Fs } {
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let tab: studio_ui.QueryTab = app.workspaces[wi].tabs[ti].clone()
+    let .Some(id) = tab.store_id else {
+        return .None
+    }
+    let .Some(res) = tab.result else {
+        return .None
+    }
+    let total: u64 = tab.pageable_rows()
+    let ids: Vec<u64> = []
+    for i in 0u64..std.num.min(total, max) {
+        ids.push(tab.pageable_row(i))
+    }
+    let rows: Option<Vec<Vec<domain.CellValue>>> = sess.library.rows_at(id, ids.view_of()) catch {
+        err => {
+            app.flash(format_read_error(err))
+            return .None
+        }
+    }
+    let .Some(data) = move rows else {
+        return .None
+    }
+    .Some((domain.QueryResult { columns: res.columns.clone(), rows: move data, row_count: total }, total))
+}
+
+priv fn load_result_json(mut app: studio_ui.StudioApp, mut sess: DesktopSession) needs { std.sys.Fs } {
+    if first_rows(mut app, mut sess, JSON_MAX_ROWS) is .Some(pair) {
+        app.set_result_json(studio_ui.rows_json_capped(pair.0, "", JSON_MAX_ROWS))
+    }
+}
+
+priv fn copy_result_table(mut app: studio_ui.StudioApp, mut sess: DesktopSession) -> Option<str> needs { std.sys.Fs } {
+    let .Some(pair) = first_rows(mut app, mut sess, COPY_MAX_ROWS) else {
+        return .None
+    }
+    let copied: u64 = pair.0.rows.len()
+    app.flash(if copied < pair.1 {
+        "Copied the first ${studio_ui.group_digits(copied)} of ${studio_ui.group_digits(pair.1)} rows"
+    } else {
+        "Copied ${studio_ui.group_digits(copied)} rows"
+    })
+    .Some(studio_ui.result_tsv(pair.0))
+}
+
+priv fn start_search(mut app: studio_ui.StudioApp, mut sess: DesktopSession) {
+    // Any earlier scan stops when its number no longer matches.
+    sess.search_seq += 1u64
+    let (wi, ti): (u64, u64) = active_tab_at(app)
+    let needle: str = app.workspaces[wi].tabs[ti].result_search.trim().clone()
+    let .Some(id) = app.workspaces[wi].tabs[ti].store_id else {
+        return
+    }
+    if needle.is_empty() {
+        app.set_search(wi, ti, .None)
+        return
+    }
+    let .Some(i) = sess.library.index_of(id) else {
+        return
+    }
+    if sess.library.records[i].data is .Paged(f) {
+        let snapshot: result_store.PagedFile = f.snapshot()
+        sess.outbox.push(.Search(SearchJob { id, seq: sess.search_seq, needle, file: move snapshot }))
+        app.set_search(wi, ti, .Some(studio_ui.SearchState {}))
+    }
+}
+
+/// Prepares a cell for the inspector. Cells of a paged result are written to their own file first,
+/// so the inspector can read them in small windows.
+pub fn DesktopSession.open_cell(mut sess: DesktopSession, id: u64, row: u64, col: u64, bref: domain.BlobRef) -> Result<domain.BlobRef, str> needs { std.sys.Fs } {
+    sess.close_cell()
+    let .Some(i) = sess.library.index_of(id) else {
+        return .Err("The full value was removed to free disk space. Reload the result to view it.")
+    }
+    if sess.library.records[i].data is .Spill(store) {
+        sess.cell_store = store.clone()
+        return .Ok(bref.clone())
+    }
+    let raw: Option<Vec<u8>> = sess.library.cell_bytes_at(id, row, col) catch {
+        err => return .Err(format_read_error(err))
+    }
+    let .Some(bytes) = raw else {
+        return .Err("This value is not available.")
+    }
+    let writer: result_store.SpillWriter = result_store.SpillWriter.open(sess.cell_path(), result_store.MAX_BATCH_BYTES * 8u64) catch {
+        err => return .Err(format_store_error(err))
+    }
+    let saved: Result<domain.BlobRef, result_store.StoreError> = try writer.put_blob(bytes.view_of())
+    sess.cell_store = writer.finish()
+    match saved {
+        .Ok(b) => .Ok(b.clone())
+        .Err(err) => {
+            sess.close_cell()
+            .Err(format_store_error(err))
+        }
+    }
+}
+
+priv fn DesktopSession.cell_path(sess: DesktopSession) -> str {
+    std.path.join(sess.library.dir, "cell.spill")
+}
+
+pub fn DesktopSession.close_cell(mut sess: DesktopSession) needs { std.sys.Fs } {
+    if sess.cell_store.path == sess.cell_path() {
+        sess.cell_store.cleanup()
+    }
+    sess.cell_store = result_store.SpillStore.empty()
+}
+
+/// A free name in the export folder for a cell's full value.
+pub fn DesktopSession.export_path(sess: DesktopSession, column: str, row_num: u64) -> str needs { std.sys.Fs } {
+    let safe: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..std.num.min(column.len(), 64u64) {
+        let b: u8 = column.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        safe.push_byte(if ok { b } else { '_' })
+    }
+    let stem: str = "${safe.into_str_lossy()}-row-$row_num"
+    let path: str = std.path.join(sess.export_dir, "$stem.txt")
+    let n: u64 = 2u64
+    while (std.sys.Fs.exists(path) ?? false) && n < 1_000u64 {
+        path = std.path.join(sess.export_dir, "$stem-$n.txt")
+        n += 1u64
+    }
+    path
 }

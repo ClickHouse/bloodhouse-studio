@@ -581,3 +581,38 @@ test "ClickHouse rejects FORMAT and SETTINGS after CASE END" {
     let settings_res: Result<PreparedView, ViewError> = prepare_query(.ClickHouse, settings_sql, [], cols.view_of(), view)
     assert settings_res.err() == Option.Some(ViewError.UnsupportedQuery)
 }
+
+test "transport converts only the chosen columns and names output by position" {
+    let cols: Vec<domain.ColumnMeta> = [
+        domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false },
+        domain.ColumnMeta { name: "id", data_type: "UUID", nullable: false },
+        domain.ColumnMeta { name: "s", data_type: "AggregateFunction(uniq, UInt8)", nullable: false },
+    ]
+    let compiled: domain.CompiledSql = domain.CompiledSql { sql: "SELECT a.id, b.id, s FROM t LIMIT 1 BY s;", ordered_params: [] }
+    let transport: Vec<ColumnTransport> = [ColumnTransport.Native, ColumnTransport.Text, ColumnTransport.Placeholder]
+    let p: PreparedView = prepare_transport(.ClickHouse, compiled, [], cols.view_of(), GridView {}, transport.view_of())?
+    assert p.compiled.sql == "SELECT \"_bb\".\"_c0\" AS \"_o0\", toString(\"_bb\".\"_c1\") AS \"_o1\", '[aggregate state]' AS \"_o2\" FROM (SELECT a.id, b.id, s FROM t LIMIT 1 BY s\n) AS \"_bb\"(\"_c0\", \"_c1\", \"_c2\")"
+
+    let sorted: GridView = GridView { sort: [SortSpec { column: 1u64, direction: .Desc }] }
+    let q: PreparedView = prepare_transport(.ClickHouse, compiled, [], cols.view_of(), sorted, transport.view_of())?
+    assert q.compiled.sql.contains("ORDER BY \"_bb\".\"_c1\" DESC NULLS LAST")
+}
+
+test "transport leaves a query untouched when every column is native" {
+    let cols: Vec<domain.ColumnMeta> = [domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }]
+    let compiled: domain.CompiledSql = domain.CompiledSql { sql: "SELECT id FROM t", ordered_params: [] }
+    let p: PreparedView = prepare_transport(.ClickHouse, compiled, [], cols.view_of(), GridView {}, [ColumnTransport.Native])?
+    assert p.compiled.sql == "SELECT id FROM t"
+    assert prepare_transport(.ClickHouse, compiled, [], cols.view_of(), GridView {}, [ColumnTransport.Native, ColumnTransport.Text]).is_err()
+}
+
+test "ClickHouse types choose a transport that every supported server version accepts" {
+    for t in ["UInt64", "Nullable(Float64)", "LowCardinality(String)", "LowCardinality(Nullable(String))", "Bool"] {
+        assert clickhouse_transport(t) == .Native
+    }
+    for t in ["UUID", "DateTime('UTC')", "Nullable(DateTime64(3))", "Enum8('a' = 1)", "Map(String, UInt8)", "Decimal(76, 2)", "Array(UInt8)", "JSON", "UInt256", "SimpleAggregateFunction(sum, UInt64)"] {
+        assert clickhouse_transport(t) == .Text
+    }
+    assert clickhouse_transport("AggregateFunction(uniq, UInt8)") == .Placeholder
+    assert clickhouse_transport("Nullable(Nothing)") == .Null
+}

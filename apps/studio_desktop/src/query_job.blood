@@ -1,0 +1,432 @@
+namespace studio_desktop
+
+/// One query to run away from the UI thread.
+pub struct QueryJob {
+    pub id: u64
+    pub query_id: str
+    pub cfg: engine_ch.Config
+    pub compiled: domain.CompiledSql
+    pub bound: Vec<(str, str)>
+    pub view: result_view.GridView
+    pub view_columns: Vec<domain.ColumnMeta>
+    pub path: str
+    pub spill_path: str
+    pub cap_bytes: u64
+    pub max_spill_bytes: u64
+}
+
+pub struct SearchJob {
+    pub id: u64
+    pub seq: u64
+    pub needle: str
+    pub file: result_store.PagedFile
+}
+
+pub struct KillJob {
+    pub query_id: str
+    pub cfg: engine_ch.Config
+}
+
+pub enum JobEvent {
+    Described { id: u64, columns: Vec<domain.ColumnMeta>, schema: arrow.Schema }
+    Batch { id: u64, entry: result_store.BatchEntry }
+    /// A small result that arrived in one piece.
+    Inline { id: u64, result: domain.QueryResult, store: result_store.SpillStore }
+    Ended { id: u64, state: studio_ui.ResultState, detail: str }
+    SearchProgress { id: u64, seq: u64, hits: Vec<u64>, scanned: u64, done: bool }
+}
+
+/// Why the UI asked a running query to stop.
+@derive(Copy, Eq, Show)
+pub enum StopKind {
+    /// Cancelled by the user. Rows already saved are kept.
+    Keep
+    /// The tab is gone, so nothing is kept.
+    Discard
+    /// All results together reached their limit.
+    NoSpace
+}
+
+priv const READ_CHUNK_BYTES: u64 = 262_144u64
+/// A sort can keep ClickHouse busy for a long time before its first byte. Cancel is always available.
+priv const WAIT_MS: u64 = 3_600_000u64
+priv const SEARCH_REPORT_ROWS: u64 = 200_000u64
+
+priv enum StreamEnd {
+    Complete
+    Stopped(StopKind)
+    Capped
+    DiskFull
+    Failed(str)
+    /// Nothing was shown yet and the other format may work.
+    UseJson
+}
+
+priv fn ch_request(cfg: engine_ch.Config, url: str, sql: str, wait_ms: u64) -> Result<http.ClientRequest, str> {
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_text_body(sql)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(wait_ms, 10_000u64), headers_ms: wait_ms, total_ms: 0u64, idle_ms: wait_ms })
+    if !cfg.user.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-User", cfg.user)?
+        } catch {
+            err => return .Err("Invalid ClickHouse user header: $err")
+        }
+    }
+    if !cfg.password.is_empty() {
+        req = try {
+            req.with_header("X-ClickHouse-Key", cfg.password)?
+        } catch {
+            err => return .Err("Invalid ClickHouse password header: $err")
+        }
+    }
+    .Ok(move req)
+}
+
+/// Stops a query on the server. Closing the connection alone does not always stop it.
+pub fn kill_query(job: KillJob) needs { http.Client } {
+    let none: Vec<(str, str)> = []
+    let url: str = engine_ch.build_query_url(job.cfg, "", none.view_of())
+    let .Ok(req) = ch_request(job.cfg, url, "KILL QUERY WHERE query_id = '${job.query_id}' ASYNC", 3_000u64) else {
+        return
+    }
+    // Best effort: the query may already have finished.
+    let _sent: bool = try {
+        let _r: http.ClientResponse = http.Client.execute(req)?
+        true
+    } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => false
+    }
+}
+
+@derive(std.Json)
+priv struct DescribeRow {
+    name: str
+    r#type: str
+}
+
+/// Column names and types of a query, without running it. `.None` when it cannot be described.
+priv fn describe_query(job: QueryJob) -> Option<Vec<domain.ColumnMeta>> needs { http.Client } {
+    let body: str = result_view.subquery_body(job.compiled.sql, .ClickHouse)
+    let url: str = engine_ch.build_query_url(job.cfg, "JSONEachRow", job.bound.view_of())
+    let .Ok(req) = ch_request(job.cfg, url, "DESCRIBE TABLE ($body\n)", 60_000u64) else {
+        return .None
+    }
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
+    }
+    if resp.status != 200u16 {
+        return .None
+    }
+    let out: Vec<domain.ColumnMeta> = []
+    for line in std.text.from_utf8_lossy(resp.body.view_of()).lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let row: DescribeRow = std.json.decode<DescribeRow>(line) catch {
+            std.json.Bad { .. } => return .None
+        }
+        out.push(domain.ColumnMeta { name: row.name, data_type: row.r#type.clone(), nullable: row.r#type.contains("Nullable(") })
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn arrow_error_text(err: result_store.ArrowError) -> str {
+    match err {
+        .Server(text) => text.clone()
+        .Corrupt(text) => text.clone()
+        .BatchTooLarge(n) => "One block of this result is too large to load (${studio_ui.format_byte_size(n)})."
+    }
+}
+
+priv fn io_is_disk_full(err: result_store.StoreError) -> bool {
+    match err {
+        .Io(io) => io.kind == .Other { code: 28i32 }
+        .CapExceeded { .. } | .BlobNotFound(_) => false
+    }
+}
+
+priv fn read_error_body(move body: http.BodyHandle) -> str needs { http.Client } {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _read: Result<(), http.ClientError> = try {
+        while text.len() < 4096u64 {
+            let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, 4096u64)?
+            text.push_bytes(chunk.data.view_of())
+            if chunk.done {
+                break
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    close_body_quiet(move body)
+    let shown: str = std.text.from_utf8_lossy(text.view_of())
+    // Some formats write an empty header before the error itself.
+    let at: u64 = shown.find("Code: ") ?? 0u64
+    shown[at..].trim().clone()
+}
+
+priv fn close_body_quiet(move body: http.BodyHandle) needs { http.Client } {
+    let _closed: Result<(), http.ClientError> = try {
+        http.Client.close_body(move body)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+}
+
+/// Settings may be locked for read-only users, in which case the defaults still work.
+priv fn is_settings_error(text: str) -> bool {
+    text.contains("Code: 164.") || text.contains("Code: 115.")
+}
+
+priv fn stream_arrow(
+    job: QueryJob,
+    sql: str,
+    bound: [(str, str)],
+    columns: Vec<domain.ColumnMeta>,
+    with_settings: bool,
+    stop: || -> Option<StopKind> from { stop },
+    emit: |move JobEvent| -> () from { emit },
+) -> StreamEnd needs { http.Client, std.sys.Fs } {
+    let url: str = engine_ch.build_query_url(job.cfg, "ArrowStream", bound)
+    url.push("&query_id=")
+    url.push(job.query_id)
+    if with_settings {
+        url.push("&output_format_arrow_compression_method=zstd&output_format_arrow_string_as_string=0")
+    }
+    let req: http.ClientRequest = match ch_request(job.cfg, url, sql, WAIT_MS) {
+        .Ok(r) => r
+        .Err(msg) => return .Failed(msg)
+    }
+    let opened: http.OpenedResponse = http.Client.open(req) catch {
+        err => {
+            if stop() is .Some(kind) {
+                return .Stopped(kind)
+            }
+            return .Failed("Could not reach ClickHouse: ${err.describe()}")
+        }
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    if status < 200u16 || status >= 300u16 {
+        let text: str = read_error_body(move body)
+        if stop() is .Some(kind) {
+            return .Stopped(kind)
+        }
+        if with_settings && is_settings_error(text) {
+            return stream_arrow(job, sql, bound, columns, false, stop, emit)
+        }
+        return .Failed(if text.is_empty() { "ClickHouse HTTP error (status $status)" } else { text })
+    }
+
+    let writer: result_store.BatchWriter = result_store.BatchWriter.open(job.path, job.cap_bytes) catch {
+        err => {
+            close_body_quiet(move body)
+            kill_query(KillJob { query_id: job.query_id.clone(), cfg: job.cfg.clone() })
+            return if io_is_disk_full(err) { .DiskFull } else { .Failed(format_store_error(err)) }
+        }
+    }
+    let framer: result_store.ArrowFramer = result_store.ArrowFramer.new()
+    let end: StreamEnd = loop {
+        if stop() is .Some(kind) {
+            break .Stopped(kind)
+        }
+        let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, READ_CHUNK_BYTES) catch {
+            err => {
+                if stop() is .Some(kind) {
+                    break .Stopped(kind)
+                }
+                break .Failed(framer.trailing_text() ?? "Connection to ClickHouse was lost: ${err.describe()}")
+            }
+        }
+        framer.push(chunk.data.view_of())
+        if drain_messages(mut framer, mut writer, job.id, columns, emit) is .Some(early) {
+            break early
+        }
+        if chunk.done {
+            if stop() is .Some(kind) {
+                break .Stopped(kind)
+            }
+            break if framer.ended() {
+                .Complete
+            } else {
+                .Failed(framer.trailing_text() ?? "ClickHouse ended the result early.")
+            }
+        }
+    }
+    let saved: u64 = writer.rows
+    writer.close()
+    if !(end is .Complete) {
+        kill_query(KillJob { query_id: job.query_id.clone(), cfg: job.cfg.clone() })
+    }
+    close_body_quiet(move body)
+    if end is .UseJson {
+        if saved > 0u64 {
+            return .Failed("One block of this result is too large to load.")
+        }
+    }
+    end
+}
+
+/// Saves every complete message in the buffer. Returns a reason when the stream has to stop.
+priv fn drain_messages(
+    mut framer: result_store.ArrowFramer,
+    mut writer: result_store.BatchWriter,
+    id: u64,
+    columns: Vec<domain.ColumnMeta>,
+    emit: |move JobEvent| -> () from { emit },
+) -> Option<StreamEnd> needs { std.sys.Fs } {
+    loop {
+        let next: Option<result_store.ArrowMessage> = framer.peek() catch {
+            result_store.ArrowError.BatchTooLarge(_) => return .Some(.UseJson)
+            err => return .Some(.Failed(arrow_error_text(err)))
+        }
+        let .Some(msg) = next else {
+            return .None
+        }
+        match msg.kind {
+            .Schema => {
+                let schema: arrow.Schema = result_store.decode_schema(framer.message(msg)) catch {
+                    err => return .Some(.Failed(arrow_error_text(err)))
+                }
+                if schema.num_fields() != columns.len() {
+                    return .Some(.Failed("ClickHouse returned a different number of columns than described."))
+                }
+                emit(JobEvent.Described { id, columns: columns.clone(), schema: move schema })
+            }
+            .Batch { rows } => {
+                let entry: result_store.BatchEntry = writer.append(framer.message(msg), rows) catch {
+                    result_store.StoreError.CapExceeded { .. } => return .Some(.Capped)
+                    err => return .Some(if io_is_disk_full(err) { .DiskFull } else { .Failed(format_store_error(err)) })
+                }
+                if rows > 0u64 {
+                    emit(JobEvent.Batch { id, entry })
+                }
+            }
+            .End => ()
+        }
+        framer.advance(msg)
+        continue()
+    }
+}
+
+priv fn run_json(
+    job: QueryJob,
+    stop: || -> Option<StopKind> from { stop },
+    emit: |move JobEvent| -> () from { emit },
+) -> StreamEnd needs { http.Client, std.sys.Fs } {
+    let prepared: result_view.PreparedView = match result_view.prepare_query(.ClickHouse, job.compiled, job.bound.view_of(), job.view_columns.view_of(), job.view) {
+        .Ok(p) => p
+        .Err(e) => return .Failed("Result view rejected: $e")
+    }
+    match execute_clickhouse_streaming(job.cfg, prepared.compiled, prepared.bound.view_of(), job.spill_path, job.max_spill_bytes, job.query_id, { => stop().is_some() }) {
+        .Ok(pair) => {
+            let (result, store): (domain.QueryResult, result_store.SpillStore) = move pair
+            emit(JobEvent.Inline { id: job.id, result: move result, store: move store })
+            .Complete
+        }
+        .Err(msg) => match stop() {
+            .Some(kind) => {
+                kill_query(KillJob { query_id: job.query_id.clone(), cfg: job.cfg.clone() })
+                .Stopped(kind)
+            }
+            .None => .Failed(msg)
+        }
+    }
+}
+
+/// Runs one query to its end, reporting through `emit`. `stop` is asked between chunks.
+pub fn run_query_job(
+    job: QueryJob,
+    stop: || -> Option<StopKind> from { stop },
+    emit: |move JobEvent| -> () from { emit },
+) needs { http.Client, std.sys.Fs } {
+    let end: StreamEnd = run_query_stream(job, stop, emit)
+    let (state, detail): (studio_ui.ResultState, str) = match end {
+        .Complete | .UseJson => (.Complete, "")
+        .Stopped(.Keep) => (.Cancelled, "")
+        .Stopped(.NoSpace) => (.NoSpace, "Results are using all of their disk space. Close some tabs and run again.")
+        .DiskFull => (.NoSpace, "The disk is full.")
+        .Capped => (.Capped, "")
+        .Failed(msg) => (.Failed, msg.clone())
+        .Stopped(.Discard) => {
+            remove_quiet(job.path)
+            remove_quiet(job.spill_path)
+            (.Cancelled, "")
+        }
+    }
+    emit(JobEvent.Ended { id: job.id, state, detail })
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _gone: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_query_stream(
+    job: QueryJob,
+    stop: || -> Option<StopKind> from { stop },
+    emit: |move JobEvent| -> () from { emit },
+) -> StreamEnd needs { http.Client, std.sys.Fs } {
+    if stop() is .Some(kind) {
+        return .Stopped(kind)
+    }
+    if !result_view.is_wrappable_for(job.compiled.sql, .ClickHouse) {
+        return run_json(job, stop, emit)
+    }
+    // A query that cannot be described still runs, so its own error message is the one shown.
+    let .Some(columns) = describe_query(job) else {
+        return run_json(job, stop, emit)
+    }
+    let transport: Vec<result_view.ColumnTransport> = []
+    for c in columns {
+        transport.push(result_view.clickhouse_transport(c.data_type))
+    }
+    let prepared: result_view.PreparedView = match result_view.prepare_transport(.ClickHouse, job.compiled, job.bound.view_of(), columns.view_of(), job.view, transport.view_of()) {
+        .Ok(p) => p
+        .Err(e) => return .Failed("Result view rejected: $e")
+    }
+    if stop() is .Some(kind) {
+        return .Stopped(kind)
+    }
+    let end: StreamEnd = stream_arrow(job, prepared.compiled.sql, prepared.bound.view_of(), columns, true, stop, emit)
+    if end is .UseJson {
+        remove_quiet(job.path)
+        return run_json(job, stop, emit)
+    }
+    end
+}
+
+/// Scans a saved result for text, reporting matches as it goes.
+pub fn run_search_job(
+    job: SearchJob,
+    is_current: || -> bool from { is_current },
+    emit: |move JobEvent| -> () from { emit },
+) needs { std.sys.Fs } {
+    let reader: result_store.PagedFile = job.file.snapshot()
+    let hits: Vec<u64> = []
+    let reported: u64 = 0u64
+    for bi in 0u64..reader.batch_count() {
+        if !is_current() {
+            return
+        }
+        let entry: result_store.BatchEntry = reader.batch_entry(bi)
+        reader.find_in_batch(bi, job.needle, studio_ui.SEARCH_MAX_HITS, mut hits) catch {
+            result_store.ReadError.Store(_) | result_store.ReadError.Arrow(_) | result_store.ReadError.RowOutOfRange(_) => break
+        }
+        let scanned: u64 = entry.first_row + entry.rows
+        if hits.len() >= studio_ui.SEARCH_MAX_HITS {
+            break
+        }
+        if scanned - reported >= SEARCH_REPORT_ROWS {
+            reported = scanned
+            emit(JobEvent.SearchProgress { id: job.id, seq: job.seq, hits: hits.clone(), scanned, done: false })
+        }
+    }
+    emit(JobEvent.SearchProgress { id: job.id, seq: job.seq, hits: move hits, scanned: reader.total_rows, done: true })
+}

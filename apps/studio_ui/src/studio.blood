@@ -116,6 +116,8 @@ pub enum Msg {
     CloseTab(u64)
     SelectQuery(u64)
     RunQuery
+    CancelRun
+    ReloadResult
     SaveQuery
     FocusSqlLine(u64)
     FocusEditorEnd
@@ -195,6 +197,7 @@ pub struct PendingAction {
     pub connection_id: str = ""
     pub view: result_view.GridView = result_view.GridView {}
     pub view_columns: Vec<domain.ColumnMeta> = []
+    pub target_page: u64 = 0
 }
 
 pub struct QueryTab {
@@ -222,6 +225,11 @@ pub struct QueryTab {
     pub view_sorts: Vec<result_view.SortSpec> = []
     pub view_filters: Vec<result_view.FilterSpec> = []
     pub view_expressions: Vec<result_view.ExpressionFilter> = []
+    /// Result on disk that this tab owns.
+    pub store_id: Option<u64> = .None
+    pub paged: Option<PagedInfo> = .None
+    pub run: Option<RunState> = .None
+    pub mark: TabMark = .None
 }
 
 @derive(Copy)
@@ -335,6 +343,14 @@ pub struct StudioApp {
     pub column_menu: Option<ColumnMenuState> = .None
     pub expression_editor: Option<ExpressionEditorState> = .None
     pub error_toast: Option<str> = .None
+    /// Set by hosts that run queries in the background and report progress.
+    pub tracks_runs: bool = false
+    pub reduced_motion: bool = false
+    pub clock_ms: u64 = 0u64
+    /// Disk space used by results, shown in the footer.
+    pub results_bytes: u64 = 0u64
+    pub flash_text: str = ""
+    pub flash_until_ms: u64 = 0u64
 }
 
 priv fn starter_sql_for(engine: domain.EngineKind) -> str {
@@ -1093,32 +1109,31 @@ priv fn grid_metrics(app: StudioApp, total_cols: u64) -> (u64, f32, f32) {
     (vis_cols, col_w, row_num_w)
 }
 
-priv fn result_tsv(res: domain.QueryResult) -> str {
-    let out: str = ""
+pub fn result_tsv(res: domain.QueryResult) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for ci in 0u64..res.columns.len() {
-        if ci == 0u64 {
-            out = res.columns[ci].name.clone()
-        } else {
-            out = "${out}\t${res.columns[ci].name}"
-        }
+        if ci > 0u64 { out.push_str("\t") }
+        out.push_str(res.columns[ci].name)
     }
     for ri in 0u64..res.rows.len() {
-        let line: str = ""
+        if !out.is_empty() { out.push_str("\n") }
         for ci in 0u64..res.rows[ri].len() {
-            let cell: str = cell_to_display(res.rows[ri][ci].clone())
-            if ci == 0u64 {
-                line = cell
-            } else {
-                line = "${line}\t${cell}"
-            }
-        }
-        if out.is_empty() {
-            out = line
-        } else {
-            out = "${out}\n${line}"
+            if ci > 0u64 { out.push_str("\t") }
+            out.push_str(cell_to_display(res.rows[ri][ci]))
         }
     }
-    out
+    out.into_str_lossy()
+}
+
+/// Rows on disk are read by the host; everything else is copied straight from the tab.
+priv fn queue_table_copy(mut app: StudioApp, tab: QueryTab, res: domain.QueryResult) {
+    if tab.paged is .Some(p) {
+        if p.state != .Released {
+            app.pending_actions.push(PendingAction { kind: "copy_result_table" })
+            return
+        }
+    }
+    queue_copy(mut app, result_tsv(res), "table (TSV)")
 }
 
 priv fn queue_copy(mut app: StudioApp, text: str, label: str) {
@@ -1180,10 +1195,7 @@ priv fn copy_context(mut app: StudioApp) {
                 queue_copy(mut app, url, "endpoint URL")
             }
             .Table => match tab.result {
-                .Some(res) => {
-                    let tsv: str = result_tsv(res)
-                    queue_copy(mut app, tsv, "table (TSV)")
-                }
+                .Some(res) => queue_table_copy(mut app, tab, res)
                 .None => queue_copy(mut app, tab.sql, "SQL")
             }
         }
@@ -2077,8 +2089,14 @@ pub fn StudioApp.set_result_search(mut app: StudioApp, filter: str) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     if app.workspaces[wi].tabs[ti].result_search == filter { return }
+    if app.workspaces[wi].tabs[ti].paged is .Some(p) {
+        if p.state == .Released { return }
+    }
     app.workspaces[wi].tabs[ti].result_search = filter.clone()
     app.workspaces[wi].tabs[ti].row_page = 0u64
+    if app.workspaces[wi].tabs[ti].paged.is_some() {
+        app.pending_actions.push(PendingAction { kind: "search_result" })
+    }
     app.refresh_json_view()
 }
 
@@ -2086,7 +2104,17 @@ pub fn StudioApp.set_result_search(mut app: StudioApp, filter: str) {
 // Cap at 1,000 rows so large query results (e.g. 500k rows) stay responsive.
 priv fn StudioApp.refresh_json_view(mut app: StudioApp) {
     let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.refresh_json_view_at(wi, app.workspaces[wi].active_tab_idx)
+}
+
+priv fn StudioApp.refresh_json_view_at(mut app: StudioApp, wi: u64, ti: u64) {
+    if app.workspaces[wi].tabs[ti].paged.is_some() {
+        // Only the host can read rows that are on disk.
+        if app.workspaces[wi].tabs[ti].result_tab == .Json {
+            app.pending_actions.push(PendingAction { kind: "load_result_json" })
+        }
+        return
+    }
     let text: str = if app.workspaces[wi].tabs[ti].result_tab == .Json {
         match app.workspaces[wi].tabs[ti].result {
             .Some(res) => rows_json_capped(res, app.workspaces[wi].tabs[ti].result_search, 1000u64)
@@ -2104,14 +2132,19 @@ priv fn queue_json_copy(mut app: StudioApp) {
 
 pub fn StudioApp.apply_result(mut app: StudioApp, move decoded: domain.QueryResult) {
     let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.apply_result_at(wi, app.workspaces[wi].active_tab_idx, move decoded)
+}
+
+pub fn StudioApp.apply_result_at(mut app: StudioApp, wi: u64, ti: u64, move decoded: domain.QueryResult) {
     let rows: u64 = decoded.row_count
     let cols: u64 = decoded.columns.len()
     let ms: Option<u64> = app.pending_exec_ms
     app.pending_exec_ms = .None
     app.workspaces[wi].tabs[ti].result = .Some(move decoded)
+    app.workspaces[wi].tabs[ti].store_id = .None
+    app.workspaces[wi].tabs[ti].paged = .None
     app.workspaces[wi].tabs[ti].result_search = ""
-    app.refresh_json_view()
+    app.refresh_json_view_at(wi, ti)
     app.workspaces[wi].tabs[ti].exec_ms = ms
     app.workspaces[wi].tabs[ti].col_offset = 0u64
     app.workspaces[wi].tabs[ti].row_page = 0u64
@@ -3882,9 +3915,7 @@ priv fn draw_tab_bar<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace,
                     v.row("qtab_$ti", ui.Box { w: .Hug, h: .Fill, gap: 12.0, align: .Center, style: tst }) { mut v =>
                         v.on_click(host.wrap_msg(Msg.SelectTab(ti)))
                         v.text("qtab_title_$ti", tlbl, title_st)
-                        if ws.tabs[ti].dirty {
-                            v.text("qtab_dot_$ti", "●", title_st)
-                        }
+                        draw_tab_dot(s, ws.tabs[ti], ti, title_st, st.status_ok, st.status_err, mut v)
                     }
                     if ws.tabs.len() > 1u64 {
                         v.button_box("qtab_x_$ti", "×", .Hug, .Fill, if active { st.qtab_close } else { st.qtab_close_idle }, host.wrap_msg(Msg.CloseTab(ti)))
@@ -3937,7 +3968,7 @@ priv fn draw_editor_pane<M, H: NativeHost<M>>(
                 }
                 v.button_box("btn_conn_sel", conn_lbl, .Hug, .Hug, st.conn_sel, host.wrap_msg(Msg.OpenConnection))
             }
-            v.button_box("btn_run", "▶ Run", .Hug, .Hug, st.btn_run, host.wrap_msg(Msg.RunQuery))
+            draw_run_button(s, tab, st.btn_run, st.btn_secondary, mut v, host)
             v.button_box("btn_save", if mobile || compact { "Save" } else { "Save Query" }, .Hug, .Hug, st.btn_secondary, host.wrap_msg(Msg.SaveQuery))
             v.button_box("btn_copy_sql", "Copy", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.CopySql))
         }
@@ -4267,6 +4298,51 @@ priv fn draw_view_bar<M, H: NativeHost<M>>(
     }
 }
 
+/// One grid row. `ri` is its position in the loaded rows and `row_num` the number shown.
+priv fn draw_grid_row<M, H: NativeHost<M>>(
+    res: domain.QueryResult,
+    ri: u64,
+    row_num: u64,
+    col_start: u64,
+    col_end: u64,
+    col_w: f32,
+    row_num_w: f32,
+    row_st: ui.StyleId,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    host: H,
+) {
+    let alt: bool = ri % 2u64 == 1u64
+    let rnum_st: ui.StyleId = if alt { st.cell_num_b } else { st.cell_num_a }
+    v.row("gr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start, style: row_st }) { mut v =>
+        v.text_box("gi_$ri", "$row_num", .Fixed { pt: row_num_w }, .Hug, rnum_st)
+        for ci in col_start..col_end {
+            if ci < res.rows[ri].len() {
+                let cst: ui.StyleId = cell_style_for(res.rows[ri][ci], alt, st)
+                let txt: str = truncate_for_width(cell_to_display(res.rows[ri][ci]), col_w, 7.0)
+                if res.rows[ri][ci] is .Blob(_) {
+                    v.button_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst, host.wrap_msg(Msg.InspectCell(ri, ci)))
+                } else {
+                    v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst)
+                }
+            } else {
+                let null_st: ui.StyleId = if alt { st.cell_null_b } else { st.cell_null_a }
+                v.text_box("gc_${ri}_${ci}", "NULL", .Fixed { pt: col_w }, .Hug, null_st)
+            }
+            v.on_input { move ev =>
+                let px: i32 = (ev.rect.x + ev.x).to_i32()
+                let py: i32 = (ev.rect.y + ev.y).to_i32()
+                let shifted: bool = ev.mods.shift
+                match ev.kind {
+                    .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py)))
+                    .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py))) } else { ui.Reply.Pass }
+                    _ => ui.Reply.Pass
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_results_pane<M, H: NativeHost<M>>(
     s: StudioApp,
     ws: ConnectionWorkspace,
@@ -4291,7 +4367,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         .None => 0u64
     }
     let has_filter: bool = !tab.result_search.trim().is_empty()
-    let filtered_indices: Vec<u64> = if has_filter {
+    let filtered_indices: Vec<u64> = if has_filter && tab.paged.is_none() {
         match tab.result {
             .Some(r) => matching_row_indices(r, tab.result_search)
             .None => []
@@ -4299,7 +4375,12 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     } else {
         []
     }
-    let filtered_rows: u64 = if has_filter { filtered_indices.len() } else { total_rows }
+    let paged: bool = tab.paged.is_some()
+    let filtered_rows: u64 = if paged { tab.pageable_rows() } else if has_filter { filtered_indices.len() } else { total_rows }
+    let visual: RunVisual = match tab.run {
+        .Some(run) => run_visual(run, s.clock_ms)
+        .None => RunVisual {}
+    }
 
     let metrics: (u64, f32, f32) = grid_metrics(s, total_cols)
     let vis_cols: u64 = metrics.0
@@ -4316,9 +4397,14 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     let col_end: u64 = if col_start + vis_cols < total_cols { col_start + vis_cols } else { total_cols }
 
     let total_pages: u64 = if filtered_rows == 0u64 { 1u64 } else { (filtered_rows + GRID_PAGE_SIZE - 1u64) / GRID_PAGE_SIZE }
-    let cur_page: u64 = if tab.row_page >= total_pages { total_pages - 1u64 } else { tab.row_page }
+    let released: bool = match tab.paged {
+        .Some(p) => p.state == .Released
+        .None => false
+    }
+    // A page that has not streamed in yet stays selected instead of snapping back.
+    let cur_page: u64 = if tab.row_page >= total_pages && !paged { total_pages - 1u64 } else { tab.row_page }
     let row_start: u64 = cur_page * GRID_PAGE_SIZE
-    let row_end: u64 = if row_start + GRID_PAGE_SIZE < filtered_rows { row_start + GRID_PAGE_SIZE } else { filtered_rows }
+    let row_end: u64 = if row_start + GRID_PAGE_SIZE < filtered_rows { row_start + GRID_PAGE_SIZE } else { std.num.max(filtered_rows, row_start) }
 
     // Results Bar (40px): functional Search results + stats left; Table | JSON | API + Copy right
     v.row("res_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
@@ -4348,7 +4434,22 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
             }
 
             if !mobile {
-                let stats_txt: str = match tab.result {
+                let live_txt: Option<str> = if s.flash_text.is_empty() { run_status_text(tab, s.clock_ms) } else { .Some(s.flash_text.clone()) }
+                let stats_txt: str = if live_txt is .Some(txt) { txt.clone() } else { match tab.result {
+                    .Some(r) if paged => {
+                        let took: str = match tab.exec_ms {
+                            .Some(ms) => "Elapsed: ${format_elapsed(ms)}  •  "
+                            .None => ""
+                        }
+                        let found: str = match tab.paged {
+                            .Some(p) => match p.search {
+                                .Some(q) => search_status_text(q, p.total_rows)
+                                .None => "${group_digits(r.row_count)} rows"
+                            }
+                            .None => ""
+                        }
+                        if compact { found } else { "$took$found (${r.columns.len()} cols)" }
+                    }
                     .Some(r) => if compact {
                         match tab.exec_ms {
                             .Some(ms) => if has_filter { "${ms}ms · ${filtered_rows}/${r.row_count}" } else { "${ms}ms · ${r.row_count} rows" }
@@ -4369,8 +4470,9 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                         }
                     }
                     .None => truncate_text(tab.status_text, if compact { 20u64 } else { 42u64 })
-                }
-                v.text("res_metrics", stats_txt, st_stat)
+                } }
+                // Digits keep one width while counting, so the text does not jitter.
+                v.text("res_metrics", stats_txt, if live_txt.is_some() { st.mono_dim } else { st_stat })
             }
         }
 
@@ -4393,7 +4495,12 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
             }
         }
     }
-    v.spacer_styled("res_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+    if s.tracks_runs {
+        draw_loading_bar(s, tab, visual, s.viewport_w - s.sidebar_width(), st.divider_h, mut v)
+        draw_result_notice(tab, st.dim, st.status_err, st.btn_ghost, mut v, host)
+    } else {
+        v.spacer_styled("res_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+    }
 
     let has_view: bool = !tab.view_sorts.is_empty() || !tab.view_filters.is_empty() || !tab.view_expressions.is_empty()
     if has_view {
@@ -4419,7 +4526,20 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         }
     }
 
-    if tab.result_tab == .Table {
+    if tab.result_tab == .Table && visual.skeleton {
+        v.col("sk_wrap", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
+            let sk_cols: u64 = std.num.max(((s.viewport_w - s.sidebar_width() - row_num_w) / 150.0).to_u64(), 2u64)
+            draw_skeleton_rows(s, "", sk_cols, 150.0, row_num_w, st.mono_dim, mut v)
+        }
+    } else if tab.result_tab == .Table {
+        // Old rows dim while their replacement loads, and new rows fade in.
+        let row_st: ui.StyleId = if visual.opacity < 1.0 && !s.reduced_motion {
+            v.style(ui.Style { opacity: visual.opacity })
+        } else if visual.dim {
+            v.style(ui.Style { opacity: DIMMED_OPACITY })
+        } else {
+            ui.StyleId.none()
+        }
         match tab.result {
             .Some(res) => {
                 // Header row (# + full-width columns with fine grid lines)
@@ -4449,7 +4569,18 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                 }
                 // Data rows (filtered & paginated, full-width cells, fine grid lines, row numbers)
                 v.scroll("grid_rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st.results_bg }) { mut v =>
-                    if total_rows == 0u64 {
+                    if paged && row_start >= filtered_rows && tab.expects_more_rows() {
+                        let waiting: str = if has_filter { "Searching…" } else { "Waiting for more rows" }
+                        draw_skeleton_rows(s, waiting, col_end - col_start, col_w, row_num_w, st.dim, mut v)
+                    } else if paged && filtered_rows > 0u64 {
+                        let ids: Vec<u64> = match tab.paged {
+                            .Some(p) => p.window.clone()
+                            .None => []
+                        }
+                        for ri in 0u64..std.num.min(res.rows.len(), ids.len()) {
+                            draw_grid_row(res, ri, ids[ri] + 1u64, col_start, col_end, col_w, row_num_w, row_st, st, mut v, host)
+                        }
+                    } else if (if paged { filtered_rows == 0u64 && !has_filter } else { total_rows == 0u64 }) {
                         v.col("grid_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
                             v.text("grid_empty_txt", "Query executed successfully — 0 rows returned.", st.muted)
                         }
@@ -4461,36 +4592,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                     } else {
                         for idx in row_start..row_end {
                             let ri: u64 = if has_filter { filtered_indices[idx] } else { idx }
-                            let alt: bool = (idx - row_start) % 2u64 == 1u64
-                            let rnum_st: ui.StyleId = if alt { st.cell_num_b } else { st.cell_num_a }
-                            let row_num: u64 = ri + 1u64
-                            v.row("gr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
-                                v.text_box("gi_$ri", "$row_num", .Fixed { pt: row_num_w }, .Hug, rnum_st)
-                                for ci in col_start..col_end {
-                                    if ci < res.rows[ri].len() {
-                                        let cst: ui.StyleId = cell_style_for(res.rows[ri][ci], alt, st)
-                                        let txt: str = truncate_for_width(cell_to_display(res.rows[ri][ci]), col_w, 7.0)
-                                        if res.rows[ri][ci] is .Blob(_) {
-                                            v.button_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst, host.wrap_msg(Msg.InspectCell(ri, ci)))
-                                        } else {
-                                            v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst)
-                                        }
-                                    } else {
-                                        let null_st: ui.StyleId = if alt { st.cell_null_b } else { st.cell_null_a }
-                                        v.text_box("gc_${ri}_${ci}", "NULL", .Fixed { pt: col_w }, .Hug, null_st)
-                                    }
-                                    v.on_input { move ev =>
-                                        let px: i32 = (ev.rect.x + ev.x).to_i32()
-                                        let py: i32 = (ev.rect.y + ev.y).to_i32()
-                                        let shifted: bool = ev.mods.shift
-                                        match ev.kind {
-                                            .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py)))
-                                            .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py))) } else { ui.Reply.Pass }
-                                            _ => ui.Reply.Pass
-                                        }
-                                    }
-                                }
-                            }
+                            draw_grid_row(res, ri, ri + 1u64, col_start, col_end, col_w, row_num_w, row_st, st, mut v, host)
                         }
                     }
                 }
@@ -4526,11 +4628,14 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
 
     // Keep the command bar directly below the empty results pane.
     if tab.result is .None && tab.result_tab == .Table { return }
+    if visual.skeleton { return }
     // Results Footer Bar (34px): footer counts left, page controls center, column pager & PQC right
     v.spacer_styled("res_ftr_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
     v.row("res_footer", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_footer }) { mut v =>
         let count_txt: str = match tab.result {
-            .Some(r) => if has_filter {
+            .Some(r) => if paged {
+                paged_footer_text(tab, row_start, row_end, r.columns.len())
+            } else if has_filter {
                 "${filtered_rows} of ${r.row_count} rows"
             } else if tab.result_tab == .Table && total_pages > 1u64 {
                 "Rows ${row_start + 1u64}–${row_end} of ${r.row_count} • ${r.columns.len()} cols"
@@ -4541,10 +4646,10 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         }
         v.text("ftr_counts", count_txt, st.dim)
 
-        if tab.result_tab == .Table && total_pages > 1u64 {
+        if tab.result_tab == .Table && !released && (total_pages > 1u64 || tab.expects_more_rows()) {
             v.row("row_pager", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                 v.button_box("btn_rprev", "◀", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.PrevPage))
-                v.text("row_pg_lbl", "${cur_page + 1u64} / ${total_pages}", st.mono_dim)
+                v.text("row_pg_lbl", if paged { "${group_digits(cur_page + 1u64)} / ${group_digits(std.num.max(total_pages, cur_page + 1u64))}${if tab.expects_more_rows() { "+" } else { "" }}" } else { "${cur_page + 1u64} / ${total_pages}" }, st.mono_dim)
                 v.button_box("btn_rnext", "▶", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.NextPage))
             }
         }
@@ -5027,7 +5132,12 @@ priv fn draw_layout<M, H: NativeHost<M>>(
                 } else {
                     engine_display_name(s.active_engine)
                 }
-                v.button_box("footer_connection", "$connection_label  ·  ${s.connection_state}", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.OpenConnection))
+                v.row("shortcut_status", ui.Box { w: .Hug, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    if s.results_bytes > 0u64 && !compact {
+                        v.text("footer_disk", "Results on disk: ${format_byte_size(s.results_bytes)}", st.dim)
+                    }
+                    v.button_box("footer_connection", "$connection_label  ·  ${s.connection_state}", .Hug, .Fill, st.shortcut, host.wrap_msg(Msg.OpenConnection))
+                }
             }
             }
             draw_column_menu(s, use_slots, mut v, host)
@@ -5649,6 +5759,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                     s.dismiss_completion()
                     clear_view_overlays(mut s)
                     s.workspaces[wi].active_tab_idx = idx
+                    s.workspaces[wi].tabs[idx].mark = .None
                     s.focus = .None
                 }
             }
@@ -5663,6 +5774,19 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .RunQuery => {
                 s.dismiss_completion()
                 queue_run(mut s)
+            }
+            .CancelRun => {
+                if s.workspaces[wi].tabs[ti].is_running() {
+                    s.pending_actions.push(PendingAction { kind: "cancel_run" })
+                }
+            }
+            .ReloadResult => {
+                s.dismiss_completion()
+                let page: u64 = s.workspaces[wi].tabs[ti].row_page
+                queue_run(mut s)
+                if !s.pending_actions.is_empty() {
+                    s.pending_actions[s.pending_actions.len() - 1u64].target_page = page
+                }
             }
             .SaveQuery => {
                 s.dismiss_completion()
@@ -5741,7 +5865,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 let tab: QueryTab = s.active_tab_view()
                 match tab.result_tab {
                     .Table => match tab.result {
-                        .Some(res) => queue_copy(mut s, result_tsv(res), "table (TSV)"),
+                        .Some(res) => queue_table_copy(mut s, tab, res),
                         .None => ()
                     }
                     .Json => queue_json_copy(mut s),
@@ -5780,12 +5904,28 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             }
             .PrevPage => {
                 let cur: u64 = s.workspaces[wi].tabs[ti].row_page
-                if cur > 0u64 {
+                let released: bool = match s.workspaces[wi].tabs[ti].paged {
+                    .Some(p) => p.state == .Released
+                    .None => false
+                }
+                if cur > 0u64 && !released {
                     s.workspaces[wi].tabs[ti].row_page = cur - 1u64
                 }
             }
             .NextPage => {
-                if s.workspaces[wi].tabs[ti].result is .Some(r) {
+                if s.workspaces[wi].tabs[ti].paged.is_some() {
+                    let tab: QueryTab = s.workspaces[wi].tabs[ti].clone()
+                    let next_first: u64 = (tab.row_page + 1u64) * GRID_PAGE_SIZE
+                    let released: bool = match tab.paged {
+                        .Some(p) => p.state == .Released
+                        .None => false
+                    }
+                    if released { return }
+                    let on_waiting_page: bool = tab.row_page * GRID_PAGE_SIZE >= tab.pageable_rows()
+                    if next_first < tab.pageable_rows() || (tab.expects_more_rows() && !on_waiting_page) {
+                        s.workspaces[wi].tabs[ti].row_page = tab.row_page + 1u64
+                    }
+                } else if s.workspaces[wi].tabs[ti].result is .Some(r) {
                     let total_rows: u64 = if s.workspaces[wi].tabs[ti].result_search.trim().is_empty() {
                         r.rows.len()
                     } else {

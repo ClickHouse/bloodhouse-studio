@@ -1,0 +1,308 @@
+namespace studio_ui
+
+priv fn cols() -> Vec<domain.ColumnMeta> {
+    [domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }]
+}
+
+priv fn tracked_app() -> StudioApp {
+    let app: StudioApp = StudioApp.seeded()
+    app.tracks_runs = true
+    app.connection_open = false
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    app
+}
+
+priv fn page_of(from: u64, count: u64) -> (Vec<u64>, Vec<Vec<domain.CellValue>>) {
+    let ids: Vec<u64> = []
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in from..from + count {
+        ids.push(i)
+        rows.push([domain.CellValue.Int64(i.to_i64())])
+    }
+    (ids, rows)
+}
+
+/// Runs result `id` to completion with `rows` rows and loads its current page.
+priv fn complete_run(mut app: StudioApp, id: u64, rows: u64) {
+    app.begin_run(id, 0u64)
+    app.note_run_columns(id, cols())
+    app.note_run_progress(id, rows, 1_000u64, 10u64)
+    app.end_run(id, .Complete, "", 20u64)
+    let (ids, data): (Vec<u64>, Vec<Vec<domain.CellValue>>) = page_of(0u64, std.num.min(rows, 50u64))
+    app.set_page(0u64, 0u64, move ids, move data)
+    app.tick(10_000u64)
+}
+
+priv fn frame(app: StudioApp) -> ui.Scene<Msg> {
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let _ = scene.step(app, mut shell, ui.OutlineText {})
+    scene
+}
+
+priv fn results_key() -> ui.Id {
+    ui.key("desktop").child("desktop_overlay").child("desktop_layers").child("root_desktop").child("d_main").child("d_results")
+}
+
+test "a query under 150 ms never shows a loading state" {
+    let run: RunState = RunState { id: 1u64, started_ms: 1_000u64, phase: .Ended, first_rows_ms: .Some(1_100u64), ended_ms: .Some(1_120u64) }
+    for t in 1_000u64..2_000u64 {
+        assert run_visual(run, t) == RunVisual {}
+    }
+}
+
+test "a slow first query shows placeholders for at least 250 ms, then fades rows in" {
+    let run: RunState = RunState { id: 1u64, started_ms: 1_000u64, first_rows_ms: .Some(1_200u64) }
+    assert run_visual(run, 1_149u64) == RunVisual {}
+    assert run_visual(run, 1_150u64).skeleton
+    assert run_visual(run, 1_399u64).skeleton
+    let arrived: RunVisual = run_visual(run, 1_400u64)
+    assert !arrived.skeleton && arrived.bar && arrived.opacity == DIMMED_OPACITY
+    assert run_visual(run, 1_460u64).opacity > 0.7
+    assert run_visual(run, 1_520u64).opacity == 1.0
+}
+
+test "running again dims the old rows instead of replacing them with placeholders" {
+    let run: RunState = RunState { id: 2u64, started_ms: 0u64, had_result: true }
+    let v: RunVisual = run_visual(run, 500u64)
+    assert v.dim && v.bar && !v.skeleton && v.opacity == DIMMED_OPACITY
+    run.first_rows_ms = .Some(600u64)
+    assert !run_visual(run, 600u64).dim
+    assert run_visual(run, 720u64).opacity == 1.0
+}
+
+test "the bar stays for its minimum time after a query ends, then everything settles" {
+    let run: RunState = RunState { id: 1u64, started_ms: 0u64, phase: .Ended, first_rows_ms: .Some(155u64), ended_ms: .Some(160u64) }
+    assert run_visual(run, 399u64).bar
+    assert !run_visual(run, 400u64).bar
+    assert run.is_settling(519u64)
+    assert !run.is_settling(520u64)
+}
+
+test "the moving segment stays inside the bar and is static with reduced motion" {
+    for t in 0u64..3_000u64 {
+        let (from, len): (f32, f32) = bar_segment(t, 0u64, false)
+        assert from >= 0.0 && len >= 0.0 && from + len <= 1.0001
+    }
+    assert bar_segment(777u64, 0u64, true) == (0.0, 1.0)
+}
+
+test "counts and durations read naturally" {
+    assert group_digits(7_999_358u64) == "7,999,358"
+    assert group_digits(999u64) == "999"
+    assert compact_count(1_250_000u64) == "1.2M"
+    assert compact_count(9_999u64) == "9,999"
+    assert format_elapsed(850u64) == "850 ms"
+    assert format_elapsed(4_756u64) == "4.7 s"
+    assert format_elapsed(65_000u64) == "1m 05s"
+}
+
+test "the old result stays until the new one has rows, then the tab points at the new file" {
+    let app: StudioApp = tracked_app()
+    complete_run(mut app, 1u64, 120u64)
+    assert app.live_results() == [1u64]
+
+    app.begin_run(2u64, 20_000u64)
+    assert app.live_results() == [1u64, 2u64]
+    app.note_run_columns(2u64, cols())
+    assert app.visible_result() == .Some(1u64)
+    app.note_run_progress(2u64, 10u64, 500u64, 20_300u64)
+    assert app.visible_result() == .Some(2u64)
+    assert app.live_results() == [2u64, 2u64]
+}
+
+test "a query that fails before any rows keeps the previous result" {
+    let app: StudioApp = tracked_app()
+    complete_run(mut app, 1u64, 120u64)
+    app.begin_run(2u64, 20_000u64)
+    app.end_run(2u64, .Failed, "Code: 60. Unknown table", 20_050u64)
+    app.tick(30_000u64)
+    let tab: QueryTab = app.active_tab_view()
+    assert tab.is_error && tab.status_text == "Code: 60. Unknown table"
+    assert app.live_results() == [1u64]
+    let .Some(res) = tab.result else {
+        assert false
+        return
+    }
+    assert res.rows.len() == 50u64
+}
+
+test "a failure part-way keeps rows and offers a retry" {
+    let app: StudioApp = tracked_app()
+    app.begin_run(1u64, 0u64)
+    app.note_run_columns(1u64, cols())
+    app.note_run_progress(1u64, 5_000u64, 500u64, 100u64)
+    app.end_run(1u64, .Failed, "Memory limit exceeded", 900u64)
+    let tab: QueryTab = app.active_tab_view()
+    assert !tab.is_error
+    assert result_notice(tab) == .Some(("Memory limit exceeded", true))
+    assert run_status_text(tab, 2_000u64) == .Some("Stopped early, 5,000 rows kept")
+    let scene: ui.Scene<Msg> = frame(app)
+    assert scene.rect_of(results_key().child("res_notice").child("res_notice_btn")).is_some()
+}
+
+test "cancelling keeps the rows that arrived" {
+    let app: StudioApp = tracked_app()
+    app.begin_run(1u64, 0u64)
+    app.note_run_columns(1u64, cols())
+    app.note_run_progress(1u64, 1_200_000u64, 500u64, 100u64)
+    app.dispatch(Msg.CancelRun)
+    assert app.pending_actions.len() == 1u64 && app.pending_actions[0].kind == "cancel_run"
+    app.mark_cancelling(1u64)
+    assert run_status_text(app.active_tab_view(), 200u64) == .Some("Cancelling…")
+    app.end_run(1u64, .Cancelled, "", 300u64)
+    assert run_status_text(app.active_tab_view(), 400u64) == .Some("Cancelled, 1.2M rows kept")
+}
+
+test "paging works while streaming and one page past the end waits for rows" {
+    let app: StudioApp = tracked_app()
+    app.begin_run(1u64, 0u64)
+    app.note_run_columns(1u64, cols())
+    app.note_run_progress(1u64, 80u64, 500u64, 10u64)
+    app.dispatch(Msg.NextPage)
+    let second: QueryTab = app.active_tab_view()
+    assert second.page_rows().len() == 30u64
+    app.dispatch(Msg.NextPage)
+    app.dispatch(Msg.NextPage)
+    let waiting: QueryTab = app.active_tab_view()
+    assert waiting.row_page == 2u64 && waiting.page_rows().is_empty()
+    let scene: ui.Scene<Msg> = frame(app)
+    assert scene.rect_of(results_key().child("grid_rows").child("skeleton")).is_some()
+
+    app.note_run_progress(1u64, 200u64, 900u64, 200u64)
+    let ready: Vec<u64> = app.active_tab_view().page_rows()
+    assert ready[0] == 100u64 && ready.len() == 50u64
+
+    app.dispatch(Msg.NextPage)
+    app.dispatch(Msg.NextPage)
+    app.end_run(1u64, .Complete, "", 300u64)
+    assert app.active_tab_view().row_page == 3u64
+}
+
+test "a released tab still shows its last page and reloads to the same page" {
+    let app: StudioApp = tracked_app()
+    complete_run(mut app, 1u64, 500u64)
+    app.dispatch(Msg.NextPage)
+    let (ids, data): (Vec<u64>, Vec<Vec<domain.CellValue>>) = page_of(50u64, 50u64)
+    app.set_page(0u64, 0u64, move ids, move data)
+    app.set_sql("SELECT id FROM t")
+
+    app.mark_released(1u64)
+    assert app.live_results().is_empty()
+    app.dispatch(Msg.NextPage)
+    app.dispatch(Msg.PrevPage)
+    app.set_result_search("7")
+    let tab: QueryTab = app.active_tab_view()
+    assert tab.row_page == 1u64 && tab.result_search.is_empty()
+    let scene: ui.Scene<Msg> = frame(app)
+    let grid: ui.Id = results_key().child("grid_rows")
+    assert scene.rect_of(grid.child("gr_0")).is_some() && scene.rect_of(grid.child("gr_49")).is_some()
+    assert scene.rect_of(results_key().child("res_notice").child("res_notice_btn")).is_some()
+    assert scene.rect_of(results_key().child("res_footer").child("row_pager")).is_none()
+
+    app.pending_actions = []
+    app.dispatch(Msg.ReloadResult)
+    assert app.pending_actions.len() == 1u64
+    assert app.pending_actions[0].kind == "run_sql" && app.pending_actions[0].target_page == 1u64
+
+    app.begin_run(2u64, 50_000u64, 1u64)
+    app.note_run_columns(2u64, cols())
+    app.note_run_progress(2u64, 40u64, 10u64, 50_100u64)
+    assert app.visible_result() == .None
+    app.note_run_progress(2u64, 90u64, 10u64, 50_200u64)
+    assert app.visible_result() == .Some(2u64) && app.active_tab_view().row_page == 1u64
+}
+
+test "a query ending in another tab leaves a mark until that tab is opened" {
+    let app: StudioApp = tracked_app()
+    app.begin_run(1u64, 0u64)
+    app.note_run_columns(1u64, cols())
+    app.dispatch(Msg.NewTab)
+    app.note_run_progress(1u64, 5u64, 10u64, 100u64)
+    app.end_run(1u64, .Complete, "", 200u64)
+    app.tick(10_000u64)
+    assert app.workspaces[0].tabs[0].mark == .Done
+    assert app.workspaces[0].tabs[1].result.is_none()
+    app.dispatch(Msg.SelectTab(0u64))
+    assert app.workspaces[0].tabs[0].mark == .None
+}
+
+test "nothing ticks once a query has settled" {
+    let app: StudioApp = tracked_app()
+    assert !app.needs_tick()
+    app.begin_run(1u64, 0u64)
+    assert app.needs_tick()
+    app.note_run_columns(1u64, cols())
+    app.end_run(1u64, .Complete, "", 200u64)
+    app.tick(300u64)
+    assert app.needs_tick()
+    app.tick(5_000u64)
+    assert !app.needs_tick()
+}
+
+test "Run and Cancel occupy the same space" {
+    let app: StudioApp = tracked_app()
+    let key: ui.Id = ui.key("desktop").child("desktop_overlay").child("desktop_layers").child("root_desktop").child("d_main")
+    let before: ui.Scene<Msg> = frame(app)
+    app.begin_run(1u64, 0u64)
+    let after: ui.Scene<Msg> = frame(app)
+    let found: bool = for parent in [key.child("ed_toolbar"), key.child("d_editor").child("ed_toolbar")] {
+        let btn: ui.Id = parent.child("tb_right").child("btn_run")
+        if before.rect_of(btn) is .Some(a) {
+            let .Some(b) = after.rect_of(btn) else {
+                break false
+            }
+            break a.x == b.x && a.w == b.w && a.y == b.y && a.h == b.h
+        }
+    } else {
+        false
+    }
+    assert found
+}
+
+priv fn painted_quads(app: StudioApp) -> u64 {
+    let shell: ui.FakeShell = ui.FakeShell {}
+    let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 820.0)
+    let _ = scene.step(app, mut shell, ui.OutlineText {})
+    shell.quads
+}
+
+test "placeholders and the loading bar are painted, not just laid out" {
+    let app: StudioApp = tracked_app()
+    let idle: u64 = painted_quads(app)
+    app.begin_run(1u64, 0u64)
+    app.tick(700u64)
+    // Nine rows of four blocks, and the bar.
+    assert painted_quads(app) >= idle + 36u64
+
+    let again: StudioApp = tracked_app()
+    complete_run(mut again, 1u64, 50u64)
+    again.begin_run(2u64, 20_000u64)
+    let before: u64 = painted_quads(again)
+    again.tick(20_700u64)
+    assert painted_quads(again) >= before
+    let scene: ui.Scene<Msg> = frame(again)
+    let .Some(seg) = scene.rect_of(results_key().child("load_bar").child("load_bar_seg")) else {
+        assert false
+        return
+    }
+    assert seg.w > 20.0 && seg.h == 2.0
+}
+
+test "the tab bar does not shift when a query starts" {
+    let app: StudioApp = tracked_app()
+    let add: ui.Id = ui.key("desktop").child("desktop_overlay").child("desktop_layers").child("root_desktop").child("d_main")
+        .child("top_tabbar").child("tabs_left").child("qtab_add")
+    let .Some(before) = frame(app).rect_of(add) else {
+        assert false
+        return
+    }
+    app.begin_run(1u64, 0u64)
+    app.tick(700u64)
+    let .Some(after) = frame(app).rect_of(add) else {
+        assert false
+        return
+    }
+    assert before.x == after.x
+}

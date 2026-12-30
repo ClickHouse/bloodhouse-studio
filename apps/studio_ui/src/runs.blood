@@ -1,0 +1,736 @@
+namespace studio_ui
+
+/// A query shorter than this shows no loading state at all.
+pub const LOADING_DELAY_MS: u64 = 150u64
+/// Once a loading state appears it stays at least this long, so it never flashes.
+pub const LOADING_MIN_MS: u64 = 250u64
+pub const ROWS_FADE_MS: u64 = 120u64
+pub const DIMMED_OPACITY: f32 = 0.5
+pub const COUNT_INTERVAL_MS: u64 = 100u64
+pub const SEARCH_MAX_HITS: u64 = 10_000u64
+
+priv const BAR_PERIOD_MS: u64 = 1400u64
+
+@derive(Copy, Eq, Show)
+pub enum RunPhase {
+    Running
+    Cancelling
+    Ended
+}
+
+/// How much of a stored result there is.
+@derive(Copy, Eq, Show)
+pub enum ResultState {
+    Streaming
+    Complete
+    Cancelled
+    /// Stopped at the size limit for one result.
+    Capped
+    /// Stopped because all results together reached their limit, or the disk is full.
+    NoSpace
+    Failed
+    /// The file was deleted to free space. Only the last viewed page is left.
+    Released
+}
+
+/// A query in progress, or one that just ended and is still settling on screen.
+pub struct RunState {
+    pub id: u64
+    pub started_ms: u64
+    pub phase: RunPhase = .Running
+    pub ended_ms: Option<u64> = .None
+    pub first_rows_ms: Option<u64> = .None
+    /// Rows and bytes saved so far. The tab shows them only once the result is adopted.
+    pub rows: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub columns: Vec<domain.ColumnMeta> = []
+    pub described: bool = false
+    /// Page to land on, used when reloading a released result.
+    pub target_page: u64 = 0u64
+    /// Whether the tab now shows this result instead of the previous one.
+    pub adopted: bool = false
+    /// Whether an earlier result was on screen when the query started.
+    pub had_result: bool = false
+}
+
+pub struct SearchState {
+    pub hits: Vec<u64> = []
+    pub scanned: u64 = 0u64
+    pub done: bool = false
+}
+
+/// Present when the tab's rows live on disk. `QueryTab.result.rows` then holds one page only.
+pub struct PagedInfo {
+    pub total_rows: u64
+    pub bytes: u64
+    pub state: ResultState
+    pub detail: str = ""
+    /// Result row number of each loaded row.
+    pub window: Vec<u64> = []
+    pub search: Option<SearchState> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum TabMark {
+    None
+    Done
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub struct RunVisual {
+    pub bar: bool = false
+    pub skeleton: bool = false
+    pub dim: bool = false
+    /// Opacity of the grid rows, easing while they dim or fade in.
+    pub opacity: f32 = 1.0
+}
+
+/// What to draw for a run at `now`. Pure, so timing is testable without a window.
+pub fn run_visual(run: RunState, now: u64) -> RunVisual {
+    let appears: u64 = run.started_ms + LOADING_DELAY_MS
+    let finished: Option<u64> = run.ended_ms
+    let shown: bool = match finished {
+        .Some(end) => end > appears && now >= appears && now < std.num.max(end, appears + LOADING_MIN_MS)
+        .None => now >= appears
+    }
+    // The first rows wait out the minimum too, so a placeholder never blinks past.
+    let rows_at: Option<u64> = match run.first_rows_ms {
+        .Some(t) => .Some(if t > appears && !run.had_result { std.num.max(t, appears + LOADING_MIN_MS) } else { t })
+        .None => .None
+    }
+    let rows_visible: bool = match rows_at {
+        .Some(t) => now >= t
+        .None => false
+    }
+    let waiting: bool = shown && !rows_visible
+    let dim: bool = waiting && run.had_result
+    let opacity: f32 = if dim {
+        1.0 - (1.0 - DIMMED_OPACITY) * fade_progress(appears, now)
+    } else {
+        match rows_at {
+            .Some(t) if t > appears && now >= t => DIMMED_OPACITY + (1.0 - DIMMED_OPACITY) * fade_progress(t, now)
+            _ => 1.0
+        }
+    }
+    RunVisual { bar: shown, skeleton: waiting && !run.had_result, dim, opacity }
+}
+
+priv fn fade_progress(from: u64, now: u64) -> f32 {
+    if now <= from {
+        return 0.0
+    }
+    std.num.min((now - from).to_f32() / ROWS_FADE_MS.to_f32(), 1.0)
+}
+
+/// Whether anything about this run still changes with time.
+pub fn RunState.is_settling(run: RunState, now: u64) -> bool {
+    let .Some(end) = run.ended_ms else {
+        return true
+    }
+    now < std.num.max(end, run.started_ms + LOADING_DELAY_MS + LOADING_MIN_MS) + ROWS_FADE_MS
+}
+
+/// Left edge and width of the moving segment, as fractions of the bar.
+pub fn bar_segment(now: u64, started: u64, reduced_motion: bool) -> (f32, f32) {
+    if reduced_motion {
+        return (0.0, 1.0)
+    }
+    let t: f32 = ((now - std.num.min(started, now)) % BAR_PERIOD_MS).to_f32() / BAR_PERIOD_MS.to_f32()
+    let width: f32 = 0.28
+    let eased: f32 = t * t * (3.0 - 2.0 * t)
+    let left: f32 = eased * (1.0 + width) - width
+    let from: f32 = std.num.max(left, 0.0)
+    let to: f32 = std.num.min(left + width, 1.0)
+    (from, std.num.max(to - from, 0.0))
+}
+
+pub fn group_digits(n: u64) -> str {
+    let raw: str = "$n"
+    let out: str = ""
+    for i in 0u64..raw.len() {
+        if i > 0u64 && (raw.len() - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(raw[i..i + 1u64])
+    }
+    out
+}
+
+/// Short row count such as `950`, `12.3K` or `1.2M`.
+pub fn compact_count(n: u64) -> str {
+    if n < 10_000u64 {
+        return group_digits(n)
+    }
+    let (unit, suffix): (u64, str) = if n < 1_000_000u64 {
+        (1_000u64, "K")
+    } else if n < 1_000_000_000u64 {
+        (1_000_000u64, "M")
+    } else {
+        (1_000_000_000u64, "B")
+    }
+    let tenths: u64 = n * 10u64 / unit
+    "${tenths / 10u64}.${tenths % 10u64}$suffix"
+}
+
+pub fn format_elapsed(ms: u64) -> str {
+    if ms < 1_000u64 {
+        return "$ms ms"
+    }
+    if ms < 60_000u64 {
+        return "${ms / 1_000u64}.${ms % 1_000u64 / 100u64} s"
+    }
+    let secs: u64 = ms / 1_000u64
+    let rest: u64 = secs % 60u64
+    let pad: str = if rest < 10u64 { "0" } else { "" }
+    "${secs / 60u64}m $pad${rest}s"
+}
+
+pub fn QueryTab.is_running(tab: QueryTab) -> bool {
+    match tab.run {
+        .Some(r) => r.phase != .Ended
+        .None => false
+    }
+}
+
+/// Rows that can be paged through: the search matches when searching, otherwise all rows saved.
+pub fn QueryTab.pageable_rows(tab: QueryTab) -> u64 {
+    match tab.paged {
+        .Some(p) => match p.search {
+            .Some(s) => s.hits.len()
+            .None => p.total_rows
+        }
+        .None => match tab.result {
+            .Some(r) => r.rows.len()
+            .None => 0u64
+        }
+    }
+}
+
+/// Whether more rows may still arrive after the last one that can be paged to.
+pub fn QueryTab.expects_more_rows(tab: QueryTab) -> bool {
+    match tab.paged {
+        .Some(p) => match p.search {
+            .Some(s) => !s.done
+            .None => p.state == .Streaming
+        }
+        .None => false
+    }
+}
+
+/// Result rows on the current page. Empty while waiting for a page that has not arrived.
+pub fn QueryTab.page_rows(tab: QueryTab) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(p) = tab.paged else {
+        return out
+    }
+    let total: u64 = tab.pageable_rows()
+    let from: u64 = tab.row_page * GRID_PAGE_SIZE
+    for i in from..std.num.max(from, std.num.min(from + GRID_PAGE_SIZE, total)) {
+        out.push(match p.search {
+            .Some(s) => s.hits[i]
+            .None => i
+        })
+    }
+    out
+}
+
+/// One-line status for the results bar while a query runs, and for results that stopped early.
+pub fn run_status_text(tab: QueryTab, now: u64) -> Option<str> {
+    if tab.run is .Some(run) {
+        let elapsed: str = format_elapsed(now - std.num.min(run.started_ms, now))
+        if run.phase == .Cancelling {
+            return .Some("Cancelling…")
+        }
+        if run.phase == .Running {
+            if now < run.started_ms + LOADING_DELAY_MS && !run.adopted {
+                return .None
+            }
+            if run.rows == 0u64 {
+                return .Some("Running  •  $elapsed")
+            }
+            return .Some("${compact_count(run.rows)} rows so far  •  ${format_byte_size(run.bytes)}  •  $elapsed")
+        }
+    }
+    let .Some(p) = tab.paged else {
+        return .None
+    }
+    let kept: str = compact_count(p.total_rows)
+    match p.state {
+        .Cancelled => .Some("Cancelled, $kept rows kept")
+        .Capped => .Some("First $kept rows  •  ${format_byte_size(p.bytes)} result limit reached")
+        .NoSpace => .Some("First $kept rows  •  out of space for results")
+        .Failed => .Some("Stopped early, $kept rows kept")
+        .Streaming | .Complete | .Released => .None
+    }
+}
+
+/// Message for the bar above the grid, with whether it reports a problem.
+pub fn result_notice(tab: QueryTab) -> Option<(str, bool)> {
+    let .Some(p) = tab.paged else {
+        return .None
+    }
+    match p.state {
+        .Released => .Some(("Showing the last viewed page. The full result was removed to free disk space.", false))
+        .Failed => .Some((p.detail.clone(), true))
+        .Streaming | .Complete | .Cancelled | .Capped | .NoSpace => .None
+    }
+}
+
+priv fn edit_run(mut app: StudioApp, wi: u64, ti: u64, edit: |mut RunState| -> ()) {
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].run, .None) is .Some(run) {
+        edit(mut run)
+        app.workspaces[wi].tabs[ti].run = .Some(move run)
+    }
+}
+
+priv fn edit_paged(mut app: StudioApp, wi: u64, ti: u64, edit: |mut PagedInfo| -> ()) {
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].paged, .None) is .Some(paged) {
+        edit(mut paged)
+        app.workspaces[wi].tabs[ti].paged = .Some(move paged)
+    }
+}
+
+/// Starts tracking a query on the active tab. The current result stays until new rows arrive.
+pub fn StudioApp.begin_run(mut app: StudioApp, id: u64, now: u64, target_page: u64 = 0u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.clock_ms = now
+    app.workspaces[wi].tabs[ti].mark = .None
+    app.workspaces[wi].tabs[ti].is_error = false
+    app.error_toast = .None
+    app.workspaces[wi].tabs[ti].run = .Some(RunState {
+        id
+        started_ms: now
+        target_page
+        had_result: app.workspaces[wi].tabs[ti].result.is_some()
+    })
+}
+
+/// Workspace and tab showing or running result `id`.
+pub fn StudioApp.find_run(app: StudioApp, id: u64) -> Option<(u64, u64)> {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].run is .Some(r) {
+                if r.id == id {
+                    return .Some((wi, ti))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Every result ID a tab still needs. Anything else on disk can go.
+pub fn StudioApp.live_results(app: StudioApp) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ws in app.workspaces {
+        for tab in ws.tabs {
+            if tab.store_id is .Some(id) {
+                out.push(id)
+            }
+            if tab.run is .Some(r) {
+                out.push(r.id)
+            }
+        }
+    }
+    out
+}
+
+pub fn StudioApp.visible_result(app: StudioApp) -> Option<u64> {
+    let wi: u64 = app.active_ws
+    app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].store_id
+}
+
+/// Replaces what the tab shows with the running query's result. Rows are loaded separately.
+priv fn adopt_run(mut app: StudioApp, wi: u64, ti: u64, now: u64) {
+    let .Some(run) = std.mem.replace(mut app.workspaces[wi].tabs[ti].run, .None) else {
+        return
+    }
+    run.adopted = true
+    app.workspaces[wi].tabs[ti].store_id = .Some(run.id)
+    app.workspaces[wi].tabs[ti].paged = .Some(PagedInfo { total_rows: run.rows, bytes: run.bytes, state: .Streaming })
+    app.workspaces[wi].tabs[ti].result = .Some(domain.QueryResult { columns: run.columns.clone(), rows: [], row_count: run.rows })
+    app.workspaces[wi].tabs[ti].result_search = ""
+    app.workspaces[wi].tabs[ti].result_json = ""
+    app.workspaces[wi].tabs[ti].json_revision += 1u64
+    app.workspaces[wi].tabs[ti].col_offset = if run.target_page > 0u64 { app.workspaces[wi].tabs[ti].col_offset } else { 0u64 }
+    app.workspaces[wi].tabs[ti].row_page = run.target_page
+    app.workspaces[wi].tabs[ti].exec_ms = .None
+    app.workspaces[wi].tabs[ti].run = .Some(move run)
+    if wi == app.active_ws && ti == app.workspaces[wi].active_tab_idx {
+        app.cell_menu = .None
+    }
+    sanitize_view_state(mut app, wi, ti)
+    edit_run(mut app, wi, ti) { mut run => run.first_rows_ms = .Some(now) }
+}
+
+/// Records progress. The tab switches to the new result once the page it should open on is ready.
+pub fn StudioApp.note_run_progress(mut app: StudioApp, id: u64, rows: u64, bytes: u64, now: u64) {
+    let .Some((wi, ti)) = app.find_run(id) else {
+        return
+    }
+    let .Some(run) = std.mem.replace(mut app.workspaces[wi].tabs[ti].run, .None) else {
+        return
+    }
+    run.rows = rows
+    run.bytes = bytes
+    let ready: bool = !run.adopted && run.described && rows > run.target_page * GRID_PAGE_SIZE
+    let adopted: bool = run.adopted
+    app.workspaces[wi].tabs[ti].run = .Some(move run)
+    if ready {
+        adopt_run(mut app, wi, ti, now)
+    } else if adopted {
+        set_paged_totals(mut app, wi, ti, rows, bytes)
+    }
+}
+
+priv fn set_paged_totals(mut app: StudioApp, wi: u64, ti: u64, rows: u64, bytes: u64) {
+    edit_paged(mut app, wi, ti) { mut p =>
+        p.total_rows = rows
+        p.bytes = bytes
+    }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].result, .None) is .Some(r) {
+        r.row_count = rows
+        app.workspaces[wi].tabs[ti].result = .Some(move r)
+    }
+}
+
+pub fn StudioApp.note_run_columns(mut app: StudioApp, id: u64, columns: Vec<domain.ColumnMeta>) {
+    let .Some((wi, ti)) = app.find_run(id) else {
+        return
+    }
+    edit_run(mut app, wi, ti) { mut run =>
+        run.columns = columns.clone()
+        run.described = true
+    }
+}
+
+/// Ends a run. A failure before any rows keeps the previous result and reports the error.
+pub fn StudioApp.end_run(mut app: StudioApp, id: u64, state: ResultState, detail: str, now: u64) {
+    let .Some((wi, ti)) = app.find_run(id) else {
+        return
+    }
+    let (rows, bytes, described, adopted, started): (u64, u64, bool, bool, u64) = match app.workspaces[wi].tabs[ti].run {
+        // Already ended: cancelled before any rows, or its rows came in one piece.
+        .Some(r) if r.phase == .Ended => return
+        .Some(r) => (r.rows, r.bytes, r.described, r.adopted, r.started_ms)
+        .None => return
+    }
+    let keeps: bool = rows > 0u64 || state == .Complete
+    if keeps && described && !adopted {
+        adopt_run(mut app, wi, ti, now)
+        // A shorter result than before cannot open on the old page.
+        let last: u64 = if rows == 0u64 { 0u64 } else { (rows - 1u64) / GRID_PAGE_SIZE }
+        app.workspaces[wi].tabs[ti].row_page = std.num.min(app.workspaces[wi].tabs[ti].row_page, last)
+    }
+    let shown: bool = adopted || (keeps && described)
+    if shown {
+        set_paged_totals(mut app, wi, ti, rows, bytes)
+        edit_paged(mut app, wi, ti) { mut p =>
+            p.state = state
+            p.detail = detail.clone()
+        }
+        let last: u64 = if rows == 0u64 { 0u64 } else { (rows - 1u64) / GRID_PAGE_SIZE }
+        app.workspaces[wi].tabs[ti].row_page = std.num.min(app.workspaces[wi].tabs[ti].row_page, last)
+        app.workspaces[wi].tabs[ti].exec_ms = .Some(now - std.num.min(started, now))
+        app.workspaces[wi].tabs[ti].status_text = "${group_digits(rows)} rows"
+    } else {
+        app.workspaces[wi].tabs[ti].status_text = if state == .Cancelled { "Cancelled" } else { detail.clone() }
+    }
+    let failed: bool = state == .Failed
+    app.workspaces[wi].tabs[ti].is_error = failed && !shown
+    finish_run_state(mut app, wi, ti, now)
+    let visible: bool = wi == app.active_ws && ti == app.workspaces[wi].active_tab_idx
+    if !visible {
+        app.workspaces[wi].tabs[ti].mark = if failed { .Failed } else { .Done }
+    }
+    if app.is_mobile() && visible {
+        app.mobile_tab = .Results
+    }
+}
+
+priv fn finish_run_state(mut app: StudioApp, wi: u64, ti: u64, now: u64) {
+    edit_run(mut app, wi, ti) { mut run =>
+        run.phase = .Ended
+        run.ended_ms = .Some(now)
+    }
+}
+
+/// Ends a run whose rows arrived in one piece rather than as a paged file.
+pub fn StudioApp.end_run_inline(mut app: StudioApp, id: u64, move result: domain.QueryResult, now: u64) {
+    let .Some((wi, ti)) = app.find_run(id) else {
+        return
+    }
+    let started: u64 = match app.workspaces[wi].tabs[ti].run {
+        .Some(r) => r.started_ms
+        .None => now
+    }
+    app.pending_exec_ms = .Some(now - std.num.min(started, now))
+    app.apply_result_at(wi, ti, move result)
+    app.workspaces[wi].tabs[ti].store_id = .Some(id)
+    edit_run(mut app, wi, ti) { mut run =>
+        run.first_rows_ms = .Some(now)
+        run.adopted = true
+    }
+    finish_run_state(mut app, wi, ti, now)
+    if !(wi == app.active_ws && ti == app.workspaces[wi].active_tab_idx) {
+        app.workspaces[wi].tabs[ti].mark = .Done
+    }
+}
+
+pub fn StudioApp.mark_cancelling(mut app: StudioApp, id: u64) {
+    let .Some((wi, ti)) = app.find_run(id) else {
+        return
+    }
+    edit_run(mut app, wi, ti) { mut run =>
+        if run.phase == .Running {
+            run.phase = .Cancelling
+        }
+    }
+}
+
+/// Marks a result whose file was deleted to free space. Its loaded page stays on screen.
+pub fn StudioApp.mark_released(mut app: StudioApp, id: u64) {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].store_id != .Some(id) {
+                continue
+            }
+            app.workspaces[wi].tabs[ti].store_id = .None
+            edit_paged(mut app, wi, ti) { mut p =>
+                p.state = .Released
+                p.search = .None
+            }
+            app.workspaces[wi].tabs[ti].result_search = ""
+        }
+    }
+}
+
+/// Stores the rows of one page.
+pub fn StudioApp.set_page(mut app: StudioApp, wi: u64, ti: u64, move window: Vec<u64>, move rows: Vec<Vec<domain.CellValue>>) {
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].result, .None) is .Some(r) {
+        r.rows = move rows
+        app.workspaces[wi].tabs[ti].result = .Some(move r)
+    }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].paged, .None) is .Some(p) {
+        p.window = move window
+        app.workspaces[wi].tabs[ti].paged = .Some(move p)
+    }
+}
+
+pub fn StudioApp.set_search(mut app: StudioApp, wi: u64, ti: u64, move search: Option<SearchState>) {
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].paged, .None) is .Some(p) {
+        p.search = move search
+        app.workspaces[wi].tabs[ti].paged = .Some(move p)
+    }
+}
+
+/// Advances the clock, and drops runs that have finished settling.
+pub fn StudioApp.tick(mut app: StudioApp, now: u64) {
+    app.clock_ms = now
+    if now >= app.flash_until_ms {
+        app.flash_text = ""
+    }
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            let over: bool = match app.workspaces[wi].tabs[ti].run {
+                .Some(r) => !r.is_settling(now)
+                .None => false
+            }
+            if over {
+                app.workspaces[wi].tabs[ti].run = .None
+            }
+        }
+    }
+    let wi: u64 = app.active_ws
+    app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].mark = .None
+}
+
+/// Whether the window needs regular updates. False when nothing is loading, so idle costs nothing.
+pub fn StudioApp.needs_tick(app: StudioApp) -> bool {
+    if !app.flash_text.is_empty() {
+        return true
+    }
+    for ws in app.workspaces {
+        for tab in ws.tabs {
+            if tab.run.is_some() {
+                return true
+            }
+            if tab.paged is .Some(p) {
+                if p.search is .Some(s) {
+                    if !s.done {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv const LOADING_BAR_H: f32 = 2.0
+priv const TAB_DOT_W: f32 = 12.0
+/// Fits both labels, so the toolbar never shifts when a query starts.
+priv const RUN_BUTTON_W: f32 = 88.0
+priv const RUN_BUTTON_H: f32 = 28.0
+
+priv fn accent(alpha: f32) -> ui.Color { ui.Color.srgb(250u8, 255u8, 105u8, alpha) }
+
+priv fn draw_run_button<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, run_st: ui.StyleId, cancel_st: ui.StyleId, mut v: ui.View<M>, host: H) {
+    if !s.tracks_runs {
+        v.button_box("btn_run", "▶ Run", .Hug, .Hug, run_st, host.wrap_msg(Msg.RunQuery))
+        return
+    }
+    let w: ui.Sizing = .Fixed { pt: RUN_BUTTON_W }
+    let h: ui.Sizing = .Fixed { pt: RUN_BUTTON_H }
+    match tab.run {
+        .Some(r) if r.phase == .Running => v.button_box("btn_run", "■ Cancel", w, h, cancel_st, host.wrap_msg(Msg.CancelRun))
+        .Some(r) if r.phase == .Cancelling => v.button_box("btn_run", "Cancelling", w, h, cancel_st, host.wrap_msg(Msg.CancelRun))
+        _ => v.button_box("btn_run", "▶ Run", w, h, run_st, host.wrap_msg(Msg.RunQuery))
+    }
+}
+
+/// The dot after a tab's title. It also shows a running query, or how one ended while another tab was
+/// open, always in the same width so the tab bar does not shift.
+priv fn draw_tab_dot<M>(s: StudioApp, tab: QueryTab, ti: u64, title_st: ui.StyleId, ok_st: ui.StyleId, err_st: ui.StyleId, mut v: ui.View<M>) {
+    let (label, style): (str, ui.StyleId) = if tab.is_running() {
+        let t: f32 = (s.clock_ms % 1200u64).to_f32() / 1200.0
+        let level: f32 = if s.reduced_motion { 1.0 } else if t < 0.5 { 1.0 - t } else { t }
+        ("●", v.style(ui.Style { color: .Some(accent(level)) }))
+    } else {
+        match tab.mark {
+            .Done => ("✓", ok_st)
+            .Failed => ("!", err_st)
+            .None => if tab.dirty { ("●", title_st) } else { return }
+        }
+    }
+    v.text_box("qtab_dot_$ti", label, .Fixed { pt: TAB_DOT_W }, .Hug, style)
+}
+
+/// Divider above the grid that turns into a moving bar while loading. Its height never changes.
+priv fn draw_loading_bar<M>(s: StudioApp, tab: QueryTab, visual: RunVisual, width: f32, divider: ui.StyleId, mut v: ui.View<M>) {
+    v.row("load_bar", ui.Box { w: .Fill, h: .Fixed { pt: LOADING_BAR_H }, gap: 0.0 }) { mut v =>
+        if !visual.bar {
+            v.row("load_bar_idle", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider }) { mut _v => }
+            return
+        }
+        let started: u64 = match tab.run {
+            .Some(r) => r.started_ms
+            .None => s.clock_ms
+        }
+        let (from, len): (f32, f32) = bar_segment(s.clock_ms, started, s.reduced_motion)
+        let seg: ui.StyleId = v.style(ui.Style { bg: .Some(accent(if s.reduced_motion { 0.55 } else { 0.9 })), radius: 1.0 })
+        v.spacer("load_bar_gap", .Fixed { pt: from * width }, .Fixed { pt: LOADING_BAR_H })
+        // Spacers do not paint, so anything visible is an empty box.
+        v.row("load_bar_seg", ui.Box { w: .Fixed { pt: len * width }, h: .Fixed { pt: LOADING_BAR_H }, style: seg }) { mut _v => }
+    }
+}
+
+/// Placeholder rows with the same height and column widths as real ones.
+priv fn draw_skeleton_rows<M>(s: StudioApp, label: str, cols: u64, col_w: f32, row_num_w: f32, label_st: ui.StyleId, mut v: ui.View<M>) {
+    let pulse: f32 = if s.reduced_motion {
+        0.5
+    } else {
+        let t: f32 = (s.clock_ms % 1600u64).to_f32() / 1600.0
+        let tri: f32 = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 }
+        0.32 + 0.36 * tri
+    }
+    let bone: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(58u8, 58u8, 54u8, pulse)), radius: 3.0 })
+    let widths: [f32; 5] = [0.62, 0.44, 0.7, 0.36, 0.54]
+    v.col("skeleton", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("sk_label", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            v.text("sk_text", label, label_st)
+        }
+        for ri in 0u64..9u64 {
+            v.row("sk_row_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 25.0 }, gap: 0.0, align: .Center }) { mut v =>
+                v.spacer("sk_num_$ri", .Fixed { pt: row_num_w + 8.0 }, .Fixed { pt: 9.0 })
+                for ci in 0u64..cols {
+                    let w: f32 = std.num.max((col_w - 16.0) * widths[(ri * 2u64 + ci) % 5u64], 12.0)
+                    v.row("sk_${ri}_${ci}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 9.0 }, style: bone }) { mut _v => }
+                    v.spacer("sk_g_${ri}_${ci}", .Fixed { pt: std.num.max(col_w - w, 0.0) }, .Fixed { pt: 9.0 })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_result_notice<M, H: NativeHost<M>>(tab: QueryTab, text_st: ui.StyleId, err_st: ui.StyleId, btn_st: ui.StyleId, mut v: ui.View<M>, host: H) {
+    let .Some((message, is_problem)) = result_notice(tab) else {
+        return
+    }
+    let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(38u8, 38u8, 35u8, 1.0)), pad: ui.Insets.xy(14.0, 5.0) })
+    v.row("res_notice", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.text("res_notice_txt", truncate_text(message, 160u64), if is_problem { err_st } else { text_st })
+        v.button_box("res_notice_btn", if is_problem { "Retry" } else { "Reload" }, .Hug, .Hug, btn_st, host.wrap_msg(if is_problem { Msg.RunQuery } else { Msg.ReloadResult }))
+    }
+}
+
+priv fn search_status_text(q: SearchState, total: u64) -> str {
+    let found: str = group_digits(q.hits.len())
+    if !q.done {
+        return "$found matches  •  searched ${compact_count(q.scanned)} of ${compact_count(total)} rows"
+    }
+    if q.hits.len() >= SEARCH_MAX_HITS {
+        return "First $found matches"
+    }
+    "$found of ${group_digits(total)} rows"
+}
+
+priv fn paged_footer_text(tab: QueryTab, row_start: u64, row_end: u64, cols: u64) -> str {
+    let .Some(p) = tab.paged else {
+        return ""
+    }
+    let total: str = if p.state == .Streaming { "${compact_count(p.total_rows)} so far" } else { group_digits(p.total_rows) }
+    if p.state == .Released {
+        let first: u64 = if p.window.is_empty() { 0u64 } else { p.window[0] + 1u64 }
+        return "Rows ${group_digits(first)}–${group_digits(first + p.window.len() - std.num.min(p.window.len(), 1u64))} of $total • $cols cols"
+    }
+    if p.search is .Some(q) {
+        return "${group_digits(q.hits.len())} matches in $total rows"
+    }
+    if row_end <= row_start {
+        return "$total rows • $cols cols"
+    }
+    "Rows ${group_digits(row_start + 1u64)}–${group_digits(row_end)} of $total • $cols cols"
+}
+
+/// Records which stored result the active tab shows, for results that did not come from a tracked run.
+pub fn StudioApp.own_result(mut app: StudioApp, id: u64) {
+    let wi: u64 = app.active_ws
+    app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].store_id = .Some(id)
+}
+
+/// Reports a page that could not be read. The page is not retried until the user asks.
+pub fn StudioApp.fail_page(mut app: StudioApp, wi: u64, ti: u64, move window: Vec<u64>, message: str) {
+    app.set_page(wi, ti, move window, [])
+    edit_paged(mut app, wi, ti) { mut p =>
+        p.state = .Failed
+        p.detail = message.clone()
+    }
+}
+
+pub fn StudioApp.set_result_json(mut app: StudioApp, move text: str) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.workspaces[wi].tabs[ti].result_json = move text
+    app.workspaces[wi].tabs[ti].json_revision += 1u64
+}
+
+/// Result row at position `i` of what can be paged through.
+pub fn QueryTab.pageable_row(tab: QueryTab, i: u64) -> u64 {
+    if tab.paged is .Some(p) {
+        if p.search is .Some(s) {
+            return s.hits[i]
+        }
+    }
+    i
+}
+
+priv const FLASH_MS: u64 = 2_500u64
+
+/// Shows a short confirmation in the results bar.
+pub fn StudioApp.flash(mut app: StudioApp, text: str) {
+    app.flash_text = text.clone()
+    app.flash_until_ms = app.clock_ms + FLASH_MS
+}

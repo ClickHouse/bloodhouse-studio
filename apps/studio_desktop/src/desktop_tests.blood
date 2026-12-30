@@ -291,7 +291,6 @@ test "CodeEditor drives live StudioApp autocomplete via caret sync and Tab accep
                         ed.sync_external_text(tab.sql, tab.caret)
                         assert ed.text() == tab.sql
                         assert ed.sel.caret == tab.caret
-                        sess.cleanup()
                     }
                 }
             }
@@ -319,7 +318,6 @@ test "disconnected desktop refuses demo execution and prompts to connect" {
                         assert !sess.connected
                         assert app.connection_open
                         assert app.active_tab_view().is_error
-                        sess.cleanup()
                     }
                 }
             }
@@ -364,7 +362,6 @@ test "drain_pending_actions runs SQL with trailing semicolon directly and record
                         assert tab.result is .Some(_)
                         assert tab.exec_ms is .Some(_)
                         assert !tab.is_error
-                        sess.cleanup()
                     }
                 }
             }
@@ -447,7 +444,6 @@ test "refresh_all loads schema cleanly even when saved_queries fails SignatureEr
                     let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
                     assert app.active_workspace_view().tables.len() == 1u64
                     assert !app.active_tab_view().is_error
-                    sess.cleanup()
                 }
             }
         }
@@ -478,7 +474,6 @@ test "A direct connection shows its optional name after connecting and refreshin
         app.submit_connection()
         let _ = drain_pending_actions(mut app, mut sess)
         assert app.active_workspace_view().label == app.target_summary
-        sess.cleanup()
     }
 }
 
@@ -587,7 +582,11 @@ priv fn run_100mb_cell_inspector_scenario() fails { result_store.StoreError, std
 
         let sess: DesktopSession = DesktopSession.new("/mem/spill-100mb")
         sess.connected = true
-        sess.replace_spill(move store)
+        let id: u64 = sess.library.begin()
+        sess.library.finish(id)
+        assert sess.library.spill_path_for(id) == spill_path
+        assert sess.library.set_data(id, .Spill(move store))
+        app.own_result(id)
 
         let state: DesktopState = DesktopState {
             app
@@ -624,20 +623,22 @@ priv fn run_100mb_cell_inspector_scenario() fails { result_store.StoreError, std
 
         // Seek to final 64 KiB window and verify tail marker
         let end_off: u64 = total_size - result_store.DEFAULT_WINDOW_BYTES
-        state.inspector.load_window(state.session.active_spill, end_off)
+        state.inspector.load_window(state.session.cell_store, end_off)
         assert state.inspector.window_offset == end_off
         assert state.inspector.viewer.text().len() == result_store.DEFAULT_WINDOW_BYTES
         assert state.inspector.viewer.text().ends_with(":TAIL-100MB")
 
         // Stream-export the full 100 MiB cell to disk
-        let exported_bytes: u64 = state.session.active_spill.export_blob_to_file(state.inspector.blob_id, export_path)?
+        let exported_bytes: u64 = state.session.cell_store.export_blob_to_file(state.inspector.blob_id, export_path)?
         assert exported_bytes == total_size
         assert std.sys.Fs.exists(export_path)?
 
-        // Cleanup removes spill file cleanly
+        // Closing the tab removes the file, but not what the user exported.
         state.inspector.close()
-        state.session.cleanup()
         assert !state.inspector.open
+        state.app.dispatch(studio_ui.Msg.CloseTab(0u64))
+        sync_results(mut state.app, mut state.session, 0u64)
+        assert std.sys.Fs.exists(export_path)?
         assert !std.sys.Fs.exists(spill_path)?
     }
 }
@@ -693,7 +694,6 @@ test "desktop direct execution applies parameterized result view wrapper and str
                         assert execs[0].bound[0] == ("min_id", "5")
                         assert execs[0].bound[1].0 == "__bb_f_0"
                         assert execs[0].bound[1].1 == "click"
-                        sess.cleanup()
                     }
                 }
             }
@@ -739,6 +739,16 @@ test "desktop ClickHouse streaming path uses result view wrapper and typed nativ
                             view_columns: cols
                         })
                         let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        // This stub answers DESCRIBE with something else, so the query takes the JSON path.
+                        let events: Vec<JobEvent> = []
+                        for req in move std.mem.replace(mut sess.outbox, []) {
+                            if move req is .Query(job) {
+                                run_query_job(job, { => Option<StopKind>.None }, { move ev => events.push(move ev) })
+                            }
+                        }
+                        for ev in move events {
+                            apply_job_event(mut app, mut sess, move ev, 0u64)
+                        }
                         let tab: studio_ui.QueryTab = app.active_tab_view()
                         assert !tab.is_error
                         let .Some(res) = tab.result else {
@@ -749,8 +759,8 @@ test "desktop ClickHouse streaming path uses result view wrapper and typed nativ
                         assert res.columns[0].name == "id"
                         assert res.columns[1].name == "event_type"
                         let requests: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
-                        assert requests.len() == 1u64
-                        let req: http.ClientRequest = requests[0].clone()
+                        assert requests.len() == 2u64
+                        let req: http.ClientRequest = requests[1].clone()
                         let .Text { data: sql_body } = req.body else {
                             assert false
                             return
@@ -762,7 +772,6 @@ test "desktop ClickHouse streaming path uses result view wrapper and typed nativ
                         assert !sql_body.contains("alpha")
                         assert req.url.contains("param_min_id=1")
                         assert req.url.contains("param___bb_f_0=alpha")
-                        sess.cleanup()
                     }
                 }
             }
@@ -872,7 +881,6 @@ test "Desktop EscapePressed closes expression editor and column menu overlays" {
                         let cmds2: ui.Cmds<DesktopMsg> = ui.Cmds.new()
                         update(mut state, DesktopMsg.EscapePressed, mut cmds2)
                         assert state.app.expression_editor.is_none()
-                        state.session.cleanup()
                     }
                 }
             }

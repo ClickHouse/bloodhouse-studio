@@ -1,0 +1,358 @@
+namespace studio_desktop
+
+priv const DESCRIBE_TARGET: str = "/?database=default&default_format=JSONEachRow"
+priv const STREAM_TARGET: str = "/?database=default&default_format=ArrowStream&query_id=t-1&output_format_arrow_compression_method=zstd&output_format_arrow_string_as_string=0"
+priv const PLAIN_STREAM_TARGET: str = "/?database=default&default_format=ArrowStream&query_id=t-1"
+priv const JSON_TARGET: str = "/?database=default&default_format=JSONCompactEachRowWithNamesAndTypes&query_id=t-1"
+priv const DESCRIBE_BODY: str = "{\"name\":\"id\",\"type\":\"Int64\"}\n{\"name\":\"note\",\"type\":\"String\"}\n"
+
+/// `batches` batches of 100 rows. Row N holds N and "note-N". Row 7 has a long note.
+priv fn arrow_rows(batches: u64) -> Vec<u8> fails { arrow.Error } {
+    let schema: arrow.Schema = arrow.Schema.new([
+        arrow.Field.new("_o0", arrow.DataType.Int64, false),
+        arrow.Field.new("_o1", arrow.DataType.Utf8, false),
+    ])
+    let out: Vec<arrow.RecordBatch> = []
+    for b in 0u64..batches {
+        let ids: Vec<i64> = []
+        let notes: Vec<str> = []
+        for r in 0u64..100u64 {
+            let n: u64 = b * 100u64 + r
+            ids.push(n.to_i64())
+            notes.push(if n == 7u64 { std.text.from_utf8_lossy(Vec.filled<u8>(5_000u64, 'x').view_of()) } else { "note-$n" })
+        }
+        out.push(arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(ids.view_of()), arrow.Array.from_strs(notes.view_of())?])?)
+    }
+    std.bytes.Bytes.into_vec(arrow.write_stream_with(schema, out.view_of(), arrow.IpcWriteOptions { compression: .Zstd })?)
+}
+
+priv fn stub(status: u16, move stream: Vec<u8>) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_chunk_size(977u64)
+        .with_route(http.StubRoute.text(.Post, .Target { target: DESCRIBE_TARGET }, 200u16, DESCRIBE_BODY))
+        .with_route(http.StubRoute.ok(.Post, .Target { target: STREAM_TARGET }, status, http.ClientHeaders.new(), move stream))
+        .with_route(http.StubRoute.text(.Post, .Any, 200u16, ""))
+}
+
+priv fn test_state() -> DesktopState {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.tracks_runs = true
+    app.pending_actions = []
+    app.connection_open = false
+    app.connection_state = "Connected"
+    app.set_viewport(1280.0, 820.0)
+    let sess: DesktopSession = DesktopSession.new("/run", "t", "/out")
+    sess.connected = true
+    DesktopState {
+        app
+        sql_editor: CodeEditor.new("", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: sess
+        inspector: CellInspectorState.closed()
+    }
+}
+
+priv fn queue_query(mut s: DesktopState, sql: str) {
+    let cfg: engine_ch.Config = engine_ch.Config { base_url: "http://127.0.0.1:8123", database: "default", user: "default" }
+    start_query(mut s.app, mut s.session, cfg, domain.CompiledSql { sql: sql.clone(), ordered_params: [] }, [], studio_ui.PendingAction { kind: "run_sql" }, false)
+}
+
+/// Runs queued work on this thread and returns its events without applying them.
+priv fn run_outbox(mut s: DesktopState, stop: Option<StopKind>) -> Vec<JobEvent> needs { http.Client, std.sys.Fs } {
+    let events: Vec<JobEvent> = []
+    for req in move std.mem.replace(mut s.session.outbox, []) {
+        match move req {
+            .Query(job) => run_query_job(job, { => stop }, { move ev => events.push(move ev) })
+            .Search(job) => run_search_job(job, { => true }, { move ev => events.push(move ev) })
+        }
+    }
+    events
+}
+
+priv fn tab_of(s: DesktopState) -> studio_ui.QueryTab {
+    s.app.active_tab_view()
+}
+
+priv fn first_cell(tab: studio_ui.QueryTab) -> Option<domain.CellValue> {
+    let .Some(res) = tab.result else {
+        return .None
+    }
+    if res.rows.is_empty() { .None } else { .Some(res.rows[0][0].clone()) }
+}
+
+test "a query streams to disk, pages from it, and closing the tab deletes the file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        assert tab_of(s).is_running()
+        let _changed: bool = apply_events(mut s, run_outbox(mut s, .None))
+
+        let tab: studio_ui.QueryTab = tab_of(s)
+        assert !tab.is_running() && !tab.is_error
+        assert tab.pageable_rows() == 500u64
+        let .Some(res) = tab.result else {
+            assert false
+            return
+        }
+        assert res.rows.len() == 50u64 && res.row_count == 500u64
+        assert res.columns[0].name == "id" && res.columns[1].data_type == "String"
+
+        s.app.dispatch(studio_ui.Msg.NextPage)
+        s.app.dispatch(studio_ui.Msg.NextPage)
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert first_cell(tab_of(s)) == .Some(domain.CellValue.Int64(100i64))
+
+        assert std.sys.Fs.exists("/run/result-1.arrow")?
+        s.app.dispatch(studio_ui.Msg.CloseTab(0u64))
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert !std.sys.Fs.exists("/run/result-1.arrow")?
+        assert s.session.library.records.is_empty()
+    }
+}
+
+test "the first page shows while later batches are still arriving" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        let events: Vec<JobEvent> = run_outbox(mut s, .None)
+        events.reverse()
+        // Described, then the first batch.
+        for _i in 0u64..2u64 {
+            let _c: bool = apply_events(mut s, [events.pop()?])
+        }
+        let tab: studio_ui.QueryTab = tab_of(s)
+        assert tab.is_running() && tab.expects_more_rows()
+        assert tab.pageable_rows() == 100u64
+        assert first_cell(tab) == .Some(domain.CellValue.Int64(0i64))
+        s.app.dispatch(studio_ui.Msg.NextPage)
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert first_cell(tab_of(s)) == .Some(domain.CellValue.Int64(50i64))
+    }
+}
+
+test "running again deletes the old file once new rows arrive" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(1u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+        queue_query(mut s, "SELECT id, note FROM t")
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert std.sys.Fs.exists("/run/result-1.arrow")?
+        assert first_cell(tab_of(s)).is_some()
+
+        s.session.outbox = []
+        let id: u64 = 2u64
+        std.sys.Fs.write("/run/result-2.arrow", std.sys.Fs.read("/run/result-1.arrow")?)?
+        let .Paged(old) = s.session.library.records[0].data else {
+            assert false
+            return
+        }
+        let entry: result_store.BatchEntry = old.batch_entry(0u64)
+        let columns: Vec<domain.ColumnMeta> = old.columns.clone()
+        let schema: arrow.Schema = arrow.StreamReader.new(arrow_rows(1u64)?.view_of())?.schema().to_owned()
+        let _d: bool = apply_events(mut s, [JobEvent.Described { id, columns, schema }, JobEvent.Batch { id, entry }])
+        assert !std.sys.Fs.exists("/run/result-1.arrow")?
+        assert std.sys.Fs.exists("/run/result-2.arrow")?
+        assert first_cell(tab_of(s)) == .Some(domain.CellValue.Int64(0i64))
+    }
+}
+
+test "closing a tab mid-query stops it on the server and leaves no file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        s.app.dispatch(studio_ui.Msg.CloseTab(0u64))
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert s.session.stops == [StopRequest { id: 1u64, kind: .Discard }]
+        assert s.session.kills.len() == 1u64 && s.session.kills[0].query_id == "t-1"
+
+        let events: Vec<JobEvent> = run_outbox(mut s, .Some(.Discard))
+        let _c: bool = apply_events(mut s, move events)
+        assert !std.sys.Fs.exists("/run/result-1.arrow")?
+        assert s.session.stops.is_empty()
+        assert tab_of(s).result.is_none()
+    }
+}
+
+test "cancelling before any rows ends at once, and later events are ignored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(2u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        cancel_active_run(mut s.app, mut s.session)
+        assert !tab_of(s).is_running()
+        assert s.session.kills.len() == 1u64
+        s.app.tick(60_000u64)
+        sync_results(mut s.app, mut s.session, 60_000u64)
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+        assert tab_of(s).result.is_none()
+    }
+}
+
+test "the per-result cap keeps the rows that fit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        s.session.library.max_result_bytes = 2_500u64
+        queue_query(mut s, "SELECT id, note FROM t")
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+        let tab: studio_ui.QueryTab = tab_of(s)
+        let .Some(p) = tab.paged else {
+            assert false
+            return
+        }
+        assert p.state == .Capped
+        assert p.total_rows > 0u64 && p.total_rows < 500u64
+        assert first_cell(tab) == .Some(domain.CellValue.Int64(0i64))
+    }
+}
+
+test "filling the total limit releases other tabs, which keep their page and reload in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+        s.app.dispatch(studio_ui.Msg.NextPage)
+        sync_results(mut s.app, mut s.session, 0u64)
+
+        s.app.dispatch(studio_ui.Msg.NewTab)
+        let id: u64 = s.session.library.begin()
+        s.session.library.finish(id)
+        let .Paged(f) = s.session.library.records[0].data else {
+            assert false
+            return
+        }
+        let _set: bool = s.session.library.set_data(id, .Paged(f.snapshot()))
+        s.app.own_result(id)
+        s.session.library.max_total_bytes = s.session.library.total_bytes() - 1u64
+        sync_results(mut s.app, mut s.session, 0u64)
+        assert !std.sys.Fs.exists("/run/result-1.arrow")?
+
+        s.app.dispatch(studio_ui.Msg.SelectTab(0u64))
+        sync_results(mut s.app, mut s.session, 0u64)
+        let tab: studio_ui.QueryTab = tab_of(s)
+        assert studio_ui.result_notice(tab).is_some()
+        assert tab.row_page == 1u64
+        assert first_cell(tab) == .Some(domain.CellValue.Int64(50i64))
+    }
+}
+
+test "an error after some rows keeps them and shows the server's message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let body: Vec<u8> = arrow_rows(3u64)?
+        body.truncate(body.len() - 300u64)
+        for b in std.bytes.of_str("\r\nCode: 241. DB::Exception: Memory limit exceeded") {
+            body.push(b)
+        }
+        provide { http.Client.Stub(stub(200u16, move body)) } {
+            std.sys.Fs.make_dir_all("/run")?
+            let s: DesktopState = test_state()
+            queue_query(mut s, "SELECT id, note FROM t")
+            let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+            let tab: studio_ui.QueryTab = tab_of(s)
+            assert studio_ui.result_notice(tab) == .Some(("Code: 241. DB::Exception: Memory limit exceeded", true))
+            assert tab.pageable_rows() == 200u64
+        }
+    }
+}
+
+test "read-only users whose settings are locked fall back to server defaults" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(.Post, .Target { target: DESCRIBE_TARGET }, 200u16, DESCRIBE_BODY))
+            .with_route(http.StubRoute.text(.Post, .Target { target: STREAM_TARGET }, 500u16, "Code: 164. DB::Exception: Cannot modify setting in readonly mode"))
+            .with_route(http.StubRoute.ok(.Post, .Target { target: PLAIN_STREAM_TARGET }, 200u16, http.ClientHeaders.new(), arrow_rows(1u64)?))
+        provide { http.Client.Stub(move cfg) } {
+            std.sys.Fs.make_dir_all("/run")?
+            let s: DesktopState = test_state()
+            queue_query(mut s, "SELECT id, note FROM t")
+            let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+            assert tab_of(s).pageable_rows() == 100u64
+        }
+    }
+}
+
+test "statements that cannot be described use the JSON path" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(.Post, .Target { target: JSON_TARGET }, 200u16, "[\"name\"]\n[\"String\"]\n[\"default\"]\n[\"system\"]\n"))
+        provide { http.Client.Stub(move cfg) } {
+            std.sys.Fs.make_dir_all("/run")?
+            let s: DesktopState = test_state()
+            queue_query(mut s, "SHOW DATABASES")
+            let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+            let tab: studio_ui.QueryTab = tab_of(s)
+            assert tab.paged.is_none() && !tab.is_running()
+            let .Some(res) = tab.result else {
+                assert false
+                return
+            }
+            assert res.row_count == 2u64
+        }
+    }
+}
+
+test "search finds rows across the whole result, and copy and JSON follow it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(5u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+
+        s.app.set_result_search("NOTE-49")
+        s.app.pending_actions = []
+        start_search(mut s.app, mut s.session)
+        let _d: bool = apply_events(mut s, run_outbox(mut s, .None))
+        let tab: studio_ui.QueryTab = tab_of(s)
+        // 49 and 490..499.
+        assert tab.pageable_rows() == 11u64
+        assert first_cell(tab) == .Some(domain.CellValue.Int64(49i64))
+
+        let copied: str = copy_result_table(mut s.app, mut s.session) ?? ""
+        assert copied.lines().len() == 12u64
+        assert s.app.flash_text == "Copied 11 rows"
+
+        s.app.set_result_search("")
+        start_search(mut s.app, mut s.session)
+        assert tab_of(s).pageable_rows() == 500u64
+    }
+}
+
+test "a long cell opens in the inspector and exports outside the temporary folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(stub(200u16, arrow_rows(1u64)?)) } {
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.make_dir_all("/out")?
+        let s: DesktopState = test_state()
+        queue_query(mut s, "SELECT id, note FROM t")
+        let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+        open_inspector_for_cell(mut s, 7u64, 1u64)
+        assert s.inspector.open && s.inspector.byte_len == 5_000u64 && s.inspector.row_num == 8u64
+        let dest: str = s.session.export_path(s.inspector.col_name, s.inspector.row_num)
+        assert dest == "/out/note-row-8.txt"
+        assert s.session.cell_store.export_blob_to_file(s.inspector.blob_id, dest)? == 5_000u64
+        assert s.session.export_path("note", 8u64) == "/out/note-row-8-2.txt"
+        s.session.close_cell()
+        assert !std.sys.Fs.exists("/run/cell.spill")?
+    }
+}
+
+test "a query that cannot run shows ClickHouse's own message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+            .with_chunk_size(3u64)
+            .with_default_reply(http.StubReply.Ok { status: 404u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("[]\n[]\nCode: 60. DB::Exception: Unknown table") })
+        provide { http.Client.Stub(move cfg) } {
+            std.sys.Fs.make_dir_all("/run")?
+            let s: DesktopState = test_state()
+            queue_query(mut s, "SELECT * FROM nope")
+            let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+            assert tab_of(s).is_error
+            assert tab_of(s).status_text == "Code: 60. DB::Exception: Unknown table"
+        }
+    }
+}

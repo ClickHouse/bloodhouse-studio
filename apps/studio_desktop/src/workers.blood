@@ -1,0 +1,71 @@
+namespace studio_desktop
+
+/// Native preferences read once at launch.
+pub extern service SystemPrefs {
+    fn prefers_reduced_motion() -> u32 = "studio_prefers_reduced_motion";
+}
+
+/// State shared with the background tasks: what to stop, and which search is current.
+pub struct WorkerControl {
+    pub stops: Vec<StopRequest> = []
+    pub search_seq: u64 = 0u64
+    pub closing: bool = false
+}
+
+priv fn stop_kind(control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>, id: u64) -> Option<StopKind> {
+    std.sync.Shared.with_mutex(control) { mut c =>
+        if c.closing {
+            Option<StopKind>.Some(.Discard)
+        } else {
+            for s in c.stops {
+                if s.id == id {
+                    break Option<StopKind>.Some(s.kind)
+                }
+            } else {
+                Option<StopKind>.None
+            }
+        }
+    }
+}
+
+/// Runs queries one after another until the channel closes.
+pub fn query_worker(
+    jobs: std.sync.Channel<QueryJob>,
+    events: std.sync.Channel<JobEvent>,
+    control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>,
+) needs { http.Client, std.sys.Fs } {
+    while true {
+        let job: QueryJob = jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let id: u64 = job.id
+        run_query_job(job, { => stop_kind(control, id) }, { move ev =>
+            let _sent: Result<(), std.sync.SendError<JobEvent>> = events.send(move ev)
+        })
+    }
+}
+
+pub fn search_worker(
+    jobs: std.sync.Channel<SearchJob>,
+    events: std.sync.Channel<JobEvent>,
+    control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>,
+) needs { std.sys.Fs } {
+    while true {
+        let job: SearchJob = jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let seq: u64 = job.seq
+        run_search_job(job, { => std.sync.Shared.with_mutex(control) { mut c => !c.closing && c.search_seq == seq } }, { move ev =>
+            let _sent: Result<(), std.sync.SendError<JobEvent>> = events.send(move ev)
+        })
+    }
+}
+
+pub fn kill_worker(jobs: std.sync.Channel<KillJob>) needs { http.Client } {
+    while true {
+        let job: KillJob = jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        kill_query(job)
+    }
+}

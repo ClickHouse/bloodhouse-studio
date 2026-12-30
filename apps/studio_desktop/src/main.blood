@@ -36,6 +36,8 @@ pub enum DesktopMsg {
     InspectorExport
     InspectorClose
     EscapePressed
+    /// Sent on a short timer while something is loading.
+    Tick
     Quit
 }
 
@@ -703,7 +705,15 @@ priv fn open_inspector_for_cell(mut s: DesktopState, ri: u64, ci: u64) needs { s
                 "col_${ci}"
             }
             if res.rows[ri][ci] is .Blob(bref) {
-                s.inspector.open_blob(s.session.active_spill, bref.clone(), col_name, ri + 1u64)
+                let row_id: u64 = match s.app.workspaces[wi].tabs[ti].paged {
+                    .Some(p) => if ri < p.window.len() { p.window[ri] } else { ri }
+                    .None => ri
+                }
+                let id: u64 = s.app.workspaces[wi].tabs[ti].store_id ?? 0u64
+                match s.session.open_cell(id, row_id, ci, bref) {
+                    .Ok(cell) => s.inspector.open_blob(s.session.cell_store, cell, col_name, row_id + 1u64)
+                    .Err(msg) => s.app.flash(msg)
+                }
             }
         }
     }
@@ -713,8 +723,10 @@ fn update(
     mut s: DesktopState,
     move msg: DesktopMsg,
     mut cmds: ui.Cmds<DesktopMsg>,
-) needs { engine.ConnectionRouter, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    s.app.tick(now_ms())
     match move msg {
+        DesktopMsg.Tick => ()
         DesktopMsg.Studio(inner) => {
             match inner {
                 studio_ui.Msg.InspectCell(ri, ci) => open_inspector_for_cell(mut s, ri, ci)
@@ -819,7 +831,7 @@ fn update(
         }
         DesktopMsg.InspectorSeekStart => {
             if s.inspector.open {
-                s.inspector.load_window(s.session.active_spill, 0u64)
+                s.inspector.load_window(s.session.cell_store, 0u64)
             }
         }
         DesktopMsg.InspectorStep(delta) => {
@@ -830,7 +842,7 @@ fn update(
                 } else {
                     s.inspector.window_offset + delta.to_u64()
                 }
-                s.inspector.load_window(s.session.active_spill, next_off)
+                s.inspector.load_window(s.session.cell_store, next_off)
             }
         }
         DesktopMsg.InspectorSeekEnd => {
@@ -840,7 +852,7 @@ fn update(
                 } else {
                     0u64
                 }
-                s.inspector.load_window(s.session.active_spill, end_off)
+                s.inspector.load_window(s.session.cell_store, end_off)
             }
         }
         DesktopMsg.InspectorCopyWindow => {
@@ -852,9 +864,9 @@ fn update(
         }
         DesktopMsg.InspectorExport => {
             if s.inspector.open {
-                let dest: str = "${s.session.spill_dir}/export-cell-${s.inspector.blob_id}.txt"
+                let dest: str = s.session.export_path(s.inspector.col_name, s.inspector.row_num)
                 try {
-                    let written: u64 = s.session.active_spill.export_blob_to_file(s.inspector.blob_id, dest)?
+                    let written: u64 = s.session.cell_store.export_blob_to_file(s.inspector.blob_id, dest)?
                     s.inspector.status = "Exported ${studio_ui.format_byte_size(written)} to $dest"
                     s.inspector.status_is_error = false
                 } catch {
@@ -895,24 +907,62 @@ fn update(
     if clip is .Some(text) {
         s.clipboard_pending = .Some(text)
     }
+    if !s.inspector.open {
+        s.session.close_cell()
+    }
+    sync_results(mut s.app, mut s.session, s.app.clock_ms)
     sync_editors_from_app(mut s)
 }
 
-fn configure_shell(_s: DesktopState, mut sh: ui.app.Shell<WinId, DesktopMsg>) {
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Applies everything the background tasks have reported. Returns whether anything changed.
+pub fn apply_events(mut s: DesktopState, move events: Vec<JobEvent>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if events.is_empty() {
+        return false
+    }
+    let now: u64 = now_ms()
+    s.app.tick(now)
+    for ev in move events {
+        apply_job_event(mut s.app, mut s.session, move ev, now)
+    }
+    sync_results(mut s.app, mut s.session, now)
+    sync_editors_from_app(mut s)
+    true
+}
+
+priv const TICK: std.time.Duration = std.time.Duration { ns: 16_000_000i64 }
+
+fn configure_shell(s: DesktopState, mut sh: ui.app.Shell<WinId, DesktopMsg>) {
     sh.window(WinId.Main, "Bloodhouse Studio", 1280.0, 820.0)
     sh.on_change(|info| DesktopMsg.Resize(info.w, info.h))
     sh.on_close(DesktopMsg.Quit)
+    if s.app.needs_tick() {
+        sh.every("loading", TICK, DesktopMsg.Tick)
+    }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pqc.PqcCrypto.OpenSsl } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pqc.PqcCrypto.OpenSsl, SystemPrefs } {
         let reactor_cfg: http.ClientReactorConfig = http.ClientReactorConfig {
             allow_http: true
             allow_private_ips: true
-            max_stream_body_bytes: .Some(result_store.DEFAULT_MAX_SPILL_BYTES * 2u64)
+            max_stream_body_bytes: .Some(result_store.DEFAULT_MAX_RESULT_BYTES * 2u64)
         }
         provide { http.Client.Reactor(reactor_cfg) } {
             provide { http.Call.FromClient } {
+                let base_dir: str = resolve_spill_dir()
+                let _swept: u64 = result_store.sweep_abandoned(base_dir)
+                let run_id: str = "${std.sys.Clock.now()}"
+                let run_dir: result_store.RunDir = result_store.RunDir.open(base_dir, run_id) catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("Bloodhouse Studio could not create its temporary folder: $path")
+                        return 1u8
+                    }
+                }
+                defer run_dir.close()
                 let raw_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "desktop") catch {
                     err => {
                         std.sys.Stdio.eprintln("Bloodhouse Studio keypair init failed: $err")
@@ -932,6 +982,8 @@ pub fn main() -> u8 {
                 provide { engine_router.DynamicRouter(move manager) } {
                     let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
                     app.mac_shortcuts = true
+                    app.tracks_runs = true
+                    app.reduced_motion = SystemPrefs.prefers_reduced_motion() != 0u32
                     app.set_viewport(1280.0, 820.0)
                     app.pending_actions = []
                     app.connection_state = "Disconnected"
@@ -952,45 +1004,120 @@ pub fn main() -> u8 {
                         app
                         sql_editor
                         json_viewer
-                        session: DesktopSession.new(resolve_spill_dir())
+                        session: DesktopSession.new(run_dir.path, "bloodhouse-studio-$run_id", resolve_export_dir())
                         inspector: CellInspectorState.closed()
                     }
                     sync_editors_from_app(mut state)
 
-                    provide { ui.WindowHost } {
-                        let runner: ui.app.Runner<WinId, DesktopMsg> = ui.app.Runner.open<WinId, DesktopMsg>()
-                        defer runner.close()
-                        while runner.next(
-                            mut state,
-                            configure_shell,
-                            draw,
-                            |mut st, move msg, mut cmds| update(mut st, move msg, mut cmds),
-                        ) {
-                            if std.mem.replace(mut state.clipboard_pending, .None) is .Some(text) {
-                                let _ok: bool = runner.with_window(WinId.Main) { mut w =>
-                                    let _wrote: bool = ui.Window.clipboard_write(w, text)
+                    let queries: std.sync.Channel<QueryJob> = std.sync.Channel.unbounded<QueryJob>()
+                    let searches: std.sync.Channel<SearchJob> = std.sync.Channel.unbounded<SearchJob>()
+                    let kills: std.sync.Channel<KillJob> = std.sync.Channel.unbounded<KillJob>()
+                    let events: std.sync.Channel<JobEvent> = std.sync.Channel.unbounded<JobEvent>()
+                    let control: std.sync.Shared<std.sync.Mutex<WorkerControl>> = std.sync.Shared.new_mutex<WorkerControl>(WorkerControl {})
+                    scope {
+                        // Up to four queries run at once. Further ones wait their turn.
+                        let q1 = fork { query_worker(queries, events, control) }
+                        let q2 = fork { query_worker(queries, events, control) }
+                        let q3 = fork { query_worker(queries, events, control) }
+                        let q4 = fork { query_worker(queries, events, control) }
+                        let finder = fork { search_worker(searches, events, control) }
+                        let killer = fork { kill_worker(kills) }
+                        provide { ui.WindowHost } {
+                            let runner: ui.app.Runner<WinId, DesktopMsg> = ui.app.Runner.open<WinId, DesktopMsg>()
+                            defer runner.close()
+                            while runner.next(
+                                mut state,
+                                configure_shell,
+                                draw,
+                                |mut st, move msg, mut cmds| update(mut st, move msg, mut cmds),
+                            ) {
+                                send_work(mut state.session, queries, searches, kills, control)
+                                let arrived: Vec<JobEvent> = []
+                                let _n: u64 = events.drain(mut arrived)
+                                if apply_events(mut state, move arrived) {
+                                    runner.invalidate(WinId.Main)
                                 }
-                            }
-                            if state.paste_requested {
-                                state.paste_requested = false
-                                let pasted: Option<str> = .None
-                                let _ok: bool = runner.with_window(WinId.Main) { mut w =>
-                                    pasted = ui.Window.clipboard_read(w)
+                                if std.mem.replace(mut state.clipboard_pending, .None) is .Some(text) {
+                                    let _ok: bool = runner.with_window(WinId.Main) { mut w =>
+                                        let _wrote: bool = ui.Window.clipboard_write(w, text)
+                                    }
                                 }
-                                if pasted is .Some(clip_text) {
-                                    if state.sql_editor.paste(clip_text) is .TextChanged(next_sql, next_caret) {
-                                        state.app.set_sql_with_caret(next_sql, next_caret)
-                                        sync_editors_from_app(mut state)
-                                        runner.invalidate(WinId.Main)
+                                if state.paste_requested {
+                                    state.paste_requested = false
+                                    let pasted: Option<str> = .None
+                                    let _ok: bool = runner.with_window(WinId.Main) { mut w =>
+                                        pasted = ui.Window.clipboard_read(w)
+                                    }
+                                    if pasted is .Some(clip_text) {
+                                        if state.sql_editor.paste(clip_text) is .TextChanged(next_sql, next_caret) {
+                                            state.app.set_sql_with_caret(next_sql, next_caret)
+                                            sync_editors_from_app(mut state)
+                                            runner.invalidate(WinId.Main)
+                                        }
                                     }
                                 }
                             }
+                            stop_all(mut state.session, kills, control)
                         }
-                        state.session.cleanup()
-                        0u8
+                        queries.close()
+                        searches.close()
+                        kills.close()
+                        // Let the server-side cancels go out first, then stop waiting on any open connection.
+                        std.tasks.Task.join_ok(move killer)
+                        std.tasks.Task.cancel(move q1)
+                        std.tasks.Task.cancel(move q2)
+                        std.tasks.Task.cancel(move q3)
+                        std.tasks.Task.cancel(move q4)
+                        std.tasks.Task.cancel(move finder)
                     }
+                    queries.release()
+                    searches.release()
+                    kills.release()
+                    events.release()
+                    std.sync.Shared.release_mutex(move control)
+                    0u8
                 }
             }
         }
+    }
+}
+
+priv fn send_work(
+    mut sess: DesktopSession,
+    queries: std.sync.Channel<QueryJob>,
+    searches: std.sync.Channel<SearchJob>,
+    kills: std.sync.Channel<KillJob>,
+    control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>,
+) {
+    let stops: Vec<StopRequest> = sess.stops.clone()
+    let seq: u64 = sess.search_seq
+    std.sync.Shared.with_mutex(control) { mut c =>
+        c.stops = stops.clone()
+        c.search_seq = seq
+    }
+    for req in move std.mem.replace(mut sess.outbox, []) {
+        match move req {
+            .Query(job) => {
+                let _sent: Result<(), std.sync.SendError<QueryJob>> = queries.send(move job)
+            }
+            .Search(job) => {
+                let _sent: Result<(), std.sync.SendError<SearchJob>> = searches.send(move job)
+            }
+        }
+    }
+    for job in move std.mem.replace(mut sess.kills, []) {
+        let _sent: Result<(), std.sync.SendError<KillJob>> = kills.send(move job)
+    }
+}
+
+/// Cancels every query on quit, so nothing keeps running on the server.
+priv fn stop_all(
+    mut sess: DesktopSession,
+    kills: std.sync.Channel<KillJob>,
+    control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>,
+) {
+    std.sync.Shared.with_mutex(control) { mut c => c.closing = true }
+    for job in sess.running_kills() {
+        let _sent: Result<(), std.sync.SendError<KillJob>> = kills.send(job.clone())
     }
 }

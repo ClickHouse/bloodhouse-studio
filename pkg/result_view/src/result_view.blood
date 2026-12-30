@@ -981,6 +981,30 @@ fn pg_filter_rhs(op: FilterOp, col_ref: str, placeholder: str) -> str {
     }
 }
 
+/// How a column leaves the database when the client cannot decode every type itself.
+@derive(Copy, Eq, Show)
+pub enum ColumnTransport {
+    Native
+    /// Converted with `toString`, so the database applies its own formatting and time zones.
+    Text
+    /// Raw state with no readable form.
+    Placeholder
+    /// Always null, such as a bare `NULL`. `toString` would leave it without a usable type.
+    Null
+}
+
+pub const PLACEHOLDER_TEXT: str = "[aggregate state]"
+
+/// Whether a query can be described and wrapped for a typed transport.
+pub fn is_wrappable_for(sql: str, engine: domain.EngineKind) -> bool {
+    is_wrappable_sql_for(sql, engine)
+}
+
+/// The statement alone, ready to sit inside parentheses.
+pub fn subquery_body(sql: str, engine: domain.EngineKind) -> str {
+    wrapper_sql_body(sql, engine)
+}
+
 pub fn prepare_query(
     engine: domain.EngineKind,
     compiled: domain.CompiledSql,
@@ -988,13 +1012,38 @@ pub fn prepare_query(
     columns: [domain.ColumnMeta],
     view: GridView,
 ) -> Result<PreparedView, ViewError> {
+    let as_is: Vec<ColumnTransport> = []
+    prepare_transport(engine, compiled, bound, columns, view, as_is.view_of())
+}
+
+/// Like `prepare_query`, but also applies one `ColumnTransport` per column. Output columns are then
+/// named by position (`_o0`, `_o1`, ...), because names may repeat. An empty `transport` keeps names.
+pub fn prepare_transport(
+    engine: domain.EngineKind,
+    compiled: domain.CompiledSql,
+    bound: [(str, str)],
+    columns: [domain.ColumnMeta],
+    view: GridView,
+    transport: [ColumnTransport],
+) -> Result<PreparedView, ViewError> {
     if compiled.sql.trim().is_empty() {
         return .Err(.EmptyQuery)
     }
     if bound.len() != compiled.ordered_params.len() {
         return .Err(.ParamMismatch)
     }
-    if view.is_empty() {
+    let positional: bool = !transport.is_empty()
+    if positional && transport.len() != columns.len() {
+        return .Err(.ColumnOutOfRange)
+    }
+    let converts: bool = for t in transport {
+        if t != .Native {
+            break true
+        }
+    } else {
+        false
+    }
+    if view.is_empty() && !converts {
         return .Ok(PreparedView {
             compiled: compiled.clone()
             bound: clone_bound(bound)
@@ -1010,11 +1059,25 @@ pub fn prepare_query(
     }
 
     let cleaned_sql: str = wrapper_sql_body(compiled.sql, engine)
-    let (inner_sql, limit_clause): (str, str) = split_top_level_limit(cleaned_sql, engine)
+    // Without sorts or filters the limit stays where it was written: `LIMIT n BY col` needs its columns.
+    let (inner_sql, limit_clause): (str, str) = if view.is_empty() {
+        (cleaned_sql.clone(), "")
+    } else {
+        split_top_level_limit(cleaned_sql, engine)
+    }
     let out_sql: str = "SELECT "
     let col_count: u64 = columns.len()
     for ci in 0u64..col_count {
         if ci > 0u64 { out_sql.push(", ") }
+        if positional {
+            out_sql.push(match transport[ci] {
+                .Native => "\"_bb\".\"_c$ci\" AS \"_o$ci\""
+                .Text => "toString(\"_bb\".\"_c$ci\") AS \"_o$ci\""
+                .Placeholder => "'$PLACEHOLDER_TEXT' AS \"_o$ci\""
+                .Null => "CAST(NULL AS Nullable(String)) AS \"_o$ci\""
+            })
+            continue
+        }
         out_sql.push("\"_bb\".\"_c$ci\" AS ")
         let name: str = if columns[ci].name.is_empty() { "column_${ci + 1u64}" } else { columns[ci].name.clone() }
         out_sql.push(quote_ident(name, engine))
@@ -1114,4 +1177,31 @@ pub fn prepare_query(
         bound: move next_bound
         limit_warning: query_has_limit_for(compiled.sql, engine)
     })
+}
+
+/// Chooses how a ClickHouse column travels in an Arrow stream. Numbers, booleans and strings go as they
+/// are. Everything else is formatted by ClickHouse, which also covers types Arrow cannot carry.
+pub fn clickhouse_transport(type_name: str) -> ColumnTransport {
+    let base: str = type_name.trim().clone()
+    while true {
+        if base.starts_with("Nullable(") && base.ends_with(")") {
+            base = base[9u64..base.len() - 1u64].clone()
+        } else if base.starts_with("LowCardinality(") && base.ends_with(")") {
+            base = base[15u64..base.len() - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    if base.starts_with("AggregateFunction(") {
+        return .Placeholder
+    }
+    if base == "Nothing" {
+        return .Null
+    }
+    for native in ["String", "Bool", "UInt8", "UInt16", "UInt32", "UInt64", "Int8", "Int16", "Int32", "Int64", "Float32", "Float64"] {
+        if base == native {
+            return .Native
+        }
+    }
+    .Text
 }

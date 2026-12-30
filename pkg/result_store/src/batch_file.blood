@@ -1,0 +1,307 @@
+namespace result_store
+
+pub const PAGED_CACHE_BATCHES: u64 = 4u64
+
+priv const PRIVATE_FILE_MODE: u32 = 384u32
+
+/// Where one Arrow record batch sits in a result file.
+@derive(Copy, Eq, Show)
+pub struct BatchEntry {
+    pub first_row: u64
+    pub rows: u64
+    pub offset: u64
+    pub len: u64
+}
+
+/// Appends raw Arrow batches to one result file.
+pub linear struct BatchWriter {
+    priv fd: std.os.Fd
+    pub path: str
+    pub cursor: u64
+    pub rows: u64
+    pub cap_bytes: u64
+}
+
+pub fn BatchWriter.open(path: str, cap_bytes: u64) -> BatchWriter needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, PRIVATE_FILE_MODE)?
+    } catch {
+        err => fail StoreError.Io(err)
+    }
+    BatchWriter { fd, path: path.clone(), cursor: 0u64, rows: 0u64, cap_bytes }
+}
+
+pub fn BatchWriter.append(mut w: BatchWriter, msg: [u8], rows: u64) -> BatchEntry needs { std.sys.Fs } fails { StoreError } {
+    if w.cursor + msg.len() > w.cap_bytes {
+        fail StoreError.CapExceeded { limit: w.cap_bytes, attempted: w.cursor + msg.len() }
+    }
+    let done: u64 = 0u64
+    while done < msg.len() {
+        let n: u64 = try {
+            std.sys.Fs.write_at(w.fd, w.cursor + done, msg[done..])?
+        } catch {
+            err => fail StoreError.Io(err)
+        }
+        if n == 0u64 {
+            fail StoreError.Io(std.sys.IoError { kind: .UnexpectedEof, path: w.path.clone() })
+        }
+        done += n
+    }
+    let entry: BatchEntry = BatchEntry { first_row: w.rows, rows, offset: w.cursor, len: msg.len() }
+    w.cursor += msg.len()
+    w.rows += rows
+    entry
+}
+
+pub fn BatchWriter.close(move w: BatchWriter) needs { std.sys.Fs } {
+    let BatchWriter { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv struct CachedBatch {
+    index: u64
+    batch: arrow.RecordBatch
+}
+
+/// Reads rows of a result file on demand. Only the index and a few decoded batches stay in memory.
+pub struct PagedFile {
+    pub path: str
+    pub columns: Vec<domain.ColumnMeta>
+    pub total_rows: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+    priv schema: arrow.Schema
+    priv batches: Vec<BatchEntry> = []
+    priv cache: Vec<CachedBatch> = []
+}
+
+@derive(Eq, Show)
+pub enum ReadError {
+    Store(StoreError)
+    Arrow(ArrowError)
+    RowOutOfRange(u64)
+}
+
+pub fn PagedFile.new(path: str, move columns: Vec<domain.ColumnMeta>, move schema: arrow.Schema) -> PagedFile {
+    PagedFile { path: path.clone(), columns, schema }
+}
+
+pub fn PagedFile.add_batch(mut f: PagedFile, entry: BatchEntry) {
+    f.total_rows = entry.first_row + entry.rows
+    f.total_bytes = entry.offset + entry.len
+    if entry.rows > 0u64 {
+        f.batches.push(entry)
+    }
+}
+
+pub fn PagedFile.batch_count(f: PagedFile) -> u64 {
+    f.batches.len()
+}
+
+/// Index of the batch holding `row`, by binary search.
+priv fn PagedFile.batch_for(f: PagedFile, row: u64) -> Option<u64> {
+    if row >= f.total_rows {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = f.batches.len()
+    while hi - lo > 1u64 {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if f.batches[mid].first_row <= row {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(lo)
+}
+
+/// Position in the cache of batch `index`, reading and decoding it when needed.
+priv fn PagedFile.load(mut f: PagedFile, index: u64) -> u64 needs { std.sys.Fs } fails { ReadError } {
+    for i in 0u64..f.cache.len() {
+        if f.cache[i].index == index {
+            return i
+        }
+    }
+    let entry: BatchEntry = f.batches[index]
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entry.len)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(f.path, .Read)?
+    } catch {
+        err => fail ReadError.Store(StoreError.Io(err))
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        while raw.len() < entry.len {
+            let n: u64 = std.sys.Fs.read_at(fd, entry.offset + raw.len(), entry.len - raw.len(), mut raw)?
+            if n == 0u64 {
+                fail std.sys.IoError { kind: .UnexpectedEof, path: f.path.clone() }
+            }
+        }
+    } catch {
+        err => fail ReadError.Store(StoreError.Io(err))
+    }
+    let batch: arrow.RecordBatch = try {
+        decode_batch(f.schema, raw.view_of())?
+    } catch {
+        err => fail ReadError.Arrow(err)
+    }
+    if batch.num_rows() != entry.rows || batch.num_columns() != f.columns.len() {
+        fail ReadError.Arrow(ArrowError.Corrupt("batch does not match its index entry"))
+    }
+    if f.cache.len() >= PAGED_CACHE_BATCHES {
+        let kept: Vec<CachedBatch> = []
+        let first: bool = true
+        for c in move std.mem.replace(mut f.cache, []) {
+            if !first {
+                kept.push(move c)
+            }
+            first = false
+        }
+        f.cache = move kept
+    }
+    f.cache.push(CachedBatch { index, batch })
+    f.cache.len() - 1u64
+}
+
+/// Reads the given rows, in the given order.
+pub fn PagedFile.rows_at(mut f: PagedFile, row_ids: [u64], inline_limit: u64 = DEFAULT_INLINE_THRESHOLD) -> Vec<Vec<domain.CellValue>> needs { std.sys.Fs } fails { ReadError } {
+    let out: Vec<Vec<domain.CellValue>> = Vec.with_capacity(row_ids.len())
+    for row in row_ids {
+        let .Some(bi) = f.batch_for(row) else {
+            fail ReadError.RowOutOfRange(row)
+        }
+        let slot: u64 = f.load(bi)?
+        let local: u64 = row - f.batches[bi].first_row
+        let cells: Vec<domain.CellValue> = Vec.with_capacity(f.columns.len())
+        for ci in 0u64..f.columns.len() {
+            cells.push(cell_at(f.cache[slot].batch, local, ci, f.columns[ci].data_type, inline_limit))
+        }
+        out.push(move cells)
+    }
+    out
+}
+
+pub fn PagedFile.cell_bytes_at(mut f: PagedFile, row: u64, col: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ReadError } {
+    let .Some(bi) = f.batch_for(row) else {
+        fail ReadError.RowOutOfRange(row)
+    }
+    if col >= f.columns.len() {
+        return .None
+    }
+    let slot: u64 = f.load(bi)?
+    cell_bytes(f.cache[slot].batch, row - f.batches[bi].first_row, col)
+}
+
+/// A separate reader over the batches saved so far, for scanning on another task.
+pub fn PagedFile.snapshot(f: PagedFile) -> PagedFile {
+    PagedFile {
+        path: f.path.clone()
+        columns: f.columns.clone()
+        total_rows: f.total_rows
+        total_bytes: f.total_bytes
+        schema: f.schema.clone()
+        batches: f.batches.clone()
+    }
+}
+
+pub fn PagedFile.batch_entry(f: PagedFile, index: u64) -> BatchEntry {
+    f.batches[index]
+}
+
+/// Appends the rows of one batch where any cell contains `needle`, ignoring ASCII case.
+pub fn PagedFile.find_in_batch(mut f: PagedFile, index: u64, needle: str, max_hits: u64, mut hits: Vec<u64>) needs { std.sys.Fs } fails { ReadError } {
+    let entry: BatchEntry = f.batches[index]
+    let slot: u64 = f.load(index)?
+    let wanted: Vec<u8> = std.bytes.of_str(lower_ascii(needle.trim()))
+    let numeric_ok: bool = could_match_number(wanted.view_of())
+    for row in 0u64..entry.rows {
+        if hits.len() >= max_hits {
+            return
+        }
+        let hit: bool = for ci in 0u64..f.columns.len() {
+            if cell_contains(f.cache[slot].batch, row, ci, f.columns[ci].data_type, wanted.view_of(), numeric_ok) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            hits.push(entry.first_row + row)
+        }
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(lower_byte(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+@inline
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Skips formatting numbers when the text could never appear in one.
+priv fn could_match_number(wanted: [u8]) -> bool {
+    for b in wanted {
+        let ok: bool = (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '+' || (b >= 'a' && b <= 'z')
+        if !ok {
+            return false
+        }
+        if b >= 'a' && b <= 'z' && !(b == 'e' || b == 'n' || b == 'a' || b == 'i' || b == 'f' || b == 't' || b == 'r' || b == 'u' || b == 'l' || b == 's') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_folded(hay: [u8], wanted: [u8]) -> bool {
+    if wanted.is_empty() {
+        return true
+    }
+    if hay.len() < wanted.len() {
+        return false
+    }
+    let first: u8 = wanted[0]
+    let last: u64 = hay.len() - wanted.len()
+    for i in 0u64..=last {
+        if lower_byte(hay[i]) != first {
+            continue
+        }
+        let same: bool = for k in 1u64..wanted.len() {
+            if lower_byte(hay[i + k]) != wanted[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cell_contains(batch: arrow.RecordBatch, row: u64, col: u64, type_name: str, wanted: [u8], numeric_ok: bool) -> bool {
+    let arr: view arrow.Array = batch.column(col)
+    if arr.is_null(row) {
+        return contains_folded(b"null", wanted)
+    }
+    if arr is .Binary(b) {
+        return contains_folded(b.bytes_at(row), wanted)
+    }
+    if !numeric_ok {
+        return false
+    }
+    let shown: str = match cell_at(batch, row, col, type_name, DEFAULT_INLINE_THRESHOLD) {
+        .Int64(n) => "$n"
+        .Float64(x) => "$x"
+        .Bool(x) => if x { "true" } else { "false" }
+        .Text(t) => t.clone()
+        .Null | .Blob(_) => ""
+    }
+    contains_folded(shown, wanted)
+}

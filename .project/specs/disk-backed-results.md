@@ -1,6 +1,6 @@
 # Disk-backed query results (Studio Desktop, ClickHouse)
 
-**Status:** proposed
+**Status:** implemented on `feat/disk-backed-results`
 
 ## Problem
 
@@ -30,8 +30,8 @@ grid page -> find batch in index -> read it from disk -> decode -> 50 rows
   `arrow` package.
 - **Index:** per batch, `first_row`, `row_count`, `file_offset`, `byte_len`. The full table is 977 entries.
 - **Decoded cache:** the last 4 batches used.
-- **Types:** keep numbers, `Bool`, `String` and `Date` native. Convert everything else with `toString()`,
-  including `DateTime`, `Enum`, `UUID`, `JSON`, `Variant`, `Dynamic`, `Map`, `Decimal*`, `Array` and `Tuple`.
+- **Types:** keep numbers, `Bool` and `String` native. Convert everything else with `toString()`,
+  including `Date`, `DateTime`, `Enum`, `UUID`, `JSON`, `Variant`, `Dynamic`, `Map`, `Decimal*`, `Array` and `Tuple`.
   Headers show the original type from `DESCRIBE`. Aggregate states show a placeholder.
 - **JSON path stays** for statements that cannot be wrapped (`SHOW`, `EXPLAIN`, DDL) and for results
   with a batch over 128 MB. It keeps today's limits.
@@ -200,3 +200,21 @@ Every ticket also passes `blood check`, `blood lint`, `blood test` and a desktop
 | Arrow + zstd, dates and enums as text | 358 MB |
 
 Decoding one zstd batch of about 8,000 rows took 0.56 ms on average and 0.76 ms at worst.
+
+## Result
+
+Measured with the desktop app's own code against ClickHouse 25.8, full `nyc_taxi` table:
+
+| | Before | After |
+|---|---|---|
+| Outcome | Fails after 4.8 s | 7,999,358 rows in 1.3 s |
+| First rows | never | 34 ms |
+| Peak memory, without a window | 7.1 GB before failing | 24 MB |
+| Peak memory, real window | not measured | 430 MB, mostly graphics; app data about 60 MB |
+| Last page | n/a | under 1 ms |
+
+- 3.4 million cells compared with ClickHouse's own TSV output: no differences.
+- A matrix of 23 column types matched on 25.8, 26.3, 26.8 and 26.12.
+- Cancel, closing a tab and quitting each stopped the query on the server (error 394) and left no files.
+- A crashed run's folder was deleted at the next launch.
+- With a full disk, the rows already saved stayed usable.

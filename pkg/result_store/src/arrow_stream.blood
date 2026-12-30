@@ -1,0 +1,246 @@
+namespace result_store
+
+/// Largest single Arrow message accepted. A batch is held in memory while it is received and decoded.
+pub const MAX_BATCH_BYTES: u64 = 134_217_728u64
+
+priv const ARROW_CONTINUATION: u32 = 0xFFFF_FFFFu32
+priv const ARROW_MAX_METADATA_BYTES: u64 = 16_777_216u64
+priv const ARROW_HEADER_SCHEMA: u8 = 1u8
+priv const ARROW_HEADER_BATCH: u8 = 3u8
+priv const SERVER_TEXT_MAX_BYTES: u64 = 4096u64
+
+@derive(Eq, Show)
+pub enum ArrowError {
+    /// The server wrote an error into the body after a successful status line.
+    Server(str)
+    Corrupt(str)
+    BatchTooLarge(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArrowMessageKind {
+    Schema
+    Batch { rows: u64 }
+    End
+}
+
+/// One complete Arrow IPC message at the front of the framer's buffer.
+@derive(Copy, Eq, Show)
+pub struct ArrowMessage {
+    pub kind: ArrowMessageKind
+    pub len: u64
+}
+
+/// Splits an `ArrowStream` response into whole IPC messages without decoding any column data.
+pub struct ArrowFramer {
+    priv buf: std.bytes.Bytes
+    priv ended: bool = false
+}
+
+pub fn ArrowFramer.new() -> ArrowFramer {
+    ArrowFramer { buf: std.bytes.Bytes.with_capacity(1_048_576u64) }
+}
+
+pub fn ArrowFramer.push(mut f: ArrowFramer, chunk: [u8]) {
+    f.buf.push_bytes(chunk)
+}
+
+pub fn ArrowFramer.ended(f: ArrowFramer) -> bool {
+    f.ended
+}
+
+/// Bytes of the message returned by the last `peek`.
+pub fn ArrowFramer.message(f: ArrowFramer, msg: ArrowMessage) -> [u8] from { f } {
+    f.buf.view_of()[0u64..msg.len]
+}
+
+pub fn ArrowFramer.advance(mut f: ArrowFramer, msg: ArrowMessage) {
+    f.buf.consume(msg.len)
+    if msg.kind == .End {
+        f.ended = true
+    }
+}
+
+priv fn corrupt(e: arrow.Error) -> ArrowError {
+    ArrowError.Corrupt("invalid Arrow message: $e")
+}
+
+/// Returns the next complete message, or `.None` when more bytes are needed.
+pub fn ArrowFramer.peek(f: ArrowFramer) -> Option<ArrowMessage> fails { ArrowError } {
+    let src: [u8] = f.buf.view_of()
+    if f.ended || src.len() < 8u64 {
+        return .None
+    }
+    if std.bytes.load_u32_le(src, 0u64) != ARROW_CONTINUATION {
+        fail ArrowError.Server(server_text(src))
+    }
+    let meta_len: u64 = std.bytes.load_u32_le(src, 4u64).to_u64()
+    if meta_len == 0u64 {
+        return .Some(ArrowMessage { kind: .End, len: 8u64 })
+    }
+    if meta_len > ARROW_MAX_METADATA_BYTES {
+        fail ArrowError.Corrupt("Arrow metadata is too large ($meta_len bytes)")
+    }
+    let body_start: u64 = 8u64 + meta_len
+    if src.len() < body_start {
+        return .None
+    }
+    let (kind, body_len): (ArrowMessageKind, u64) = parse_metadata(src[8u64..body_start])?
+    if body_len > MAX_BATCH_BYTES {
+        fail ArrowError.BatchTooLarge(body_len)
+    }
+    let len: u64 = body_start + body_len
+    if src.len() < len {
+        return .None
+    }
+    .Some(ArrowMessage { kind, len })
+}
+
+priv fn parse_metadata(meta: [u8]) -> (ArrowMessageKind, u64) fails { ArrowError } {
+    let (tag, body_len, rows): (u8, i64, i64) = try {
+        let root: arrow.FbTable = arrow.FbTable.root(meta)?
+        let t: u8 = root.get_u8(6u64, 0u8)?
+        let b: i64 = root.get_i64(10u64, 0i64)?
+        let r: i64 = if t == ARROW_HEADER_BATCH {
+            match root.get_table(8u64)? {
+                .Some(rb) => rb.get_i64(4u64, 0i64)?
+                .None => -1i64
+            }
+        } else {
+            0i64
+        }
+        (t, b, r)
+    } catch {
+        e => fail corrupt(e)
+    }
+    if body_len < 0i64 || rows < 0i64 {
+        fail ArrowError.Corrupt("invalid Arrow message lengths")
+    }
+    if tag == ARROW_HEADER_SCHEMA {
+        return (.Schema, body_len.to_u64())
+    }
+    if tag == ARROW_HEADER_BATCH {
+        return (.Batch { rows: rows.to_u64() }, body_len.to_u64())
+    }
+    fail ArrowError.Corrupt("unexpected Arrow message type $tag")
+}
+
+/// Text left in the buffer when a stream stops early, which is where ClickHouse writes late errors.
+pub fn ArrowFramer.trailing_text(f: ArrowFramer) -> Option<str> {
+    let src: [u8] = f.buf.view_of()
+    let at: u64 = std.bytes.find(src, 0u64, src.len(), b"DB::Exception")
+    if at >= src.len() {
+        return .None
+    }
+    let start: u64 = if at > 32u64 { at - 32u64 } else { 0u64 }
+    let text: str = server_text(src[start..])
+    let code_at: u64 = text.find("Code: ") ?? 0u64
+    .Some(text[code_at..].clone())
+}
+
+priv fn server_text(src: [u8]) -> str {
+    let n: u64 = std.num.min(src.len(), SERVER_TEXT_MAX_BYTES)
+    let raw: str = std.text.from_utf8_lossy(src[0u64..n])
+    raw.replace("__exception__", "").trim().clone()
+}
+
+pub fn decode_schema(msg: [u8]) -> arrow.Schema fails { ArrowError } {
+    try {
+        let r: arrow.StreamReader = arrow.StreamReader.new(msg)?
+        r.schema().to_owned()
+    } catch {
+        e => fail corrupt(e)
+    }
+}
+
+pub fn decode_batch(schema: arrow.Schema, msg: [u8]) -> arrow.RecordBatch fails { ArrowError } {
+    try {
+        let options: arrow.IpcReadOptions = arrow.IpcReadOptions { max_decompressed_bytes: MAX_BATCH_BYTES * 8u64 }
+        let .Some(m) = arrow.parse_encapsulated_message(msg, 0u64, options)? else {
+            fail arrow.Error.UnexpectedEof
+        }
+        let root: arrow.FbTable = arrow.FbTable.root(msg[m.fb_start..m.fb_start + m.fb_len])?
+        let .Some(rb) = root.get_table(8u64)? else {
+            fail arrow.Error.InvalidBatch
+        }
+        let scratch: arrow.IpcDecompressScratch = arrow.IpcDecompressScratch.new()
+        let dicts: Vec<arrow.DictEntry> = []
+        arrow.decode_record_batch_ipc(schema, rb, msg[m.body_start..m.body_start + m.body_len], options, mut scratch, dicts.view_of())?
+    } catch {
+        e => fail corrupt(e)
+    }
+}
+
+priv fn float_cell(shown: str, value: f64) -> domain.CellValue {
+    // NaN and infinities have no JSON form, so they are kept as text.
+    if value != value || value - value != 0.0 {
+        return domain.CellValue.Text(shown.clone())
+    }
+    domain.CellValue.Float64(value)
+}
+
+/// Reads one cell. Text longer than `inline_limit` becomes a preview whose `BlobRef.id` is the
+/// one-based column number; `cell_bytes` returns the full value.
+pub fn cell_at(batch: arrow.RecordBatch, row: u64, col: u64, type_name: str, inline_limit: u64) -> domain.CellValue {
+    let arr: view arrow.Array = batch.column(col)
+    if row >= arr.len() || arr.is_null(row) {
+        return domain.CellValue.Null
+    }
+    match arr {
+        .Boolean(b) => domain.CellValue.Bool(b.value(row))
+        .Primitive(p) => match p.data_type() {
+            .UInt8 => if is_ch_bool(unwrap_ch_type(type_name)) {
+                domain.CellValue.Bool(p.u8_at(row) != 0u8)
+            } else {
+                domain.CellValue.Int64(p.u8_at(row).to_i64())
+            }
+            .Int8 => domain.CellValue.Int64(p.i8_at(row).to_i64())
+            .Int16 => domain.CellValue.Int64(p.i16_at(row).to_i64())
+            .UInt16 => domain.CellValue.Int64(p.u16_at(row).to_i64())
+            .Int32 => domain.CellValue.Int64(p.i32_at(row).to_i64())
+            .UInt32 => domain.CellValue.Int64(p.u32_at(row).to_i64())
+            .Int64 => domain.CellValue.Int64(p.i64_at(row))
+            .UInt64 => {
+                let n: u64 = p.u64_at(row)
+                if n > 9_223_372_036_854_775_807u64 {
+                    domain.CellValue.Text("$n")
+                } else {
+                    domain.CellValue.Int64(n.to_i64())
+                }
+            }
+            .Float32 => {
+                // Go through the shortest decimal form so 1.6 does not show as 1.600000023841858.
+                let shown: str = "${p.f32_at(row)}"
+                float_cell(shown, std.num.parse_f64(shown) ?? p.f32_at(row).to_f64())
+            }
+            .Float64 => float_cell("${p.f64_at(row)}", p.f64_at(row))
+            _ => domain.CellValue.Text("[unsupported ${type_name}]")
+        }
+        .Binary(b) => {
+            let raw: [u8] = b.bytes_at(row)
+            if raw.len() > inline_limit {
+                domain.CellValue.Blob(domain.BlobRef {
+                    id: col + 1u64
+                    byte_len: raw.len()
+                    preview: make_utf8_preview(raw, DEFAULT_PREVIEW_BYTES)
+                    truncated: true
+                })
+            } else {
+                domain.CellValue.Text(std.text.from_utf8_lossy(raw))
+            }
+        }
+        _ => domain.CellValue.Text("[unsupported ${type_name}]")
+    }
+}
+
+/// Full bytes of a text cell, or `.None` when the column is not text or the cell is null.
+pub fn cell_bytes(batch: arrow.RecordBatch, row: u64, col: u64) -> Option<Vec<u8>> {
+    let arr: view arrow.Array = batch.column(col)
+    if row >= arr.len() || arr.is_null(row) {
+        return .None
+    }
+    match arr {
+        .Binary(b) => .Some(b.bytes_at(row).to_vec())
+        _ => .None
+    }
+}
