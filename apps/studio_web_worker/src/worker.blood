@@ -120,7 +120,13 @@ priv fn run_command(handle: u64, raw: [u8], now_ms: u64) needs { Browser, std.sy
         std.json.Bad { .. } => .None
     }
     if cmd is .Some(c) {
-        s.command(c, now_ms)
+        if c.kind == "save_cell" {
+            // Sent as bytes, because a value need not be valid text.
+            let head: result_session.Event = result_session.Event { kind: "text", id: c.id, format: "file" }
+            Browser.post_text(std.bytes.of_str(std.json.encode(head)).view_of(), s.cell_bytes(c.id, c.row, c.col).view_of())
+        } else {
+            s.command(c, now_ms)
+        }
     }
     deliver(mut s)
     std.hot.box_put<result_session.Session>(handle, move s)

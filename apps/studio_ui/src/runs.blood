@@ -303,6 +303,7 @@ pub fn StudioApp.begin_run(mut app: StudioApp, id: u64, now: u64, target_page: u
     app.workspaces[wi].tabs[ti].mark = .None
     app.workspaces[wi].tabs[ti].is_error = false
     app.error_toast = .None
+    app.flash_text = ""
     app.workspaces[wi].tabs[ti].run = .Some(RunState {
         id
         started_ms: now

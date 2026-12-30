@@ -17,6 +17,25 @@ pub struct WebResults {
     priv json_seq: u64 = 0u64
     /// Running statements that change tables.
     priv schema_changes: Vec<u64> = []
+    cell: Option<CellView> = .None
+}
+
+/// A long value opened from the grid, read one window at a time.
+@derive(std.Json)
+pub struct CellView {
+    priv id: u64
+    priv row: u64
+    priv col: u64
+    pub title: str
+    pub file_name: str
+    pub offset: u64 = 0u64
+    pub total: u64 = 0u64
+    pub size: str = ""
+    pub range: str = ""
+    pub text: str = ""
+    pub error: str = ""
+    /// Changes whenever `text` does.
+    pub revision: u64 = 0u64
 }
 
 priv const UNAVAILABLE_TEXT: str = "Query results need a browser with private file storage. Private windows in some browsers do not have it."
@@ -162,6 +181,8 @@ pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
             cancel_run(mut app, mut w)
         } else if act.kind == "search_result" {
             start_search(mut app, mut w)
+        } else if act.kind == "inspect_cell" {
+            open_cell(app, mut w, act.row, act.col)
         } else if act.kind == "load_result_json" {
             request_text(app, mut w, "json", JSON_MAX_ROWS)
         } else {
@@ -279,18 +300,28 @@ pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move 
         for id in ev.ids {
             app.mark_released(id)
         }
+        if w.cell is .Some(c) {
+            if ev.ids.contains(c.id) {
+                w.cell = .None
+            }
+        }
+    } else if ev.kind == "cell" {
+        show_cell_window(mut w, ev)
     } else if ev.kind == "usage" {
         app.results_bytes = ev.bytes
     }
 }
 
-/// Applies copied or JSON text. The page puts copied text on the clipboard itself.
+/// Applies copied or JSON text. The page puts copied text on the clipboard itself, and saves files.
 pub fn apply_result_text(mut app: studio_ui.StudioApp, mut w: WebResults, ev: result_session.Event, move text: str) {
     let (wi, ti): (u64, u64) = active_tab_at(app)
     if ev.format == "json" {
         if ev.seq == w.json_seq && app.workspaces[wi].tabs[ti].store_id == .Some(ev.id) {
             app.set_result_json(if ev.detail.is_empty() { move text } else { "" })
         }
+        return
+    }
+    if ev.format == "file" {
         return
     }
     if !ev.detail.is_empty() {
@@ -314,6 +345,125 @@ pub fn results_lost(mut app: studio_ui.StudioApp, mut w: WebResults) {
     w.visible_sent = .None
     w.asked = .None
     w.schema_changes = []
+    w.cell = .None
+}
+
+priv fn open_cell(app: studio_ui.StudioApp, mut w: WebResults, row: u64, col: u64) {
+    let tab: studio_ui.QueryTab = app.active_tab_view()
+    let .Some(id) = tab.store_id else {
+        return
+    }
+    let .Some(res) = tab.result else {
+        return
+    }
+    let .Some(p) = tab.paged else {
+        return
+    }
+    if row >= res.rows.len() || row >= p.window.len() || col >= res.rows[row].len() || !(res.rows[row][col] is .Blob(_)) {
+        return
+    }
+    let name: str = res.columns[col].name.clone()
+    let row_id: u64 = p.window[row]
+    w.cell = .Some(CellView { id, row: row_id, col, title: "$name (row ${row_id + 1u64})", file_name: "${safe_file_name(name)}-row-${row_id + 1u64}.txt" })
+    w.send(result_session.Command { kind: "cell", id, row: row_id, col })
+}
+
+priv fn safe_file_name(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..std.num.min(name.len(), 64u64) {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    out.into_str_lossy()
+}
+
+priv fn show_cell_window(mut w: WebResults, ev: result_session.Event) {
+    let .Some(c) = std.mem.replace(mut w.cell, .None) else {
+        return
+    }
+    if c.id == ev.id {
+        c.error = ev.detail.clone()
+        if ev.detail.is_empty() {
+            c.offset = ev.offset
+            c.total = ev.total
+            c.text = ev.text.clone()
+            c.revision += 1u64
+            c.size = studio_ui.format_byte_size(ev.total)
+            c.range = "Bytes ${studio_ui.group_digits(ev.offset)} to ${studio_ui.group_digits(ev.offset + ev.text.len())} of ${studio_ui.group_digits(ev.total)}"
+        }
+    }
+    w.cell = .Some(move c)
+}
+
+pub const CELL_CLOSE: u32 = 0u32
+pub const CELL_START: u32 = 1u32
+pub const CELL_BACK: u32 = 2u32
+pub const CELL_FORWARD: u32 = 3u32
+pub const CELL_END: u32 = 4u32
+pub const CELL_SAVE: u32 = 5u32
+
+pub fn cell_command(mut w: WebResults, command: u32) {
+    let .Some(c) = std.mem.replace(mut w.cell, .None) else {
+        return
+    }
+    if command == CELL_CLOSE {
+        return
+    }
+    let step: u64 = result_session.CELL_WINDOW_BYTES
+    if command == CELL_SAVE {
+        w.send(result_session.Command { kind: "save_cell", id: c.id, row: c.row, col: c.col })
+    } else {
+        let last: u64 = if c.total > step { c.total - step } else { 0u64 }
+        let to: u64 = if command == CELL_BACK {
+            c.offset - std.num.min(c.offset, step)
+        } else if command == CELL_FORWARD {
+            std.num.min(c.offset + step, last)
+        } else if command == CELL_END {
+            last
+        } else {
+            0u64
+        }
+        w.send(result_session.Command { kind: "cell", id: c.id, row: c.row, col: c.col, offset: to })
+    }
+    w.cell = .Some(move c)
+}
+
+/// The open value as JSON, or 0 bytes when none is open. Returns the length needed.
+@export("studio_cell_state")
+pub fn studio_cell_state(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let n: u64 = 0u64
+    if sess.results.cell is .Some(c) {
+        let raw: Vec<u8> = std.bytes.of_str(std.json.encode(c))
+        n = raw.len()
+        if n <= out.len() {
+            for i in 0u64..n {
+                out[i] = raw[i]
+            }
+        }
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n.to_u32()
+}
+
+/// Changes when the open value does, so the page only reads it then. 0 when none is open.
+@export("studio_cell_revision")
+pub fn studio_cell_revision(handle: u64) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let n: u64 = match sess.results.cell {
+        .Some(c) => c.revision * 2u64 + 1u64 + (if c.error.is_empty() { 0u64 } else { 1u64 })
+        .None => 0u64
+    }
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n.to_u32()
+}
+
+@export("studio_cell_command")
+pub fn studio_cell_command(handle: u64, command: u32) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    cell_command(mut sess.results, command)
+    std.hot.box_put<StudioSession>(handle, move sess)
 }
 
 @export("studio_results_event")
@@ -335,6 +485,7 @@ pub fn studio_results_event(handle: u64, raw: [u8]) -> u32 {
     ok
 }
 
+/// Returns 1 when the text is for the clipboard, and 2 when it is a file to save.
 @export("studio_results_text")
 pub fn studio_results_text(handle: u64, raw: [u8], text: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
@@ -343,16 +494,16 @@ pub fn studio_results_text(handle: u64, raw: [u8], text: [u8]) -> u32 {
     } catch {
         std.json.Bad { .. } => .None
     }
-    let is_copy: u32 = if ev is .Some(e) {
+    let use_for: u32 = if ev is .Some(e) {
         let body: str = if e.format == "json" { std.text.from_utf8_lossy(text) } else { "" }
         apply_result_text(mut sess.app, mut sess.results, e, move body)
-        if e.format == "copy" { 1u32 } else { 0u32 }
+        if e.format == "copy" { 1u32 } else if e.format == "file" { 2u32 } else { 0u32 }
     } else {
         0u32
     }
     settle(mut sess)
     std.hot.box_put<StudioSession>(handle, move sess)
-    is_copy
+    use_for
 }
 
 @export("studio_results_lost")

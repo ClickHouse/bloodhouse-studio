@@ -202,3 +202,34 @@ test "without private file storage a run explains why instead of failing silentl
         assert r.fetches.is_empty()
     }
 }
+
+test "a long value opens in a viewer that moves through it" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        let long: str = "start"
+        for _i in 0u64..20_000u64 {
+            long.push("0123456789")
+        }
+        long.push("end")
+        r.run("SELECT t FROM long")
+        let raw: Vec<u8> = result_store.encode_rows([result_view.column_tag(0u64, domain.ColumnMeta { name: "my text", data_type: "String", nullable: false })], [[domain.CellValue.Text("short")], [.Text(long.clone())]])?
+        assert r.session.chunk(1u64, raw.view_of(), 1u64)
+        r.session.finished(1u64, 200u32, "", 1u64)
+        r.pump()
+        r.app.dispatch(studio_ui.Msg.InspectCell(0u64, 0u64))
+        r.pump()
+        assert r.web.cell.is_none()
+        r.app.dispatch(studio_ui.Msg.InspectCell(1u64, 0u64))
+        r.pump()
+        assert r.web.cell is .Some(c) && c.text.starts_with("start0123") && c.title == "my text (row 2)"
+        assert r.web.cell is .Some(n) && n.file_name == "my_text-row-2.txt" && n.range == "Bytes 0 to 65,536 of 200,008"
+        cell_command(mut r.web, CELL_END)
+        r.pump()
+        assert r.web.cell is .Some(e) && e.text.ends_with("789end")
+        cell_command(mut r.web, CELL_FORWARD)
+        r.pump()
+        assert r.web.cell is .Some(f) && f.text.ends_with("789end")
+        cell_command(mut r.web, CELL_CLOSE)
+        assert r.web.cell.is_none()
+    }
+}

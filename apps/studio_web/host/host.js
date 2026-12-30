@@ -1031,6 +1031,66 @@ async function boot() {
     finally { ex.blood_free(p, size); }
   }
 
+  const cellDialog = document.getElementById("cell-dialog");
+  const cellPart = (name) => document.getElementById(`cell-${name}`);
+  let cellRevision = 0;
+  let cellFileName = "value.txt";
+
+  function syncCell() {
+    const revision = ex.studio_cell_revision(handle) >>> 0;
+    if (revision === cellRevision) return;
+    cellRevision = revision;
+    if (!revision) {
+      if (cellDialog.open) cellDialog.close();
+      cellPart("text").value = "";
+      return;
+    }
+    let n = ex.studio_cell_state(handle, editPtr, editCap) >>> 0;
+    let json;
+    if (n <= editCap) {
+      json = dec.decode(new Uint8Array(ex.memory.buffer, editPtr, n));
+    } else {
+      const p = alloc(n);
+      ex.studio_cell_state(handle, p, n);
+      json = dec.decode(new Uint8Array(ex.memory.buffer, p, n));
+      ex.blood_free(p, n);
+    }
+    const cell = JSON.parse(json);
+    cellFileName = cell.file_name;
+    cellPart("title").textContent = cell.title;
+    cellPart("size").textContent = cell.size;
+    cellPart("range").textContent = cell.range;
+    cellPart("note").textContent = cell.error;
+    cellPart("text").value = cell.text;
+    cellPart("text").scrollTop = 0;
+    if (!cellDialog.open) cellDialog.showModal();
+  }
+
+  cellDialog.addEventListener("click", (event) => {
+    const command = event.target.closest?.("button[data-cell]")?.dataset.cell;
+    if (command === undefined) return;
+    ex.studio_cell_command(handle, Number(command));
+    requestRender();
+  });
+  cellDialog.addEventListener("close", () => {
+    ex.studio_cell_command(handle, 0);
+    canvas.focus?.();
+    requestRender();
+  });
+  cellPart("copy").addEventListener("click", async () => {
+    const text = cellPart("text").value;
+    const ok = await writeClipboardFallback(text);
+    cellPart("note").textContent = ok ? "Copied" : "Clipboard copy blocked by browser";
+  });
+
+  function saveFile(bytes, name) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([bytes], { type: "text/plain" }));
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+
   let frame = 0;
   // Draws once per frame, however many messages arrived, and keeps going while something moves.
   function requestRender() {
@@ -1061,8 +1121,9 @@ async function boot() {
       requestRender();
     },
     onText(event, text) {
-      const isCopy = writeRaw(event, (p, n) => writeRaw(text, (tp, tn) => ex.studio_results_text(handle, p, n, tp, tn)));
-      if (isCopy) {
+      const use = writeRaw(event, (p, n) => writeRaw(text, (tp, tn) => ex.studio_results_text(handle, p, n, tp, tn)));
+      if (use === 2) saveFile(text, cellFileName);
+      if (use === 1) {
         if (text.length) copyReady?.resolve(dec.decode(text));
         else copyReady?.reject(new Error("empty"));
         copyReady = null;
@@ -1266,7 +1327,7 @@ async function boot() {
             await copyWhenReady();
           } else if (act.kind === "copy" || act.kind === "copy_result_json") {
             const text = act.kind === "copy_result_json"
-              ? document.getElementById("result-json")?.value : act.copy_text;
+              ? readResultJson() : act.copy_text;
             let ok = false;
             if (text) {
               ok = copyClipboardSync(text);
@@ -1341,6 +1402,7 @@ async function boot() {
     syncEditors();
     syncCompletion();
     syncDialog();
+    syncCell();
     sendCommands();
     if (ex.studio_needs_tick(handle)) requestRender();
     window.__bloodhouse_studio = {
@@ -1611,44 +1673,69 @@ async function boot() {
     }
   }
 
-  function highlightResultJson(box, control) {
-    if (!ex.studio_json_tones) return;
-    const text = control.value;
+  // Lines per block. Only blocks near the visible part are laid out and coloured, so a long document
+  // opens as fast as a short one.
+  const JSON_BLOCK_LINES = 200;
+  const JSON_TONES = ["", "string", "number", "boolean", "null"];
+
+  function colourJsonBlock(block) {
+    const text = block.textContent;
     const count = withText(text, (p, len) => ex.studio_json_tones(p, len, editPtr, editCap));
-    if (!count) return;
-    const tones = new Uint8Array(ex.memory.buffer, editPtr, count);
-    const classes = ["", "string", "number", "boolean", "null"];
-    const colors = document.createElement("pre");
-    colors.className = "json-colors";
-    colors.setAttribute("aria-hidden", "true");
+    const lines = text.split("\n");
+    if (!count || lines.length !== count) return;
+    const tones = new Uint8Array(ex.memory.buffer, editPtr, count).slice();
+    const parts = document.createDocumentFragment();
     const token = (tone, value) => {
       const span = document.createElement("span");
       span.className = tone;
       span.textContent = value;
-      colors.append(span);
+      parts.append(span);
     };
-    // Blood emits one property per line. Only an unescaped quote ends a key.
-    const lines = text.split("\n");
-    if (lines.length !== count) return;
     for (let i = 0; i < count; i++) {
       const line = lines[i];
-      if (i) colors.append("\n");
+      if (i) parts.append("\n");
       if (!tones[i]) {
-        colors.append(line);
+        parts.append(line);
         continue;
       }
+      // Blood emits one property per line. Only an unescaped quote ends a key.
       const key = /^\s*"(?:[^"\\]|\\.)*"(?=: )/.exec(line)?.[0];
       if (!key) return;
       token("key", key);
-      colors.append(": ");
+      parts.append(": ");
       const comma = line.endsWith(",");
-      token(classes[tones[i]], line.slice(key.length + 2, comma ? -1 : undefined));
-      if (comma) colors.append(",");
+      token(JSON_TONES[tones[i]], line.slice(key.length + 2, comma ? -1 : undefined));
+      if (comma) parts.append(",");
     }
-    box.append(colors);
-    control.addEventListener("scroll", () => {
-      colors.scrollTop = control.scrollTop;
-      colors.scrollLeft = control.scrollLeft;
+    block.replaceChildren(parts);
+  }
+
+  function createJsonView(control) {
+    control.id = "result-json";
+    control.tabIndex = 0;
+    control.setAttribute("role", "region");
+    control.setAttribute("aria-label", "Query results as JSON");
+    const lines = readResultJson().split("\n");
+    const near = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        near.unobserve(entry.target);
+        colourJsonBlock(entry.target);
+      }
+    }, { root: control, rootMargin: "800px" });
+    for (let i = 0; i < lines.length; i += JSON_BLOCK_LINES) {
+      const part = lines.slice(i, i + JSON_BLOCK_LINES);
+      const block = document.createElement("pre");
+      block.textContent = part.join("\n");
+      block.style.containIntrinsicSize = `auto ${part.length * 1.6}em`;
+      control.append(block);
+      near.observe(block);
+    }
+    control.addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        getSelection().selectAllChildren(control);
+      }
     });
   }
 
@@ -1657,15 +1744,10 @@ async function boot() {
     const box = document.createElement("div");
     box.className = "edit-box";
     box.dataset.kind = kind;
-    const control = document.createElement(kind === 1 || kind === 7 ? "textarea" : "input");
+    const control = document.createElement(kind === 7 ? "div" : kind === 1 ? "textarea" : "input");
     const edit = { box, control, kind, index };
     if (kind === 7) {
-      control.id = "result-json";
-      control.setAttribute("aria-label", "Query results as JSON");
-      control.readOnly = true;
-      control.spellcheck = false;
-      control.value = readResultJson();
-      highlightResultJson(box, control);
+      createJsonView(control);
       box.append(control);
       document.body.append(box);
       return edit;

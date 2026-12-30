@@ -24,7 +24,7 @@ pub struct QueryRequest {
 /// Page to worker. `kind` says which fields matter.
 @derive(Eq, Show, std.Json)
 pub struct Command {
-    /// `start`, `stop`, `live`, `page`, `search`, `text`, `cell` or `clear`.
+    /// `start`, `stop`, `live`, `page`, `search`, `text`, `cell`, `save_cell` or `clear`.
     pub kind: str
     pub id: u64 = 0u64
     pub request: Option<QueryRequest> = .None

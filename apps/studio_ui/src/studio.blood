@@ -198,6 +198,8 @@ pub struct PendingAction {
     pub view: result_view.GridView = result_view.GridView {}
     pub view_columns: Vec<domain.ColumnMeta> = []
     pub target_page: u64 = 0
+    pub row: u64 = 0
+    pub col: u64 = 0
 }
 
 pub struct QueryTab {
@@ -5907,7 +5909,12 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                     }
                 }
             }
-            .InspectCell(_, _) => ()
+            .InspectCell(row, col) => {
+                // Only hosts that keep rows on disk have longer values than the grid shows.
+                if s.tracks_runs {
+                    s.pending_actions.push(PendingAction { kind: "inspect_cell", row, col })
+                }
+            }
             .SortColumn(col) => sort_column(mut s, col)
             .OpenCellMenu(row, col, x, y) => open_cell_menu(mut s, row, col, x, y)
             .CloseCellMenu => s.cell_menu = .None
