@@ -1,6 +1,22 @@
-.DS_Store
-
-# Build outputs (see README build steps)
+.blood/
+target/
+build/
+decisions.tsv
+.audit/
+*.wasm
+*.o
+*.dylib
+*.a
 /bloodhouse-studio-server
 /apps/studio_desktop/bloodhouse-studio
-/apps/studio_web/host/studio.wasm
+.DS_Store
+
+# Local credentials and Bloodhouse Studio keystores
+.env
+.env.*
+!.env.example
+*.bbks
+*.pem
+*.key
+*.p12
+*.pfx
