@@ -5,7 +5,7 @@
 
 ## Context
 
-BloodBaas requires Post-Quantum Cryptography (NIST FIPS 203/204/205) across transport, at-rest secrets, query integrity, and session/MCP capability tokens. Blood `0.0.23` provides 256-bit symmetric primitives (`AES-256-GCM`, `BLAKE3`, `Argon2id`, `std.crypto.Wipe`), but does not ship native `ML-KEM` or `ML-DSA` and explicitly marks its built-in crypto/TLS modules as unaudited and unsuitable for production. The target host already provides audited OpenSSL 4.1.1 with native `X25519MLKEM768`, `ML-KEM-512/768/1024`, `ML-DSA-44/65/87`, and `SLH-DSA`.
+Bloodhouse Studio requires Post-Quantum Cryptography (NIST FIPS 203/204/205) across transport, at-rest secrets, query integrity, and session/MCP capability tokens. Blood `0.0.23` provides 256-bit symmetric primitives (`AES-256-GCM`, `BLAKE3`, `Argon2id`, `std.crypto.Wipe`), but does not ship native `ML-KEM` or `ML-DSA` and explicitly marks its built-in crypto/TLS modules as unaudited and unsuitable for production. The target host already provides audited OpenSSL 4.1.1 with native `X25519MLKEM768`, `ML-KEM-512/768/1024`, `ML-DSA-44/65/87`, and `SLH-DSA`.
 
 ## Decision
 
@@ -13,7 +13,7 @@ Isolate all asymmetric, TLS, and post-quantum cryptography inside `pkg/pqc` behi
 - **Defaults (NIST Level 3, configurable to Level 5):**
   - Transport: Hybrid TLS 1.3 `X25519MLKEM768` (fallback `SecP256r1MLKEM768`).
   - At-rest Key Envelopes: `ML-KEM-768` + `AES-256-GCM` with record-bound AAD.
-  - Integrity & tokens: `ML-DSA-65` Query Signatures and short-lived BloodBaas capability tokens.
+  - Integrity & tokens: `ML-DSA-65` Query Signatures and short-lived Bloodhouse Studio capability tokens.
   - External OIDC JWKS verification: OpenSSL 4.1 supporting `RS256`, `ES256`, `Ed25519`, and `ML-DSA-65`.
 - Provide a deterministic `PqcCrypto.Test` layer for fast unit tests and `pkg/verify` checks.
 - Track the OpenSSL C FFI boundary in `.project/convert-to-blood.md` so it can be replaced with a single layer swap once audited pure-Blood PQC/TLS implementations exist.

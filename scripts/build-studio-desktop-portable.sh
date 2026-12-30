@@ -4,8 +4,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-out="${1:-$root/apps/studio_desktop/bloodbaas-studio}"
-work="${BLOODBAAS_OPENSSL_BUILD_DIR:-${TMPDIR:-/tmp}/bloodbaas-studio-portable/openssl-4.1.1}"
+out="${1:-$root/apps/studio_desktop/bloodhouse-studio}"
+work="${BLOODHOUSE_STUDIO_OPENSSL_BUILD_DIR:-${TMPDIR:-/tmp}/bloodhouse-studio-portable/openssl-4.1.1}"
 version="4.1.1"
 archive="$work/openssl-$version.tar.gz"
 source_dir="$work/openssl-$version"
@@ -39,7 +39,7 @@ if [[ ! -f "$source_dir/libssl.a" || ! -f "$source_dir/libcrypto.a" ]]; then
     )
 fi
 
-wrapper="$(mktemp "${TMPDIR:-/tmp}/bloodbaas-studio-clang.XXXXXX")"
+wrapper="$(mktemp "${TMPDIR:-/tmp}/bloodhouse-studio-clang.XXXXXX")"
 trap 'rm -f "$wrapper"' EXIT
 cat > "$wrapper" <<EOF
 #!/usr/bin/env python3

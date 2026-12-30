@@ -411,8 +411,8 @@ priv layer ConcurrentClickHouseApp(move store: ConcurrentChStore): http.App {
             std.sync.WaitFlag.close(move window_wait)
             return http.Response.ok("[\"max_ver\"]\n[\"UInt64\"]\n[\"$max_v\"]\n")
         }
-        if body.starts_with("INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n") {
-            let prefix_len: u64 = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n".len()
+        if body.starts_with("INSERT INTO _bloodhouse_studio.saved_queries FORMAT JSONEachRow\n") {
+            let prefix_len: u64 = "INSERT INTO _bloodhouse_studio.saved_queries FORMAT JSONEachRow\n".len()
             let json_part: str = body[prefix_len..body.len()].trim()
             let cur: std.json.Cursor = std.json.Cursor.new(json_part)
             let parsed: Option<(str, u64)> = try {
@@ -620,7 +620,7 @@ test "saved services seed built-in profiles, validate/probe on save, redact pass
 
             let profiles: ConfiguredProfiles = ConfiguredProfiles {
                 postgres: .Some(engine.PostgresTarget {
-                    url: "postgres://bloodbaas:pg_secret_pw@127.0.0.1:5432/bloodbaas"
+                    url: "postgres://bloodhouse-studio:pg_secret_pw@127.0.0.1:5432/bloodhouse-studio"
                 })
                 clickhouse: .Some(engine.ClickHouseTarget {
                     base_url: "http://127.0.0.1:8123"
@@ -647,8 +647,8 @@ test "saved services seed built-in profiles, validate/probe on save, redact pass
                 assert seeded[0].engine == .Postgres
                 assert seeded[0].host == "127.0.0.1"
                 assert seeded[0].port == 5432u16
-                assert seeded[0].user == "bloodbaas"
-                assert seeded[0].database == "bloodbaas"
+                assert seeded[0].user == "bloodhouse-studio"
+                assert seeded[0].database == "bloodhouse-studio"
                 assert seeded[0].builtin
                 assert !seeded[0].target_summary.contains("pg_secret_pw")
 

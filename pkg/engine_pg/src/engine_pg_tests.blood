@@ -1,7 +1,7 @@
 namespace engine_pg
 
 priv fn test_secure_map() -> std.SecureMap<str, str> {
-    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_pg_tk1"))
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bhstudio_pg_tk01"))
 }
 
 priv fn seed_sample_tables() needs { sql.Db } fails { sql.Error } {
@@ -20,21 +20,21 @@ priv fn seed_sample_tables() needs { sql.Db } fails { sql.Error } {
 }
 
 test "postgres DDL constants, invalidation payload, and URL config parsing" {
-    assert NOTIFY_CHANNEL == "bloodbaas_query_invalidated"
-    assert PG_BOOTSTRAP_SQL.contains("CREATE SCHEMA IF NOT EXISTS _bloodbaas")
-    assert PG_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries")
+    assert NOTIFY_CHANNEL == "bloodhouse_studio_query_invalidated"
+    assert PG_BOOTSTRAP_SQL.contains("CREATE SCHEMA IF NOT EXISTS _bloodhouse_studio")
+    assert PG_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodhouse_studio.saved_queries")
     assert PG_BOOTSTRAP_SQL.contains("PRIMARY KEY (name, version)")
-    assert SQLITE_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodbaas_saved_queries")
+    assert SQLITE_BOOTSTRAP_SQL.contains("CREATE TABLE IF NOT EXISTS _bloodhouse_studio_saved_queries")
 
     let payload: str = invalidation_payload("active_users", 3)
     assert payload == "{\"engine\":\"postgres\",\"name\":\"active_users\",\"version\":3}"
 
-    let cfg: sql.pg.PoolConfig = parse_pg_config("postgres://bloodbaas:s3cret@db.internal:5433/prod?sslmode=require&application_name=bloodbaas")?
+    let cfg: sql.pg.PoolConfig = parse_pg_config("postgres://bloodhouse-studio:s3cret@db.internal:5433/prod?sslmode=require&application_name=bloodhouse-studio")?
     assert cfg.pg.host == "db.internal"
     assert cfg.pg.port == 5433u16
-    assert cfg.pg.user == "bloodbaas"
+    assert cfg.pg.user == "bloodhouse-studio"
     assert cfg.pg.database == "prod"
-    assert cfg.pg.application_name == "bloodbaas"
+    assert cfg.pg.application_name == "bloodhouse-studio"
 
     let bad_scheme: Result<sql.pg.PoolConfig, engine.Error> = try parse_pg_config("mysql://user:pass@localhost/db")
     assert bad_scheme is .Err(.ConnectionFailed(_))
@@ -237,9 +237,9 @@ test "direct DB SQL tampering fails closed on get_query and list_queries" {
             let verified: domain.SavedQuery = engine.QueryEngine.get_query("safe_lookup", .None)?
             assert verified.sql == saved.sql
 
-            // Direct DB-side tampering bypassing BloodBaas API
+            // Direct DB-side tampering bypassing Bloodhouse Studio API
             let changed: i64 = sql.exec(
-                "UPDATE _bloodbaas_saved_queries SET sql_text = ?1 WHERE name = ?2",
+                "UPDATE _bloodhouse_studio_saved_queries SET sql_text = ?1 WHERE name = ?2",
                 [sql.text("SELECT 999"), sql.text("safe_lookup")],
             )?
             assert changed == 1
@@ -253,7 +253,7 @@ test "direct DB SQL tampering fails closed on get_query and list_queries" {
 
             // Restore sql_text, then tamper policy_json (escalating Authenticated -> Public)
             let _ = sql.exec(
-                "UPDATE _bloodbaas_saved_queries SET sql_text = ?1, policy_json = ?2 WHERE name = ?3",
+                "UPDATE _bloodhouse_studio_saved_queries SET sql_text = ?1, policy_json = ?2 WHERE name = ?3",
                 [sql.text(saved.sql), sql.text(std.json.encode(domain.AccessPolicy.Public)), sql.text("safe_lookup")],
             )?
             let policy_tamper_err: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("safe_lookup", .None)
@@ -261,7 +261,7 @@ test "direct DB SQL tampering fails closed on get_query and list_queries" {
 
             // Restore policy_json, then strip sig_hex -> missing signature fails closed
             let _ = sql.exec(
-                "UPDATE _bloodbaas_saved_queries SET policy_json = ?1, sig_hex = '' WHERE name = ?2",
+                "UPDATE _bloodhouse_studio_saved_queries SET policy_json = ?1, sig_hex = '' WHERE name = ?2",
                 [sql.text(std.json.encode(saved.policy)), sql.text("safe_lookup")],
             )?
             let missing_sig_err: Result<domain.SavedQuery, engine.Error> = try engine.QueryEngine.get_query("safe_lookup", .None)
@@ -299,7 +299,7 @@ test "postgres dialect issues pg_notify and information_schema SQL via sql.Recor
             // 2) BEGIN transaction
             // 3) SELECT COALESCE(MAX(version), 0) + 1
             // 4) SELECT db_now_ms
-            // 5) INSERT INTO _bloodbaas.saved_queries
+            // 5) INSERT INTO _bloodhouse_studio.saved_queries
             // 6) COMMIT transaction
             // 7) SELECT pg_notify($1, $2)
             sql.RecorderCtrl.push_rows(sql.Rows { columns: ["QUERY PLAN"], items: [] })

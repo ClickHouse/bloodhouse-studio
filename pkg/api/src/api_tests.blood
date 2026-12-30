@@ -417,7 +417,7 @@ test "tampered or unsigned Saved Query fails closed with zero SQL executions" {
 test "auth capability token exchange and static studio serving" {
     provide { std.sys.MemFs, pqc.PqcCrypto.OpenSsl } {
         std.sys.Fs.make_dir_all("/studio")?
-        std.sys.write_text("/studio/index.html", "<!doctype html><h1>BloodBaas Studio</h1>")?
+        std.sys.write_text("/studio/index.html", "<!doctype html><h1>Bloodhouse Studio</h1>")?
         std.sys.write_text("/studio/host.js", "console.log('blood-studio');")?
 
         let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "test-k6")?
@@ -447,7 +447,7 @@ test "auth capability token exchange and static studio serving" {
 
                         let index_resp: http.ClientResponse = loopback_get("http://localhost/")?
                         assert index_resp.status == 200u16
-                        assert resp_text(index_resp)?.contains("BloodBaas Studio")
+                        assert resp_text(index_resp)?.contains("Bloodhouse Studio")
                         assert index_resp.header("X-Frame-Options") == .Some("DENY")
                         assert index_resp.header("X-Content-Type-Options") == .Some("nosniff")
                         assert index_resp.header("Referrer-Policy") == .Some("no-referrer")
@@ -926,7 +926,7 @@ priv layer LocalTestIdpApp(disc_json: str, jwks_json: str): http.App {
 test "real OIDC AuthVerifier guards both connection test and switch for missing, invalid, non-admin, and admin tokens" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, pqc.PqcCrypto.OpenSsl } {
         let issuer: str = "https://idp.example.test"
-        let audience: str = "bloodbaas-api"
+        let audience: str = "bloodhouse-studio-api"
         let (idp_pk, idp_sk) = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "oidc-idp-1")?.into_parts()
         defer idp_sk.wipe()
 
@@ -948,12 +948,12 @@ test "real OIDC AuthVerifier guards both connection test and switch for missing,
         let viewer_jwt: str = sign_oidc_test_jwt(
             idp_sk,
             valid_hdr,
-            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|viewer\",\"roles\":[\"analyst\"],\"exp\":3600}",
+            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|viewer\",\"roles\":[\"analyst\"],\"exp\":3600}",
         )?
         let admin_jwt: str = sign_oidc_test_jwt(
             idp_sk,
             valid_hdr,
-            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|admin\",\"roles\":[\"admin\"],\"exp\":3600}",
+            "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|admin\",\"roles\":[\"admin\"],\"exp\":3600}",
         )?
         let wrong_aud_jwt: str = sign_oidc_test_jwt(
             idp_sk,
@@ -1102,9 +1102,9 @@ priv fn FakeServiceRouterHandle.new() -> FakeServiceRouterHandle {
                     engine: .Postgres
                     host: "127.0.0.1"
                     port: 5432u16
-                    user: "bloodbaas"
-                    database: "bloodbaas"
-                    target_summary: "postgres://bloodbaas@127.0.0.1:5432/bloodbaas"
+                    user: "bloodhouse-studio"
+                    database: "bloodhouse-studio"
+                    target_summary: "postgres://bloodhouse-studio@127.0.0.1:5432/bloodhouse-studio"
                     builtin: true
                 },
             ]

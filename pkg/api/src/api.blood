@@ -352,7 +352,7 @@ pub struct VerifiedCache {
 }
 
 pub fn derive_sip_key(seed: [u8]) -> std.crypto.SipKey {
-    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-api-securemap-v1")
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodhouse-studio-api-securemap-v1")
     h.update(seed)
     let digest: [u8; 32] = h.finish()
     let key_bytes: [u8; 16] = [
@@ -1042,7 +1042,7 @@ pub fn generate_openapi_json(queries: [domain.SavedQuery]) -> str {
     w.object { mut w =>
         w.field_str("openapi", "3.1.0")
         w.field_object("info") { mut w =>
-            w.field_str("title", "BloodBaas Execution Proxy API")
+            w.field_str("title", "Bloodhouse Studio Execution Proxy API")
             w.field_str("version", "1.0.0")
         }
         w.field_object("paths") { mut w =>
@@ -1053,8 +1053,8 @@ pub fn generate_openapi_json(queries: [domain.SavedQuery]) -> str {
                     w.field_object("get") { mut w =>
                         w.field_str("operationId", "get_${slug}_${q.name}")
                         w.field_str("description", q.description)
-                        w.field_u64("x-bloodbaas-version", q.version)
-                        w.field_str("x-bloodbaas-policy", policy_label(q.policy))
+                        w.field_u64("x-bloodhouse-studio-version", q.version)
+                        w.field_str("x-bloodhouse-studio-policy", policy_label(q.policy))
                         w.field_array("parameters") { mut w =>
                             for p in q.params {
                                 w.object { mut w =>
@@ -1079,8 +1079,8 @@ pub fn generate_openapi_json(queries: [domain.SavedQuery]) -> str {
                     w.field_object("post") { mut w =>
                         w.field_str("operationId", "post_${slug}_${q.name}")
                         w.field_str("description", q.description)
-                        w.field_u64("x-bloodbaas-version", q.version)
-                        w.field_str("x-bloodbaas-policy", policy_label(q.policy))
+                        w.field_u64("x-bloodhouse-studio-version", q.version)
+                        w.field_str("x-bloodhouse-studio-policy", policy_label(q.policy))
                         w.field_object("requestBody") { mut w =>
                             w.field_bool("required", false)
                             w.field_object("content") { mut w =>

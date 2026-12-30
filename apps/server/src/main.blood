@@ -102,94 +102,94 @@ priv fn parse_default_engine(raw: str) -> Result<DefaultEngineChoice, str> {
 }
 
 priv fn default_signing_key_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("BLOODBAAS_HOME") is .Some(home) {
+    if std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_HOME") is .Some(home) {
         return std.path.join(home, "keys/query-signing-mldsa65.bbks")
     }
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        return std.path.join(home, ".local/share/bloodbaas/keys/query-signing-mldsa65.bbks")
+        return std.path.join(home, ".local/share/bloodhouse-studio/keys/query-signing-mldsa65.bbks")
     }
-    ".bloodbaas-keys/query-signing-mldsa65.bbks"
+    ".bloodhouse-studio-keys/query-signing-mldsa65.bbks"
 }
 
 priv fn parse_args(args: [str]) -> Result<Action, str> needs { std.sys.Env } {
-    let port: u16 = match std.sys.Env.var_non_empty("BLOODBAAS_PORT") {
+    let port: u16 = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_PORT") {
         .Some(raw) => {
             let parsed: u64 = try {
                 std.num.parse_u64(raw)?
             } catch {
-                std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid BLOODBAAS_PORT value: $raw")
+                std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid BLOODHOUSE_STUDIO_PORT value: $raw")
             }
             if parsed == 0u64 || parsed > 65_535u64 {
-                return .Err("BLOODBAAS_PORT must be between 1 and 65535")
+                return .Err("BLOODHOUSE_STUDIO_PORT must be between 1 and 65535")
             }
             parsed.to_u16()
         }
         .None => DEFAULT_PORT
     }
     let studio_dir: Option<str> = .None
-    let pg_url: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_PG_URL")
-    let ch_url: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_CH_URL")
-    let ch_db: str = std.sys.Env.var_non_empty("BLOODBAAS_CH_DB") ?? "default"
-    let ch_user: str = std.sys.Env.var_non_empty("BLOODBAAS_CH_USER") ?? "default"
-    let ch_password: str = std.sys.Env.var("BLOODBAAS_CH_PASSWORD") ?? ""
-    let default_engine: DefaultEngineChoice = match std.sys.Env.var_non_empty("BLOODBAAS_DEFAULT_ENGINE") {
+    let pg_url: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_PG_URL")
+    let ch_url: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_CH_URL")
+    let ch_db: str = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_CH_DB") ?? "default"
+    let ch_user: str = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_CH_USER") ?? "default"
+    let ch_password: str = std.sys.Env.var("BLOODHOUSE_STUDIO_CH_PASSWORD") ?? ""
+    let default_engine: DefaultEngineChoice = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_DEFAULT_ENGINE") {
         .Some(raw) => match parse_default_engine(raw) {
             .Ok(c) => c
             .Err(msg) => return .Err(msg)
         }
         .None => .Auto
     }
-    let allow_runtime_dsn: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_RUNTIME_DSN") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_RUNTIME_DSN", v) {
+    let allow_runtime_dsn: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOW_RUNTIME_DSN") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_ALLOW_RUNTIME_DSN", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let allow_local_dev_dsn: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_LOCAL_DEV_DSN") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_LOCAL_DEV_DSN", v) {
+    let allow_local_dev_dsn: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOW_LOCAL_DEV_DSN") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_ALLOW_LOCAL_DEV_DSN", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let require_admin_for_switch: bool = match std.sys.Env.var_non_empty("BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH", v) {
+    let require_admin_for_switch: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_REQUIRE_ADMIN_FOR_SWITCH") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_REQUIRE_ADMIN_FOR_SWITCH", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let oidc_issuer: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_OIDC_ISSUER")
-    let oidc_audience: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_OIDC_AUDIENCE")
-    let allow_http_upstream: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_HTTP_UPSTREAM") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_HTTP_UPSTREAM", v) {
+    let oidc_issuer: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_OIDC_ISSUER")
+    let oidc_audience: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_OIDC_AUDIENCE")
+    let allow_http_upstream: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOW_HTTP_UPSTREAM") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_ALLOW_HTTP_UPSTREAM", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let allow_private_upstream_ips: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS", v) {
+    let allow_private_upstream_ips: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOW_PRIVATE_UPSTREAM_IPS") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_ALLOW_PRIVATE_UPSTREAM_IPS", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let signing_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_SIGNING_KEY_PATH")
-    let master_kem_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODBAAS_MASTER_KEM_KEY_PATH")
-    let allow_plaintext_signing_key: bool = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY") {
-        .Some(v) => match parse_bool_env("BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY", v) {
+    let signing_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_SIGNING_KEY_PATH")
+    let master_kem_key_path: Option<str> = std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_MASTER_KEM_KEY_PATH")
+    let allow_plaintext_signing_key: bool = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOW_PLAINTEXT_SIGNING_KEY") {
+        .Some(v) => match parse_bool_env("BLOODHOUSE_STUDIO_ALLOW_PLAINTEXT_SIGNING_KEY", v) {
             .Ok(value) => value
             .Err(msg) => return .Err(msg)
         }
         .None => false
     }
-    let allowed_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODBAAS_ALLOWED_ORIGINS") {
+    let allowed_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_ALLOWED_ORIGINS") {
         .Some(raw) => parse_csv_list(raw)
         .None => []
     }
-    let data_cors_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODBAAS_DATA_CORS_ORIGINS") {
+    let data_cors_origins: Vec<str> = match std.sys.Env.var_non_empty("BLOODHOUSE_STUDIO_DATA_CORS_ORIGINS") {
         .Some(raw) => parse_csv_list(raw)
         .None => []
     }
@@ -411,7 +411,7 @@ priv fn seed_demo_queries(cache: api.VerifiedCache) needs { engine.ConnectionRou
 priv fn demo_principal() -> domain.Principal {
     domain.Principal {
         sub: "demo-operator"
-        org: .Some("bloodbaas")
+        org: .Some("bloodhouse-studio")
         roles: ["admin", "analyst"]
     }
 }
@@ -460,13 +460,13 @@ priv fn choose_initial_target(
     match cfg.default_engine {
         .Postgres => {
             if profiles.postgres is .None {
-                return .Err("--default-engine postgres requires --pg-url or BLOODBAAS_PG_URL")
+                return .Err("--default-engine postgres requires --pg-url or BLOODHOUSE_STUDIO_PG_URL")
             }
             .Ok(.Profile { engine: .Postgres })
         }
         .ClickHouse => {
             if profiles.clickhouse is .None {
-                return .Err("--default-engine clickhouse requires --ch-url or BLOODBAAS_CH_URL")
+                return .Err("--default-engine clickhouse requires --ch-url or BLOODHOUSE_STUDIO_CH_URL")
             }
             .Ok(.Profile { engine: .ClickHouse })
         }
@@ -562,19 +562,19 @@ priv fn resolve_auth_mode(cfg: ServerConfig) -> Result<(AuthMode, bool), str> {
 
     if cfg.allow_runtime_dsn && !cfg.require_admin_for_switch && !local_dev_dsn_allowed {
         return .Err(
-            "runtime DSN switching (--allow-runtime-dsn / BLOODBAAS_ALLOW_RUNTIME_DSN=1) requires protected switching (--require-admin-for-switch / BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH=1) with valid --oidc-issuer and --oidc-audience (or explicit --allow-local-dev-dsn / BLOODBAAS_ALLOW_LOCAL_DEV_DSN=1 for loopback local dev only)",
+            "runtime DSN switching (--allow-runtime-dsn / BLOODHOUSE_STUDIO_ALLOW_RUNTIME_DSN=1) requires protected switching (--require-admin-for-switch / BLOODHOUSE_STUDIO_REQUIRE_ADMIN_FOR_SWITCH=1) with valid --oidc-issuer and --oidc-audience (or explicit --allow-local-dev-dsn / BLOODHOUSE_STUDIO_ALLOW_LOCAL_DEV_DSN=1 for loopback local dev only)",
         )
     }
 
     if cfg.require_admin_for_switch || any_oidc_set {
         let .Some(raw_issuer) = issuer_opt else {
             return .Err(
-                "protected OIDC mode requires both --oidc-issuer / BLOODBAAS_OIDC_ISSUER and --oidc-audience / BLOODBAAS_OIDC_AUDIENCE",
+                "protected OIDC mode requires both --oidc-issuer / BLOODHOUSE_STUDIO_OIDC_ISSUER and --oidc-audience / BLOODHOUSE_STUDIO_OIDC_AUDIENCE",
             )
         }
         let .Some(raw_audience) = audience_opt else {
             return .Err(
-                "protected OIDC mode requires both --oidc-issuer / BLOODBAAS_OIDC_ISSUER and --oidc-audience / BLOODBAAS_OIDC_AUDIENCE",
+                "protected OIDC mode requires both --oidc-issuer / BLOODHOUSE_STUDIO_OIDC_ISSUER and --oidc-audience / BLOODHOUSE_STUDIO_OIDC_AUDIENCE",
             )
         }
         let issuer: str = match validate_oidc_issuer(raw_issuer) {
@@ -594,7 +594,7 @@ priv fn resolve_auth_mode(cfg: ServerConfig) -> Result<(AuthMode, bool), str> {
     .Ok((.LocalDevFake, false))
 }
 
-/// Generates an ephemeral per-process ML-DSA-65 keypair for signing short-lived BloodBaas
+/// Generates an ephemeral per-process ML-DSA-65 keypair for signing short-lived Bloodhouse Studio
 /// capability tokens (`POST /api/v1/auth/token`, `typ: bb-cap+jwt`). Kept strictly in memory
 /// (never persisted to disk) and wiped on shutdown; capability tokens expire on server restart
 /// and callers re-exchange their OIDC JWT.
@@ -606,8 +606,8 @@ priv fn generate_ephemeral_auth_keys() -> auth.AuthKeys needs { pqc.PqcCrypto } 
 
 priv fn format_keystore_startup_error(err: KeyStoreError) -> str {
     match err {
-        .PlaintextKeyStorageDisabled => "persistent signing key requires --master-kem-key-path / BLOODBAAS_MASTER_KEM_KEY_PATH for ML-KEM envelope sealing (or pass --ephemeral-key for in-memory keys, or --allow-plaintext-signing-key / BLOODBAAS_ALLOW_PLAINTEXT_SIGNING_KEY=1 for local dev only)"
-        .MasterKeyRequired => "sealed signing keyfile requires --master-kem-key-path / BLOODBAAS_MASTER_KEM_KEY_PATH"
+        .PlaintextKeyStorageDisabled => "persistent signing key requires --master-kem-key-path / BLOODHOUSE_STUDIO_MASTER_KEM_KEY_PATH for ML-KEM envelope sealing (or pass --ephemeral-key for in-memory keys, or --allow-plaintext-signing-key / BLOODHOUSE_STUDIO_ALLOW_PLAINTEXT_SIGNING_KEY=1 for local dev only)"
+        .MasterKeyRequired => "sealed signing keyfile requires --master-kem-key-path / BLOODHOUSE_STUDIO_MASTER_KEM_KEY_PATH"
         .InsecureKeyPermissions(_) => "key file has insecure permissions; restrict to chmod 0600"
         .CorruptKeyFile(_) => "key file is corrupt or unsupported"
         .Io(_) => "failed to access key file"
@@ -720,7 +720,7 @@ priv fn run_mcp_stdio(
         pqc.PqcCrypto.verify_tls_pqc_groups(.Level3)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (PQC TLS groups): $e")
+            std.sys.Stdio.eprintln("Bloodhouse Studio MCP startup failed (PQC TLS groups): $e")
             return 1u8
         }
     }
@@ -729,7 +729,7 @@ priv fn run_mcp_stdio(
         init_signing_keys(cfg)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (signing key): ${format_keystore_startup_error(e)}")
+            std.sys.Stdio.eprintln("Bloodhouse Studio MCP startup failed (signing key): ${format_keystore_startup_error(e)}")
             return 1u8
         }
     }
@@ -743,7 +743,7 @@ priv fn run_mcp_stdio(
         .Ok(t) => t
         .Err(msg) => {
             pqc.SharedDsaKeys.release(move keys)
-            std.sys.Stdio.eprintln("BloodBaas MCP startup failed: $msg")
+            std.sys.Stdio.eprintln("Bloodhouse Studio MCP startup failed: $msg")
             return 1u8
         }
     }
@@ -760,7 +760,7 @@ priv fn run_mcp_stdio(
         )?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas MCP startup failed (database connection): $e")
+            std.sys.Stdio.eprintln("Bloodhouse Studio MCP startup failed (database connection): $e")
             return 1u8
         }
     }
@@ -772,7 +772,7 @@ priv fn run_mcp_stdio(
                 seed_demo_queries(cache)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("BloodBaas MCP startup failed (seed): $e")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio MCP startup failed (seed): $e")
                     return 1u8
                 }
             }
@@ -782,7 +782,7 @@ priv fn run_mcp_stdio(
             mcp_srv.serve_stdio(cache, .Some(demo_principal()))?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("BloodBaas MCP stdio error: $e")
+                std.sys.Stdio.eprintln("Bloodhouse Studio MCP stdio error: $e")
                 return 1u8
             }
         }
@@ -804,31 +804,31 @@ priv fn serve_http_with_auth(
                 http.serve_on_signals(listener, signals, opts) { _now => .Continue }?
             } catch {
                 std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas server I/O error")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio server I/O error")
                     return 1u8
                 }
                 http.RouteConflict.Duplicate { path, .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas duplicate route: $path")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route: $path")
                     return 1u8
                 }
                 http.RouteConflict.InvalidPattern { path, reason, .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas invalid route $path: $reason")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio invalid route $path: $reason")
                     return 1u8
                 }
                 http.RouteConflict.DuplicateRouteId { id } => {
-                    std.sys.Stdio.eprintln("BloodBaas duplicate route id: $id")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio duplicate route id: $id")
                     return 1u8
                 }
                 http.RouteConflict.AmbiguousParam { first_path, .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas ambiguous route param: $first_path")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route param: $first_path")
                     return 1u8
                 }
                 http.RouteConflict.AmbiguousAffix { first_path, .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas ambiguous route affix: $first_path")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio ambiguous route affix: $first_path")
                     return 1u8
                 }
                 http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                    std.sys.Stdio.eprintln("BloodBaas route backtrack limit exceeded")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio route backtrack limit exceeded")
                     return 1u8
                 }
             }
@@ -843,7 +843,7 @@ priv fn run_http_server(
     let (auth_mode, require_admin_for_switch): (AuthMode, bool) = match resolve_auth_mode(cfg) {
         .Ok(v) => v
         .Err(msg) => {
-            std.sys.Stdio.eprintln("BloodBaas startup failed (auth config): $msg")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (auth config): $msg")
             return 1u8
         }
     }
@@ -852,7 +852,7 @@ priv fn run_http_server(
         pqc.PqcCrypto.verify_tls_pqc_groups(.Level3)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas startup failed (PQC TLS groups): $e")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (PQC TLS groups): $e")
             return 1u8
         }
     }
@@ -866,7 +866,7 @@ priv fn run_http_server(
         )?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas startup failed (security config): $e")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (security config): $e")
             return 1u8
         }
     }
@@ -875,7 +875,7 @@ priv fn run_http_server(
         init_signing_keys(cfg)?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas startup failed (signing key): ${format_keystore_startup_error(e)}")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (signing key): ${format_keystore_startup_error(e)}")
             return 1u8
         }
     }
@@ -890,7 +890,7 @@ priv fn run_http_server(
         .Ok(t) => t
         .Err(msg) => {
             pqc.SharedDsaKeys.release(move keys)
-            std.sys.Stdio.eprintln("BloodBaas startup failed: $msg")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed: $msg")
             return 1u8
         }
     }
@@ -907,7 +907,7 @@ priv fn run_http_server(
         )?
     } catch {
         e => {
-            std.sys.Stdio.eprintln("BloodBaas startup failed (database connection): $e")
+            std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (database connection): $e")
             return 1u8
         }
     }
@@ -919,7 +919,7 @@ priv fn run_http_server(
                 seed_demo_queries(cache)?
             } catch {
                 e => {
-                    std.sys.Stdio.eprintln("BloodBaas startup failed (seed): $e")
+                    std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (seed): $e")
                     return 1u8
                 }
             }
@@ -929,7 +929,7 @@ priv fn run_http_server(
             http.listen_on(http.LOOPBACK, cfg.port)?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("BloodBaas failed to listen on 127.0.0.1:${cfg.port}: $e")
+                std.sys.Stdio.eprintln("Bloodhouse Studio failed to listen on 127.0.0.1:${cfg.port}: $e")
                 return 1u8
             }
         }
@@ -939,7 +939,7 @@ priv fn run_http_server(
             std.sys.Net.set_nonblocking(listener, true)?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("BloodBaas failed to configure listener: $e")
+                std.sys.Stdio.eprintln("Bloodhouse Studio failed to configure listener: $e")
                 return 1u8
             }
         }
@@ -948,13 +948,13 @@ priv fn run_http_server(
             std.sys.Signals.open([.Int, .Term])?
         } catch {
             e => {
-                std.sys.Stdio.eprintln("BloodBaas failed to open signal watcher: $e")
+                std.sys.Stdio.eprintln("Bloodhouse Studio failed to open signal watcher: $e")
                 return 1u8
             }
         }
         defer {
             std.sys.SignalWatcher.close(move signals) catch {
-                std.sys.IoError { .. } => std.sys.Stdio.eprintln("BloodBaas warning: failed to close signal watcher")
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Bloodhouse Studio warning: failed to close signal watcher")
             }
         }
 
@@ -969,12 +969,12 @@ priv fn run_http_server(
                     generate_ephemeral_auth_keys()?
                 } catch {
                     e => {
-                        std.sys.Stdio.eprintln("BloodBaas startup failed (ephemeral capability key): $e")
+                        std.sys.Stdio.eprintln("Bloodhouse Studio startup failed (ephemeral capability key): $e")
                         return 1u8
                     }
                 }
                 std.sys.Stdio.eprintln(
-                    "BloodBaas listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: oidc issuer=${oidc_cfg.issuer}, require_admin_for_switch: $require_admin_for_switch, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
+                    "Bloodhouse Studio listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: oidc issuer=${oidc_cfg.issuer}, require_admin_for_switch: $require_admin_for_switch, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
                 )
                 provide { auth.AuthVerifier.Oidc(oidc_cfg, move auth_keys) } {
                     return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
@@ -982,7 +982,7 @@ priv fn run_http_server(
             }
             .LocalDevFake => {
                 std.sys.Stdio.eprintln(
-                    "BloodBaas listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: local-dev-fake [NOT AUTHENTICATION], require_admin_for_switch: false, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_local_dev_dsn: ${cfg.allow_local_dev_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
+                    "Bloodhouse Studio listening on http://127.0.0.1:${cfg.port} (engine: ${initial_status.target_summary}, key_id: $key_id, auth: local-dev-fake [NOT AUTHENTICATION], require_admin_for_switch: false, runtime_dsn: ${cfg.allow_runtime_dsn}, allow_local_dev_dsn: ${cfg.allow_local_dev_dsn}, allow_http_upstream: ${cfg.allow_http_upstream}, allow_private_upstream_ips: ${cfg.allow_private_upstream_ips}, PQC: X25519MLKEM768+ML-DSA-65)",
                 )
                 provide { auth.AuthVerifier.Fake(.Some(demo_principal())) } {
                     return serve_http_with_auth(listener, signals, opts, cache, security, cfg.studio_dir)
@@ -999,8 +999,8 @@ pub fn main() -> u8 {
         let action: Action = match parse_args(args.view_of()) {
             .Ok(a) => a
             .Err(msg) => {
-                std.sys.Stdio.eprintln("bloodbaas: $msg")
-                std.sys.Stdio.eprintln("usage: bloodbaas [--port N] [--studio-dir DIR] [--pg-url URL] [--ch-url URL] [--ch-db DB] [--ch-user U] [--ch-password P] [--default-engine postgres|clickhouse|memory] [--allow-runtime-dsn] [--allow-local-dev-dsn] [--require-admin-for-switch] [--oidc-issuer URL] [--oidc-audience AUD] [--allow-http-upstream] [--allow-private-upstream-ips] [--signing-key-path PATH] [--master-kem-key-path PATH] [--allow-plaintext-signing-key] [--allowed-origins CSV] [--data-cors-origins CSV] [--ephemeral-key] [--mcp-stdio] [--self-check]")
+                std.sys.Stdio.eprintln("bloodhouse-studio: $msg")
+                std.sys.Stdio.eprintln("usage: bloodhouse-studio [--port N] [--studio-dir DIR] [--pg-url URL] [--ch-url URL] [--ch-db DB] [--ch-user U] [--ch-password P] [--default-engine postgres|clickhouse|memory] [--allow-runtime-dsn] [--allow-local-dev-dsn] [--require-admin-for-switch] [--oidc-issuer URL] [--oidc-audience AUD] [--allow-http-upstream] [--allow-private-upstream-ips] [--signing-key-path PATH] [--master-kem-key-path PATH] [--allow-plaintext-signing-key] [--allowed-origins CSV] [--data-cors-origins CSV] [--ephemeral-key] [--mcp-stdio] [--self-check]")
                 return 2u8
             }
         }

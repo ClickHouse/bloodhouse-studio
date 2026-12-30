@@ -1,6 +1,6 @@
-# BloodBaas Domain Glossary
+# Bloodhouse Studio Domain Glossary
 
-Canonical ubiquitous language for BloodBaas. Pure domain definitions only (no implementation details). Every Blood type, API route, MCP tool, SQL schema object, and UI label uses these exact terms.
+Canonical ubiquitous language for Bloodhouse Studio. Pure domain definitions only (no implementation details). Every Blood type, API route, MCP tool, SQL schema object, and UI label uses these exact terms.
 
 - **Engine:** A connected analytical or transactional database instance (currently PostgreSQL or ClickHouse) that executes SQL and owns its own saved-query catalog.
 - **Service:** A saved, named database connection configuration (engine, host, port, credentials, and database) that users can switch between in Studio, each with its own independent schema catalog and query tabs.

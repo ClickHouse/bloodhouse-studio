@@ -9,19 +9,19 @@ pub struct Config {
     pub timeout_ms: u64 = 10_000
 }
 
-pub const BOOTSTRAP_DB_SQL: str = "CREATE DATABASE IF NOT EXISTS _bloodbaas"
+pub const BOOTSTRAP_DB_SQL: str = "CREATE DATABASE IF NOT EXISTS _bloodhouse_studio"
 
-pub const BOOTSTRAP_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries (name String, version UInt64, id String, description String, sql_text String, params_json String, policy_json String, created_by String, updated_at_ms Int64, sig_alg String, sig_key_id String, sig_hex String) ENGINE = ReplacingMergeTree(version) ORDER BY (name, version)"
+pub const BOOTSTRAP_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS _bloodhouse_studio.saved_queries (name String, version UInt64, id String, description String, sql_text String, params_json String, policy_json String, created_by String, updated_at_ms Int64, sig_alg String, sig_key_id String, sig_hex String) ENGINE = ReplacingMergeTree(version) ORDER BY (name, version)"
 
-priv const INTROSPECT_SCHEMA_SQL: str = "SELECT database, table, name, type FROM system.columns WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodbaas') ORDER BY database, table, position"
+priv const INTROSPECT_SCHEMA_SQL: str = "SELECT database, table, name, type FROM system.columns WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodhouse_studio') ORDER BY database, table, position"
 
-priv const MAX_VERSION_SQL: str = "SELECT coalesce(max(version), 0) AS max_ver FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String}"
+priv const MAX_VERSION_SQL: str = "SELECT coalesce(max(version), 0) AS max_ver FROM _bloodhouse_studio.saved_queries FINAL WHERE name = {qname:String}"
 
-priv const GET_QUERY_LATEST_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String} ORDER BY version DESC LIMIT 1"
+priv const GET_QUERY_LATEST_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodhouse_studio.saved_queries FINAL WHERE name = {qname:String} ORDER BY version DESC LIMIT 1"
 
-priv const GET_QUERY_PINNED_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL WHERE name = {qname:String} AND version = {qver:UInt64} LIMIT 1"
+priv const GET_QUERY_PINNED_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodhouse_studio.saved_queries FINAL WHERE name = {qname:String} AND version = {qver:UInt64} LIMIT 1"
 
-priv const LIST_QUERIES_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodbaas.saved_queries FINAL ORDER BY name ASC, version DESC"
+priv const LIST_QUERIES_SQL: str = "SELECT name, version, id, description, sql_text, params_json, policy_json, created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex FROM _bloodhouse_studio.saved_queries FINAL ORDER BY name ASC, version DESC"
 
 priv const JSON_COMPACT_FORMAT: str = "JSONCompactEachRowWithNamesAndTypes"
 
@@ -1063,7 +1063,7 @@ pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine nee
         }
 
         let row_json: str = encode_saved_query_json_row(unsigned_q, sig)
-        let insert_sql: str = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n$row_json"
+        let insert_sql: str = "INSERT INTO _bloodhouse_studio.saved_queries FORMAT JSONEachRow\n$row_json"
         let _ = post_sql(config, insert_sql, "", [])?
 
         domain.SavedQuery {

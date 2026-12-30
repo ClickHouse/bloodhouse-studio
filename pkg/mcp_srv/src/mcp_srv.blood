@@ -1,7 +1,7 @@
 namespace mcp_srv
 
 priv const ROUTE_MCP: u32 = 9001u32
-priv const SERVER_NAME: str = "bloodbaas"
+priv const SERVER_NAME: str = "bloodhouse-studio"
 priv const SERVER_VERSION: str = "0.1.0"
 
 priv fn schema_or_empty(raw: str) -> mcp.Schema {
@@ -35,7 +35,7 @@ pub fn build_tools_pinned(
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new(
             "introspect_schema",
-            "Introspect live tables and columns in the connected BloodBaas database engine.",
+            "Introspect live tables and columns in the connected Bloodhouse Studio database engine.",
             mcp.Schema.empty_object(),
         ),
         mcp.Tool.new(
@@ -50,7 +50,7 @@ pub fn build_tools_pinned(
         ),
         mcp.Tool.new(
             "list_queries",
-            "List all verified Saved Queries registered in the connected BloodBaas engine.",
+            "List all verified Saved Queries registered in the connected Bloodhouse Studio engine.",
             mcp.Schema.empty_object(),
         ),
     ]

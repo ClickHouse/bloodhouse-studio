@@ -487,7 +487,7 @@ pub fn StudioApp.seeded() -> StudioApp {
         testing: false
         save_as_service: true
         draft_engine: .Postgres
-        connection_fields: ["127.0.0.1", "5432", "bloodbaas", "", "bloodbaas", ""]
+        connection_fields: ["127.0.0.1", "5432", "bloodhouse-studio", "", "bloodhouse-studio", ""]
         connection_field: 0u64
         active_engine: .Postgres
         connection_state: "Loading"
@@ -2418,11 +2418,11 @@ pub fn StudioApp.set_connection_engine(mut app: StudioApp, kind: domain.EngineKi
         .ClickHouse => {
             app.connection_fields[1] = "8123"
             let u: str = app.connection_fields[2].trim()
-            if u.is_empty() || u == "bloodbaas" || u == "postgres" {
+            if u.is_empty() || u == "bloodhouse-studio" || u == "postgres" {
                 app.connection_fields[2] = "default"
             }
             let db: str = app.connection_fields[4].trim()
-            if db.is_empty() || db == "bloodbaas" || db == "postgres" {
+            if db.is_empty() || db == "bloodhouse-studio" || db == "postgres" {
                 app.connection_fields[4] = "default"
             }
         }
@@ -4217,7 +4217,6 @@ priv fn layout_view_chip_rows(
 
 priv fn draw_view_bar<M, H: NativeHost<M>>(
     tab: QueryTab,
-    engine: domain.EngineKind,
     cols: [domain.ColumnMeta],
     st: ConsoleStyles,
     mut v: ui.View<M>,
@@ -4242,9 +4241,6 @@ priv fn draw_view_bar<M, H: NativeHost<M>>(
         v.row("view_bar_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
             v.row("view_head_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.text("view_lbl", "VIEW", st.section_lbl)
-                if result_view.query_has_limit_for(tab.sql, engine) {
-                    v.text("view_limit_warn", "SQL LIMIT re-applied", st.dim)
-                }
             }
             v.button_box("view_clear", "Clear view", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.ClearView))
         }
@@ -4407,7 +4403,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         }
         let sb_w: f32 = if mobile { 0.0 } else { s.sidebar_width() }
         let view_avail_w: f32 = s.viewport_w - sb_w
-        draw_view_bar(tab, ws.engine, view_cols.view_of(), st, mut v, mobile, compact, view_avail_w, host)
+        draw_view_bar(tab, view_cols.view_of(), st, mut v, mobile, compact, view_avail_w, host)
         v.spacer_styled("view_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
     }
 

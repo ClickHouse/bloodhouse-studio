@@ -1,12 +1,12 @@
 namespace engine_pg
 
-pub const NOTIFY_CHANNEL: str = "bloodbaas_query_invalidated"
+pub const NOTIFY_CHANNEL: str = "bloodhouse_studio_query_invalidated"
 
-pub const LISTEN_SQL: str = "LISTEN bloodbaas_query_invalidated"
+pub const LISTEN_SQL: str = "LISTEN bloodhouse_studio_query_invalidated"
 
 pub const PG_BOOTSTRAP_SQL: str = """
-    CREATE SCHEMA IF NOT EXISTS _bloodbaas;
-    CREATE TABLE IF NOT EXISTS _bloodbaas.saved_queries (
+    CREATE SCHEMA IF NOT EXISTS _bloodhouse_studio;
+    CREATE TABLE IF NOT EXISTS _bloodhouse_studio.saved_queries (
         name TEXT NOT NULL,
         version BIGINT NOT NULL,
         id TEXT NOT NULL,
@@ -24,7 +24,7 @@ pub const PG_BOOTSTRAP_SQL: str = """
     """
 
 pub const SQLITE_BOOTSTRAP_SQL: str = """
-    CREATE TABLE IF NOT EXISTS _bloodbaas_saved_queries (
+    CREATE TABLE IF NOT EXISTS _bloodhouse_studio_saved_queries (
         name TEXT NOT NULL,
         version BIGINT NOT NULL,
         id TEXT NOT NULL,
@@ -522,18 +522,18 @@ priv fn insert_signed_query(
     run_explain(dialect, input.sql, input.params.view_of())?
 
     let next_ver_sql: str = match dialect {
-        .Postgres => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodbaas.saved_queries WHERE name = $1"
-        .SqliteTest => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodbaas_saved_queries WHERE name = ?1"
+        .Postgres => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodhouse_studio.saved_queries WHERE name = $1"
+        .SqliteTest => "SELECT COALESCE(MAX(version), 0) + 1 FROM _bloodhouse_studio_saved_queries WHERE name = ?1"
     }
     let insert_sql: str = match dialect {
         .Postgres => """
-            INSERT INTO _bloodbaas.saved_queries (
+            INSERT INTO _bloodhouse_studio.saved_queries (
                 name, version, id, description, sql_text, params_json, policy_json,
                 created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             """
         .SqliteTest => """
-            INSERT INTO _bloodbaas_saved_queries (
+            INSERT INTO _bloodhouse_studio_saved_queries (
                 name, version, id, description, sql_text, params_json, policy_json,
                 created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -626,13 +626,13 @@ priv fn run_get_query(
                 .Postgres => """
                     SELECT name, version, id, description, sql_text, params_json, policy_json,
                            created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
-                    FROM _bloodbaas.saved_queries
+                    FROM _bloodhouse_studio.saved_queries
                     WHERE name = $1 AND version = $2
                     """
                 .SqliteTest => """
                     SELECT name, version, id, description, sql_text, params_json, policy_json,
                            created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
-                    FROM _bloodbaas_saved_queries
+                    FROM _bloodhouse_studio_saved_queries
                     WHERE name = ?1 AND version = ?2
                     """
             }
@@ -643,7 +643,7 @@ priv fn run_get_query(
                 .Postgres => """
                     SELECT name, version, id, description, sql_text, params_json, policy_json,
                            created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
-                    FROM _bloodbaas.saved_queries
+                    FROM _bloodhouse_studio.saved_queries
                     WHERE name = $1
                     ORDER BY version DESC
                     LIMIT 1
@@ -651,7 +651,7 @@ priv fn run_get_query(
                 .SqliteTest => """
                     SELECT name, version, id, description, sql_text, params_json, policy_json,
                            created_by, updated_at_ms, sig_alg, sig_key_id, sig_hex
-                    FROM _bloodbaas_saved_queries
+                    FROM _bloodhouse_studio_saved_queries
                     WHERE name = ?1
                     ORDER BY version DESC
                     LIMIT 1
@@ -675,10 +675,10 @@ priv fn run_list_queries(
         .Postgres => """
             SELECT q.name, q.version, q.id, q.description, q.sql_text, q.params_json, q.policy_json,
                    q.created_by, q.updated_at_ms, q.sig_alg, q.sig_key_id, q.sig_hex
-            FROM _bloodbaas.saved_queries q
+            FROM _bloodhouse_studio.saved_queries q
             INNER JOIN (
                 SELECT name, MAX(version) AS max_ver
-                FROM _bloodbaas.saved_queries
+                FROM _bloodhouse_studio.saved_queries
                 GROUP BY name
             ) latest ON q.name = latest.name AND q.version = latest.max_ver
             ORDER BY q.name ASC
@@ -686,10 +686,10 @@ priv fn run_list_queries(
         .SqliteTest => """
             SELECT q.name, q.version, q.id, q.description, q.sql_text, q.params_json, q.policy_json,
                    q.created_by, q.updated_at_ms, q.sig_alg, q.sig_key_id, q.sig_hex
-            FROM _bloodbaas_saved_queries q
+            FROM _bloodhouse_studio_saved_queries q
             INNER JOIN (
                 SELECT name, MAX(version) AS max_ver
-                FROM _bloodbaas_saved_queries
+                FROM _bloodhouse_studio_saved_queries
                 GROUP BY name
             ) latest ON q.name = latest.name AND q.version = latest.max_ver
             ORDER BY q.name ASC
@@ -707,7 +707,7 @@ priv fn introspect_postgres() -> Vec<domain.TableMeta> needs { sql.Db } fails { 
     let q_sql: str = """
         SELECT table_schema, table_name, column_name, data_type, is_nullable
         FROM information_schema.columns
-        WHERE table_schema NOT IN ('pg_catalog', 'information_schema', '_bloodbaas')
+        WHERE table_schema NOT IN ('pg_catalog', 'information_schema', '_bloodhouse_studio')
         ORDER BY table_schema, table_name, ordinal_position
         """
     let rows: sql.Rows = query_rows(.Auto, q_sql, [], "introspect_schema")?
@@ -753,7 +753,7 @@ priv fn introspect_sqlite() -> Vec<domain.TableMeta> needs { sql.Db } fails { en
         SELECT name FROM sqlite_master
         WHERE type IN ('table', 'view')
           AND name NOT LIKE 'sqlite_%'
-          AND name != '_bloodbaas_saved_queries'
+          AND name != '_bloodhouse_studio_saved_queries'
         ORDER BY name ASC
         """
     let table_rows: sql.Rows = query_rows(.Auto, tables_sql, [], "introspect_schema")?

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BloodBaas local dev stack: PostgreSQL + ClickHouse + BloodBaas server.
+# Bloodhouse Studio local dev stack: PostgreSQL + ClickHouse + Bloodhouse Studio server.
 #
 # Usage: scripts/dev-stack.sh <start|stop|restart|status|logs>
 #
@@ -9,62 +9,62 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOODBAAS_HOME="${BLOODBAAS_HOME:-$HOME/.local/share/bloodbaas}"
+BLOODHOUSE_STUDIO_HOME="${BLOODHOUSE_STUDIO_HOME:-$HOME/.local/share/bloodhouse-studio}"
 
 # --- PostgreSQL (Docker) ---
-PG_CONTAINER="${BLOODBAAS_PG_CONTAINER:-bloodbaas-postgres}"
-PG_IMAGE="${BLOODBAAS_PG_IMAGE:-postgres:17}"
-PG_PORT="${BLOODBAAS_PG_PORT:-5432}"
-PG_USER="${BLOODBAAS_PG_USER:-bloodbaas}"
-PG_PASSWORD="${BLOODBAAS_PG_PASSWORD:-bloodbaas}"
-PG_DB="${BLOODBAAS_PG_DB:-bloodbaas}"
+PG_CONTAINER="${BLOODHOUSE_STUDIO_PG_CONTAINER:-bloodhouse-studio-postgres}"
+PG_IMAGE="${BLOODHOUSE_STUDIO_PG_IMAGE:-postgres:17}"
+PG_PORT="${BLOODHOUSE_STUDIO_PG_PORT:-5432}"
+PG_USER="${BLOODHOUSE_STUDIO_PG_USER:-bloodhouse-studio}"
+PG_PASSWORD="${BLOODHOUSE_STUDIO_PG_PASSWORD:-bloodhouse-studio}"
+PG_DB="${BLOODHOUSE_STUDIO_PG_DB:-bloodhouse-studio}"
 
 # --- ClickHouse (local binary) ---
-CH_DIR="${BLOODBAAS_CH_DIR:-$BLOODBAAS_HOME/clickhouse-server}"
-CH_HTTP_PORT="${BLOODBAAS_CH_HTTP_PORT:-8123}"
-CH_TCP_PORT="${BLOODBAAS_CH_TCP_PORT:-9000}"
+CH_DIR="${BLOODHOUSE_STUDIO_CH_DIR:-$BLOODHOUSE_STUDIO_HOME/clickhouse-server}"
+CH_HTTP_PORT="${BLOODHOUSE_STUDIO_CH_HTTP_PORT:-8123}"
+CH_TCP_PORT="${BLOODHOUSE_STUDIO_CH_TCP_PORT:-9000}"
 CH_PID_FILE="$CH_DIR/clickhouse.pid"
-CH_BIN="${BLOODBAAS_CH_BIN:-}"
+CH_BIN="${BLOODHOUSE_STUDIO_CH_BIN:-}"
 
-# --- BloodBaas server ---
+# --- Bloodhouse Studio server ---
 # 8080 is intentionally not the default here: it is commonly occupied by unrelated
-# dev servers on workstations. Override with BLOODBAAS_PORT if you want 8080.
-SERVER_PORT="${BLOODBAAS_PORT:-18080}"
-SERVER_BIN="${BLOODBAAS_SERVER_BIN:-$BLOODBAAS_HOME/bin/bloodbaas-server}"
-RUN_DIR="$BLOODBAAS_HOME/run"
-LOG_DIR="$BLOODBAAS_HOME/logs"
+# dev servers on workstations. Override with BLOODHOUSE_STUDIO_PORT if you want 8080.
+SERVER_PORT="${BLOODHOUSE_STUDIO_PORT:-18080}"
+SERVER_BIN="${BLOODHOUSE_STUDIO_SERVER_BIN:-$BLOODHOUSE_STUDIO_HOME/bin/bloodhouse-studio-server}"
+RUN_DIR="$BLOODHOUSE_STUDIO_HOME/run"
+LOG_DIR="$BLOODHOUSE_STUDIO_HOME/logs"
 SERVER_PID_FILE="$RUN_DIR/server.pid"
 SERVER_LOG="$LOG_DIR/server.log"
 BUILD_LOG="$LOG_DIR/build.log"
 STUDIO_DIR="$ROOT/apps/studio_web/host"
 STUDIO_WASM="$STUDIO_DIR/studio.wasm"
-SKIP_BUILD="${BLOODBAAS_SKIP_BUILD:-0}"
-SIGNING_KEY_PATH="${BLOODBAAS_SIGNING_KEY_PATH:-$BLOODBAAS_HOME/keys/query-signing-mldsa65.bbks}"
+SKIP_BUILD="${BLOODHOUSE_STUDIO_SKIP_BUILD:-0}"
+SIGNING_KEY_PATH="${BLOODHOUSE_STUDIO_SIGNING_KEY_PATH:-$BLOODHOUSE_STUDIO_HOME/keys/query-signing-mldsa65.bbks}"
 # Local-dev sealed-key mode: stores the ML-KEM master key in a separate 0700 directory so the
 # ML-DSA signing keyfile is always envelope-sealed. Note: on a single dev machine this does not
 # replace an external KMS/secret mount for production at-rest threat models.
-MASTER_KEM_KEY_PATH="${BLOODBAAS_MASTER_KEM_KEY_PATH:-$BLOODBAAS_HOME/master/master-mlkem768.bbks}"
-DEFAULT_ENGINE="${BLOODBAAS_DEFAULT_ENGINE:-postgres}"
+MASTER_KEM_KEY_PATH="${BLOODHOUSE_STUDIO_MASTER_KEM_KEY_PATH:-$BLOODHOUSE_STUDIO_HOME/master/master-mlkem768.bbks}"
+DEFAULT_ENGINE="${BLOODHOUSE_STUDIO_DEFAULT_ENGINE:-postgres}"
 # Local loopback dev stack defaults:
 # - When REQUIRE_ADMIN_FOR_SWITCH=0 and OIDC_ISSUER is empty, enables runtime DSN + Services
 #   for loopback local development (`--allow-runtime-dsn --allow-local-dev-dsn`) along with
 #   local HTTP/private upstream allowances for local ClickHouse/PostgreSQL hosts.
-# - Production or OIDC deployments MUST set BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH=1 and configure
-#   BLOODBAAS_OIDC_ISSUER + BLOODBAAS_OIDC_AUDIENCE with trusted IdP admin role claims.
-REQUIRE_ADMIN_FOR_SWITCH="${BLOODBAAS_REQUIRE_ADMIN_FOR_SWITCH:-0}"
-OIDC_ISSUER="${BLOODBAAS_OIDC_ISSUER:-}"
-OIDC_AUDIENCE="${BLOODBAAS_OIDC_AUDIENCE:-}"
+# - Production or OIDC deployments MUST set BLOODHOUSE_STUDIO_REQUIRE_ADMIN_FOR_SWITCH=1 and configure
+#   BLOODHOUSE_STUDIO_OIDC_ISSUER + BLOODHOUSE_STUDIO_OIDC_AUDIENCE with trusted IdP admin role claims.
+REQUIRE_ADMIN_FOR_SWITCH="${BLOODHOUSE_STUDIO_REQUIRE_ADMIN_FOR_SWITCH:-0}"
+OIDC_ISSUER="${BLOODHOUSE_STUDIO_OIDC_ISSUER:-}"
+OIDC_AUDIENCE="${BLOODHOUSE_STUDIO_OIDC_AUDIENCE:-}"
 if [ "$REQUIRE_ADMIN_FOR_SWITCH" = "0" ] && [ -z "$OIDC_ISSUER" ]; then
-    ALLOW_RUNTIME_DSN="${BLOODBAAS_ALLOW_RUNTIME_DSN:-1}"
-    ALLOW_LOCAL_DEV_DSN="${BLOODBAAS_ALLOW_LOCAL_DEV_DSN:-1}"
+    ALLOW_RUNTIME_DSN="${BLOODHOUSE_STUDIO_ALLOW_RUNTIME_DSN:-1}"
+    ALLOW_LOCAL_DEV_DSN="${BLOODHOUSE_STUDIO_ALLOW_LOCAL_DEV_DSN:-1}"
     LOCAL_UPSTREAM_DEFAULT=1
 else
-    ALLOW_RUNTIME_DSN="${BLOODBAAS_ALLOW_RUNTIME_DSN:-0}"
-    ALLOW_LOCAL_DEV_DSN="${BLOODBAAS_ALLOW_LOCAL_DEV_DSN:-0}"
+    ALLOW_RUNTIME_DSN="${BLOODHOUSE_STUDIO_ALLOW_RUNTIME_DSN:-0}"
+    ALLOW_LOCAL_DEV_DSN="${BLOODHOUSE_STUDIO_ALLOW_LOCAL_DEV_DSN:-0}"
     LOCAL_UPSTREAM_DEFAULT=0
 fi
-ALLOW_HTTP_UPSTREAM="${BLOODBAAS_ALLOW_HTTP_UPSTREAM-$LOCAL_UPSTREAM_DEFAULT}"
-ALLOW_PRIVATE_UPSTREAM_IPS="${BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS-$LOCAL_UPSTREAM_DEFAULT}"
+ALLOW_HTTP_UPSTREAM="${BLOODHOUSE_STUDIO_ALLOW_HTTP_UPSTREAM-$LOCAL_UPSTREAM_DEFAULT}"
+ALLOW_PRIVATE_UPSTREAM_IPS="${BLOODHOUSE_STUDIO_ALLOW_PRIVATE_UPSTREAM_IPS-$LOCAL_UPSTREAM_DEFAULT}"
 
 # ---------- helpers ----------
 
@@ -151,7 +151,7 @@ start_pg() {
         fi
     else
         if port_in_use "$PG_PORT"; then
-            die "host port $PG_PORT is already in use; set BLOODBAAS_PG_PORT to a free port"
+            die "host port $PG_PORT is already in use; set BLOODHOUSE_STUDIO_PG_PORT to a free port"
         fi
         log "  creating container from $PG_IMAGE"
         docker run -d --name "$PG_CONTAINER" \
@@ -280,7 +280,7 @@ start_ch() {
     fi
 
     local ch
-    ch="$(find_clickhouse)" || die "clickhouse binary not found (install ClickHouse, or set BLOODBAAS_CH_BIN)"
+    ch="$(find_clickhouse)" || die "clickhouse binary not found (install ClickHouse, or set BLOODHOUSE_STUDIO_CH_BIN)"
 
     if pid_alive "$CH_PID_FILE"; then
         # Stale/unhealthy managed process: stop it before restarting.
@@ -289,10 +289,10 @@ start_ch() {
     fi
 
     if port_in_use "$CH_HTTP_PORT"; then
-        die "host port $CH_HTTP_PORT is already in use by another process; set BLOODBAAS_CH_HTTP_PORT"
+        die "host port $CH_HTTP_PORT is already in use by another process; set BLOODHOUSE_STUDIO_CH_HTTP_PORT"
     fi
     if port_in_use "$CH_TCP_PORT"; then
-        die "host port $CH_TCP_PORT is already in use by another process; set BLOODBAAS_CH_TCP_PORT"
+        die "host port $CH_TCP_PORT is already in use by another process; set BLOODHOUSE_STUDIO_CH_TCP_PORT"
     fi
 
     ch_write_config
@@ -344,7 +344,7 @@ status_ch() {
     return 1
 }
 
-# ---------- BloodBaas server ----------
+# ---------- Bloodhouse Studio server ----------
 
 server_health() {
     curl -sf --max-time 2 "http://127.0.0.1:$SERVER_PORT/healthz" >/dev/null 2>&1
@@ -378,16 +378,16 @@ build_server() {
 
     if [ "$SKIP_BUILD" = "1" ]; then
         if [ ! -x "$SERVER_BIN" ]; then
-            die "BLOODBAAS_SKIP_BUILD=1 but $SERVER_BIN does not exist"
+            die "BLOODHOUSE_STUDIO_SKIP_BUILD=1 but $SERVER_BIN does not exist"
         fi
         if [ ! -f "$STUDIO_WASM" ]; then
-            die "BLOODBAAS_SKIP_BUILD=1 but $STUDIO_WASM does not exist"
+            die "BLOODHOUSE_STUDIO_SKIP_BUILD=1 but $STUDIO_WASM does not exist"
         fi
         return 0
     fi
 
     if server_needs_build; then
-        log "Building BloodBaas server (API + MCP + static UI host) -> $SERVER_BIN"
+        log "Building Bloodhouse Studio server (API + MCP + static UI host) -> $SERVER_BIN"
         if ! (cd "$ROOT" && "$blood" build apps/server -o "$SERVER_BIN") > "$BUILD_LOG" 2>&1; then
             tail -n 30 "$BUILD_LOG" >&2 || true
             die "blood build apps/server failed (full log: $BUILD_LOG)"
@@ -447,7 +447,7 @@ ui_ok() {
 }
 
 start_server() {
-    log "BloodBaas server"
+    log "Bloodhouse Studio server"
     if server_health; then
         if pid_alive "$SERVER_PID_FILE"; then
             ok "already running (pid $(cat "$SERVER_PID_FILE"), http://127.0.0.1:$SERVER_PORT)"
@@ -465,7 +465,7 @@ start_server() {
     build_server
 
     if port_in_use "$SERVER_PORT"; then
-        die "host port $SERVER_PORT is already in use by another process; set BLOODBAAS_PORT to a free port"
+        die "host port $SERVER_PORT is already in use by another process; set BLOODHOUSE_STUDIO_PORT to a free port"
     fi
 
     mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -492,17 +492,17 @@ start_server() {
     if [ -n "$OIDC_AUDIENCE" ]; then
         server_args+=(--oidc-audience "$OIDC_AUDIENCE")
     fi
-    BLOODBAAS_PG_URL="${BLOODBAAS_PG_URL:-postgres://$PG_USER:$PG_PASSWORD@127.0.0.1:$PG_PORT/$PG_DB}" \
-    BLOODBAAS_CH_URL="${BLOODBAAS_CH_URL:-http://127.0.0.1:$CH_HTTP_PORT}" \
-    BLOODBAAS_ALLOW_HTTP_UPSTREAM="$ALLOW_HTTP_UPSTREAM" \
-    BLOODBAAS_ALLOW_PRIVATE_UPSTREAM_IPS="$ALLOW_PRIVATE_UPSTREAM_IPS" \
+    BLOODHOUSE_STUDIO_PG_URL="${BLOODHOUSE_STUDIO_PG_URL:-postgres://$PG_USER:$PG_PASSWORD@127.0.0.1:$PG_PORT/$PG_DB}" \
+    BLOODHOUSE_STUDIO_CH_URL="${BLOODHOUSE_STUDIO_CH_URL:-http://127.0.0.1:$CH_HTTP_PORT}" \
+    BLOODHOUSE_STUDIO_ALLOW_HTTP_UPSTREAM="$ALLOW_HTTP_UPSTREAM" \
+    BLOODHOUSE_STUDIO_ALLOW_PRIVATE_UPSTREAM_IPS="$ALLOW_PRIVATE_UPSTREAM_IPS" \
     nohup "$SERVER_BIN" "${server_args[@]}" \
         > "$SERVER_LOG" 2>&1 < /dev/null &
     echo $! > "$SERVER_PID_FILE"
 
-    wait_for "BloodBaas server readiness" 20 server_health || {
+    wait_for "Bloodhouse Studio server readiness" 20 server_health || {
         tail -n 20 "$SERVER_LOG" >&2 || true
-        die "BloodBaas server failed to start on port $SERVER_PORT (log: $SERVER_LOG)"
+        die "Bloodhouse Studio server failed to start on port $SERVER_PORT (log: $SERVER_LOG)"
     }
     ok "ready (pid $(cat "$SERVER_PID_FILE"), http://127.0.0.1:$SERVER_PORT)"
 
@@ -517,7 +517,7 @@ start_server() {
 }
 
 stop_server() {
-    log "BloodBaas server"
+    log "Bloodhouse Studio server"
     if pid_alive "$SERVER_PID_FILE"; then
         local pid
         pid="$(cat "$SERVER_PID_FILE")"
@@ -595,7 +595,7 @@ cmd_logs() {
     fi
     log "ClickHouse ($CH_DIR/log/stdout.log, last 50 lines)"
     tail -n 50 "$CH_DIR/log/stdout.log" 2>/dev/null || printf '  (no log)\n'
-    log "BloodBaas server ($SERVER_LOG, last 50 lines)"
+    log "Bloodhouse Studio server ($SERVER_LOG, last 50 lines)"
     tail -n 50 "$SERVER_LOG" 2>/dev/null || printf '  (no log)\n'
 }
 
@@ -604,21 +604,21 @@ usage() {
 Usage: $(basename "$0") <command>
 
 Commands:
-  start      Build (if stale) and start Postgres, ClickHouse, and the BloodBaas server
+  start      Build (if stale) and start Postgres, ClickHouse, and the Bloodhouse Studio server
              serving REST API + MCP HTTP + Studio GPU UI (skips healthy components)
-  stop       Stop the BloodBaas server, ClickHouse, and the PostgreSQL container
+  stop       Stop the Bloodhouse Studio server, ClickHouse, and the PostgreSQL container
   restart    Stop then start the whole stack
   status     Show health of Postgres, ClickHouse, server, API, MCP, UI
              (exits non-zero if anything is down)
   logs       Tail recent logs for all components
 
 Environment overrides:
-  BLOODBAAS_PG_CONTAINER (default bloodbaas-postgres), BLOODBAAS_PG_PORT (5432)
-  BLOODBAAS_PG_USER/PASSWORD/DB (bloodbaas), BLOODBAAS_PG_IMAGE (postgres:17)
-  BLOODBAAS_CH_DIR ($BLOODBAAS_HOME/clickhouse-server), BLOODBAAS_CH_HTTP_PORT (8123)
-  BLOODBAAS_CH_TCP_PORT (9000), BLOODBAAS_CH_BIN (auto-detected)
-  BLOODBAAS_PORT (18080), BLOODBAAS_SERVER_BIN ($BLOODBAAS_HOME/bin/bloodbaas-server)
-  BLOODBAAS_SKIP_BUILD (0)
+  BLOODHOUSE_STUDIO_PG_CONTAINER (default bloodhouse-studio-postgres), BLOODHOUSE_STUDIO_PG_PORT (5432)
+  BLOODHOUSE_STUDIO_PG_USER/PASSWORD/DB (bloodhouse-studio), BLOODHOUSE_STUDIO_PG_IMAGE (postgres:17)
+  BLOODHOUSE_STUDIO_CH_DIR ($BLOODHOUSE_STUDIO_HOME/clickhouse-server), BLOODHOUSE_STUDIO_CH_HTTP_PORT (8123)
+  BLOODHOUSE_STUDIO_CH_TCP_PORT (9000), BLOODHOUSE_STUDIO_CH_BIN (auto-detected)
+  BLOODHOUSE_STUDIO_PORT (18080), BLOODHOUSE_STUDIO_SERVER_BIN ($BLOODHOUSE_STUDIO_HOME/bin/bloodhouse-studio-server)
+  BLOODHOUSE_STUDIO_SKIP_BUILD (0)
 EOF
 }
 

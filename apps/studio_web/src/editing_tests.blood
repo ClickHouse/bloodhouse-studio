@@ -683,7 +683,7 @@ test "autocomplete ABI: qualifiers, database tables, UTF-8 byte offsets, schema/
     let sql_svc: str = "SELECT * FROM ev"
     assert studio_edit_value(h, EDIT_KIND_SQL, 0u32, sql_svc.len().to_u32(), std.bytes.of_str(sql_svc)) == 1u32
     assert decode_completion(h).open
-    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":8,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Test Postgres\"}"
+    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":8,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/bloodhouse-studio\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Test Postgres\"}"
     assert ingest_connection_bytes(h, std.bytes.of_str(pg_status)) == 1u32
     assert !decode_completion(h).open
     let .Some(sess_pg) = std.hot.try_box_take<StudioSession>(h) else {

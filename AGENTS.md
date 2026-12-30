@@ -1,4 +1,4 @@
-# BloodBaas Workspace Rules
+# Bloodhouse Studio Workspace Rules
 
 This project runs on a **Coordinator + Worker** model backed by the shared `.project/` store (inspired by Grok Build Projects), combined with `pstack` rigor and `aihero` alignment/design workflows.
 

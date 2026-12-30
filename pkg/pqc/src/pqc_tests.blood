@@ -52,7 +52,7 @@ test "openssl mlkem768 envelope roundtrip and tamper rejection" {
         assert sk.key_id() == "kek-l3-01"
 
         let aad: str = "tenant:acme|secret:pg_primary"
-        let secret_dsn: str = "postgres://bloodbaas:supersecret@db.internal:5432/prod"
+        let secret_dsn: str = "postgres://bloodhouse-studio:supersecret@db.internal:5432/prod"
         let env: domain.KeyEnvelope = PqcCrypto.seal_envelope(pk, aad, secret_dsn)?
         assert env.alg == "ML-KEM-768+AES-256-GCM"
         assert env.key_id == "kek-l3-01"

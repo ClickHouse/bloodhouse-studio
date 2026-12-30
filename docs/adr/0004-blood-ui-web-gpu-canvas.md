@@ -5,7 +5,7 @@
 
 ## Context
 
-BloodBaas requires a native-feel SQL Studio (SQL editor, saved query tree, virtualized result grid, endpoint/MCP inspector) written exclusively in Blood without React, Vue, or any JS UI framework, rendering directly via WebGPU/WebGL2.
+Bloodhouse Studio requires a native-feel SQL Studio (SQL editor, saved query tree, virtualized result grid, endpoint/MCP inspector) written exclusively in Blood without React, Vue, or any JS UI framework, rendering directly via WebGPU/WebGL2.
 
 ## Decision
 

@@ -3,7 +3,7 @@ namespace auth
 priv const CAP_TOKEN_TYP: str = "bb-cap+jwt"
 priv const FAKE_CAP_PREFIX: str = "fake-cap."
 priv const FAKE_CAP_SUFFIX: str = ".fake-sig"
-priv const FAKE_CAP_ISSUER: str = "bloodbaas-fake"
+priv const FAKE_CAP_ISSUER: str = "bloodhouse-studio-fake"
 
 @derive(Eq, Show)
 pub enum Error {
@@ -23,7 +23,7 @@ pub enum Error {
 pub struct OidcConfig {
     pub issuer: str
     pub audience: str
-    pub cap_issuer: str = "bloodbaas"
+    pub cap_issuer: str = "bloodhouse-studio"
     pub jwks_ttl_ms: i64 = 300_000
     pub clock_skew_ms: i64 = 30_000
     pub allowed_algs: Vec<str> = ["RS256", "ES256", "EdDSA", "ML-DSA-65", "ML-DSA-87"]
@@ -86,14 +86,14 @@ pub service AuthVerifier {
 }
 
 pub fn seal_idp_secret(pk: pqc.KemPublicKey, issuer: str, secret: [u8]) -> domain.KeyEnvelope needs { pqc.PqcCrypto } fails { Error } {
-    let aad: str = "bloodbaas:idp_secret:$issuer"
+    let aad: str = "bloodhouse-studio:idp_secret:$issuer"
     try { pqc.PqcCrypto.seal_envelope(pk, aad, secret)? } catch {
         e => fail .Pqc(e)
     }
 }
 
 pub fn open_idp_secret(sk: pqc.KemSecretKey, issuer: str, envelope: domain.KeyEnvelope) -> Vec<u8> needs { pqc.PqcCrypto } fails { Error } {
-    let aad: str = "bloodbaas:idp_secret:$issuer"
+    let aad: str = "bloodhouse-studio:idp_secret:$issuer"
     try { pqc.PqcCrypto.open_envelope(sk, aad, envelope)? } catch {
         e => fail .Pqc(e)
     }
@@ -126,7 +126,7 @@ priv fn derive_sip_key(context: str, p0: [u8], p1: [u8], nonce_u64: u64) -> std.
 priv fn init_oidc_sip_key(cfg: OidcConfig, keys: AuthKeys) -> std.crypto.SipKey needs { std.sys.Clock } {
     let pk: pqc.DsaPublicKey = keys.public_key()
     derive_sip_key(
-        "bloodbaas-auth-securemap-v1",
+        "bloodhouse-studio-auth-securemap-v1",
         cfg.issuer,
         pk.bytes,
         std.sys.Clock.now(),

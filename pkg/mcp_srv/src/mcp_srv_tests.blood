@@ -51,7 +51,7 @@ test "MCP initialize, ping, notifications, save_query, dynamic tools/list, and t
                 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}
                 """
             let init_reply: str = handle_jsonrpc_line(cache, .None, init_msg)
-            assert init_reply.contains("\"serverInfo\":{\"name\":\"bloodbaas\",\"version\":\"0.1.0\"}")
+            assert init_reply.contains("\"serverInfo\":{\"name\":\"bloodhouse-studio\",\"version\":\"0.1.0\"}")
             assert init_reply.contains("\"listChanged\":true")
 
             let note_msg: str = """

@@ -33,7 +33,7 @@ test "StudioApp does not auto-open Connect dialog on connected startup and queue
 
     // Failed startup while Loading opens the connection dialog for recovery
     let failed_app: StudioApp = StudioApp.seeded()
-    failed_app.set_error("Could not reach BloodBaas server.")
+    failed_app.set_error("Could not reach Bloodhouse Studio server.")
     assert failed_app.connection_state == "Unavailable"
     assert failed_app.connection_open
 }
@@ -58,7 +58,7 @@ test "each connection owns an independent ConnectionWorkspace with isolated sche
     let _ = drain_all_actions(mut app)
 
     // 1. Connect to Postgres service
-    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":1,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}"
+    let pg_status: str = "{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":1,\"connection_id\":\"conn-pg\",\"target_summary\":\"127.0.0.1:5432/bloodhouse-studio\",\"configured_profiles\":[\"Postgres\",\"ClickHouse\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}"
     assert app.apply_connection_json(pg_status)
     assert !app.connection_open
     assert app.workspaces.len() == 1u64
@@ -272,7 +272,7 @@ test "multi-column (20 cols) and multi-row (120 rows) grid pages cleanly and ren
     assert app.active_tab_view().row_page == 1u64
 
     // Truncation safety on UTF-8 text
-    let truncated: str = truncate_text("hello world from bloodbaas studio console", 10u64)
+    let truncated: str = truncate_text("hello world from bloodhouse-studio console", 10u64)
     assert truncated.ends_with("…")
     assert truncated.len() <= 16u64
 
@@ -295,7 +295,7 @@ test "connect, save service, delete service, test connection, and password clear
     let _ = drain_all_actions(mut app)
 
     // Ingest services list
-    let svc_json: str = "{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodbaas\",\"database\":\"bloodbaas\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"builtin\":true},{\"id\":\"svc:custom1\",\"name\":\"Analytics CH\",\"engine\":\"ClickHouse\",\"host\":\"ch.local\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"ch.local:8123/default\",\"builtin\":false}]}"
+    let svc_json: str = "{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodhouse-studio\",\"database\":\"bloodhouse-studio\",\"target_summary\":\"127.0.0.1:5432/bloodhouse-studio\",\"builtin\":true},{\"id\":\"svc:custom1\",\"name\":\"Analytics CH\",\"engine\":\"ClickHouse\",\"host\":\"ch.local\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"ch.local:8123/default\",\"builtin\":false}]}"
     assert app.apply_services_json(svc_json)
     assert app.services.len() == 2u64
 
@@ -1274,7 +1274,7 @@ test "view bar wraps many chips into bounded rows at desktop and mobile widths" 
     assert d_bar_rect.h > 0.0 && d_bar_rect.h < 150.0
     assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_lbl")).is_some()
     assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_clear")).is_some()
-    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_some()
+    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_none()
     let d_chips = d_view_bar.child("view_chips_scroll").child("view_chips")
     assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
     assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_filter_0")).is_some()
@@ -1303,7 +1303,7 @@ test "view bar wraps many chips into bounded rows at desktop and mobile widths" 
     }
     assert m_bar_rect.h > 0.0 && m_bar_rect.h < 140.0
     assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_clear")).is_some()
-    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_some()
+    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_none()
     let m_chips = m_view_bar.child("view_chips_scroll").child("view_chips")
     assert sc_m.rect_of(m_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
     let rows_m: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), true, false, 390.0 - 28.0)

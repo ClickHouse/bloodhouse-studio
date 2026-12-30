@@ -1,7 +1,7 @@
 namespace auth
 
 priv const TEST_ISSUER: str = "https://idp.example.test"
-priv const TEST_AUDIENCE: str = "bloodbaas-api"
+priv const TEST_AUDIENCE: str = "bloodhouse-studio-api"
 
 @derive(std.Json)
 priv struct DiscoveryDoc {
@@ -150,7 +150,7 @@ test "oidc mldsa65 discovery jwks verify and principal extraction" {
             AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
         } {
             let header: str = "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}"
-            let payload_str_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"org\":\"acme\",\"roles\":[\"analyst\",\"admin\"],\"nbf\":0,\"exp\":3600}"
+            let payload_str_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"org\":\"acme\",\"roles\":[\"analyst\",\"admin\"],\"nbf\":0,\"exp\":3600}"
             let tok1: str = sign_test_jwt(idp_sk, header, payload_str_aud)?
 
             let p1: domain.Principal = AuthVerifier.verify_bearer(tok1)?
@@ -160,7 +160,7 @@ test "oidc mldsa65 discovery jwks verify and principal extraction" {
                 roles: ["analyst", "admin"],
             }
 
-            let payload_arr_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":[\"other-app\",\"bloodbaas-api\"],\"sub\":\"oidc|bob\",\"exp\":3600}"
+            let payload_arr_aud: str = "{\"iss\":\"https://idp.example.test\",\"aud\":[\"other-app\",\"bloodhouse-studio-api\"],\"sub\":\"oidc|bob\",\"exp\":3600}"
             let tok2: str = sign_test_jwt(idp_sk, header, payload_arr_aud)?
 
             let p2: domain.Principal = AuthVerifier.verify_bearer(tok2)?
@@ -188,7 +188,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
         } {
             let valid_hdr: str = "{\"alg\":\"ML-DSA-65\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}"
-            let valid_payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":3600}"
+            let valid_payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"exp\":3600}"
 
             // alg: none with empty signature segment
             let none_hdr_b64: str = b64url_encode("{\"alg\":\"none\",\"typ\":\"JWT\",\"kid\":\"idp-key-1\"}")
@@ -211,7 +211,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             let exp_tok: str = sign_test_jwt(
                 idp_sk,
                 valid_hdr,
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":-60}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"exp\":-60}",
             )?
             let exp_err: Error = (try AuthVerifier.verify_bearer(exp_tok)).err() ?? .SignatureInvalid
             assert exp_err == .Expired
@@ -220,7 +220,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             let nbf_tok: str = sign_test_jwt(
                 idp_sk,
                 valid_hdr,
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"nbf\":60,\"exp\":3600}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"nbf\":60,\"exp\":3600}",
             )?
             let nbf_err: Error = (try AuthVerifier.verify_bearer(nbf_tok)).err() ?? .SignatureInvalid
             assert nbf_err == .NotYetValid
@@ -229,7 +229,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             let wrong_iss_tok: str = sign_test_jwt(
                 idp_sk,
                 valid_hdr,
-                "{\"iss\":\"https://evil.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"exp\":3600}",
+                "{\"iss\":\"https://evil.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"exp\":3600}",
             )?
             let iss_err: Error = (try AuthVerifier.verify_bearer(wrong_iss_tok)).err() ?? .SignatureInvalid
             assert iss_err == .InvalidIssuer
@@ -265,7 +265,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             let good_tok: str = sign_test_jwt(idp_sk, valid_hdr, valid_payload)?
             let segs: Vec<str> = good_tok.split(".")
             let evil_pay_b64: str = b64url_encode(
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|root\",\"roles\":[\"admin\"],\"exp\":3600}"
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|root\",\"roles\":[\"admin\"],\"exp\":3600}"
             )
             let tampered_tok: str = "${segs[0]}.$evil_pay_b64.${segs[2]}"
             let tamper_err: Error = (try AuthVerifier.verify_bearer(tampered_tok)).err() ?? .Expired
@@ -281,7 +281,7 @@ test "oidc jwt fails closed on invalid alg exp nbf iss aud kid tamper and struct
             let dup_tok: str = sign_test_jwt(
                 idp_sk,
                 valid_hdr,
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|alice\",\"sub\":\"oidc|admin\",\"exp\":3600}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|alice\",\"sub\":\"oidc|admin\",\"exp\":3600}",
             )?
             let dup_err: Error = (try AuthVerifier.verify_bearer(dup_tok)).err() ?? .Expired
             assert dup_err is .InvalidToken(_)
@@ -307,7 +307,7 @@ test "oidc jwks caches entries and refreshes once on key rotation" {
             http.Call.Loopback,
             AuthVerifier.Oidc(test_oidc_config(), move auth_keys),
         } {
-            let payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|carol\",\"exp\":3600}"
+            let payload: str = "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|carol\",\"exp\":3600}"
             let tok1: str = sign_test_jwt(sk1, "{\"alg\":\"ML-DSA-65\",\"kid\":\"rot-1\"}", payload)?
             let tok2: str = sign_test_jwt(sk2, "{\"alg\":\"ML-DSA-87\",\"kid\":\"rot-2\"}", payload)?
 
@@ -364,10 +364,10 @@ test "capability token mint verify verify_bearer roundtrip tamper and expiry" {
             assert claims.org == .Some("globex")
             assert claims.roles == ["reader", "mcp"]
             assert claims.allowed_queries == ["active_users", "daily_revenue"]
-            assert claims.iss == "bloodbaas"
+            assert claims.iss == "bloodhouse-studio"
             assert claims.exp_ms - claims.iat_ms == 60_000
 
-            // verify_bearer accepts BloodBaas capability tokens directly.
+            // verify_bearer accepts Bloodhouse Studio capability tokens directly.
             let verified_principal: domain.Principal = AuthVerifier.verify_bearer(cap_tok)?
             assert verified_principal == principal
 
@@ -476,7 +476,7 @@ test "jwk converters handle ed25519 okp p256 ec and x5c x509 cert spki" {
             let tok: str = sign_test_jwt(
                 idp_sk,
                 "{\"alg\":\"ML-DSA-65\",\"kid\":\"x5c-key-1\"}",
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|x5c-user\",\"exp\":3600}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|x5c-user\",\"exp\":3600}",
             )?
             let p: domain.Principal = AuthVerifier.verify_bearer(tok)?
             assert p.sub == "oidc|x5c-user"
@@ -506,7 +506,7 @@ test "oidc jwks ttl expiry triggers refresh and discovery mismatch fails closed"
             let tok: str = sign_test_jwt(
                 sk,
                 "{\"alg\":\"ML-DSA-65\",\"kid\":\"ttl-key\"}",
-                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
+                "{\"iss\":\"https://idp.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
             )?
             let _ = AuthVerifier.verify_bearer(tok)?
             assert FakeIdpControl.fetch_count() == 1
@@ -535,7 +535,7 @@ test "oidc jwks ttl expiry triggers refresh and discovery mismatch fails closed"
             let tok: str = sign_test_jwt(
                 sk,
                 "{\"alg\":\"ML-DSA-65\",\"kid\":\"ttl-key\"}",
-                "{\"iss\":\"https://other.example.test\",\"aud\":\"bloodbaas-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
+                "{\"iss\":\"https://other.example.test\",\"aud\":\"bloodhouse-studio-api\",\"sub\":\"oidc|ttl\",\"exp\":3600}",
             )?
             let err: Error = (try AuthVerifier.verify_bearer(tok)).err() ?? .SignatureInvalid
             assert err is .DiscoveryFailed(_)

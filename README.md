@@ -1,10 +1,10 @@
-# BloodBaas
+# Bloodhouse Studio
 
-BloodBaas is a Blood-native SQL workbench for PostgreSQL and ClickHouse. It includes:
+Bloodhouse Studio is a Blood-native SQL workbench for PostgreSQL and ClickHouse. It includes:
 
 - a PostgreSQL + ClickHouse execution API and MCP server,
 - a zero-React GPU Studio UI written in Blood (`apps/studio_ui`),
-- Studio Web (`apps/studio_web`, compiled to WASM32 and served by the BloodBaas server),
+- Studio Web (`apps/studio_web`, compiled to WASM32 and served by the Bloodhouse Studio server),
 - Studio Desktop (`apps/studio_desktop`, a native app using `pkg/ui/app`).
 
 See [GLOSSARY.md](GLOSSARY.md), [docs/adr](docs/adr), and [.project/notes.md](.project/notes.md)
@@ -12,7 +12,7 @@ for architecture decisions and current project status.
 
 ## Demo
 
-[Watch the 60-second BloodBaas Studio promo (MP4)](./BloodBaas-Studio-Yellow.mp4)
+[Watch the 60-second Bloodhouse Studio promo (MP4)](./Bloodhouse-Studio-Yellow.mp4)
 — native SQL for macOS, direct PostgreSQL and ClickHouse connections, expression filters,
 and ClickHouse-yellow neon.
 
@@ -93,7 +93,7 @@ sudo ldconfig
 ```
 
 For the local dev stack on Linux, install Docker Engine, ClickHouse (with `clickhouse` on
-`PATH` or `BLOODBAAS_CH_BIN` set), `curl`, and `lsof`.
+`PATH` or `BLOODHOUSE_STUDIO_CH_BIN` set), `curl`, and `lsof`.
 
 ### 3. Fetch locked dependencies
 
@@ -106,8 +106,8 @@ blood pkg fetch
 ### 4. Build the server
 
 ```bash
-blood build apps/server -o bloodbaas-server
-./bloodbaas-server --self-check
+blood build apps/server -o bloodhouse-studio-server
+./bloodhouse-studio-server --self-check
 ```
 
 `--self-check` verifies the OpenSSL 4.1 `X25519MLKEM768` / `ML-DSA-65` path and prints the
@@ -135,7 +135,7 @@ BLOOD_WASM_LD=/usr/bin/wasm-ld \
 #### macOS
 
 ```bash
-blood build apps/studio_desktop -o apps/studio_desktop/bloodbaas-studio
+blood build apps/studio_desktop -o apps/studio_desktop/bloodhouse-studio
 ```
 
 That build links against Homebrew OpenSSL on the build Mac. For a portable standalone binary
@@ -145,7 +145,7 @@ with OpenSSL 4.1.1 statically linked:
 scripts/build-studio-desktop-portable.sh [output-path]
 ```
 
-With no argument, the portable script writes `apps/studio_desktop/bloodbaas-studio`. The
+With no argument, the portable script writes `apps/studio_desktop/bloodhouse-studio`. The
 portable build has no Homebrew runtime dependency and runs on Apple Silicon macOS 15+.
 
 The portable script builds the standalone executable; it does not create a `.app` bundle,
@@ -176,8 +176,8 @@ EOF
 chmod +x "$HOME/.local/bin/blood-cc-linux"
 
 BLOOD_CC="$HOME/.local/bin/blood-cc-linux" \
-  blood build apps/studio_desktop -o apps/studio_desktop/bloodbaas-studio
-./apps/studio_desktop/bloodbaas-studio
+  blood build apps/studio_desktop -o apps/studio_desktop/bloodhouse-studio
+./apps/studio_desktop/bloodhouse-studio
 ```
 
 The desktop binary links against `/usr/local/lib/libssl.so.4` and `libwgpu_native.so`, so run
@@ -185,14 +185,14 @@ it on a machine where OpenSSL 4.1.1 and `wgpu-native` are installed (as above).
 
 ## Quick start: local dev stack
 
-The dev stack runs PostgreSQL (Docker), ClickHouse (local binary), the BloodBaas server, and
+The dev stack runs PostgreSQL (Docker), ClickHouse (local binary), the Bloodhouse Studio server, and
 Studio Web on loopback.
 
 Requirements:
 
 - Blood toolchain `0.0.23` on `PATH` (or `~/.blood/bin/blood`)
 - Docker
-- `clickhouse` on `PATH` (or `BLOODBAAS_CH_BIN` pointing to the binary)
+- `clickhouse` on `PATH` (or `BLOODHOUSE_STUDIO_CH_BIN` pointing to the binary)
 - `wasm-ld` from `lld` on `PATH`, or `BLOOD_WASM_LD` set (macOS default is
   `/opt/homebrew/opt/lld/bin/wasm-ld`; Linux is usually `/usr/bin/wasm-ld`)
 - `curl` and `lsof`
@@ -228,7 +228,7 @@ credentials, environment overrides, and operational notes.
 
 **Studio Web** runs in the browser with WebGPU/WebGL2 and needs no native app install. It is
 the easiest way to use Studio remotely or on a managed corporate Mac. Open the dev-stack URL
-(`http://127.0.0.1:18080/` by default) or the deployment where the BloodBaas server is
+(`http://127.0.0.1:18080/` by default) or the deployment where the Bloodhouse Studio server is
 running.
 
 **Studio Desktop** is a native app that connects directly to PostgreSQL/ClickHouse, without
@@ -245,8 +245,8 @@ On a non-managed Mac, a downloaded build can be opened with **System Settings �
 Security → Open Anyway**, or by removing the quarantine attribute:
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/BloodBaas Studio.app"
-open "/Applications/BloodBaas Studio.app"
+xattr -dr com.apple.quarantine "/Applications/Bloodhouse Studio.app"
+open "/Applications/Bloodhouse Studio.app"
 ```
 
 Those steps often fail on company-managed Macs where MDM disables Gatekeeper overrides. A
@@ -280,7 +280,7 @@ The output should include:
 With an Apple ID and an app-specific password:
 
 ```bash
-xcrun notarytool store-credentials bloodbaas-notary \
+xcrun notarytool store-credentials bloodhouse-studio-notary \
   --apple-id "you@example.com" \
   --team-id "TEAMID" \
   --password "xxxx-xxxx-xxxx-xxxx"
@@ -289,7 +289,7 @@ xcrun notarytool store-credentials bloodbaas-notary \
 Or with an App Store Connect API key:
 
 ```bash
-xcrun notarytool store-credentials bloodbaas-notary \
+xcrun notarytool store-credentials bloodhouse-studio-notary \
   --key /path/to/AuthKey_XXXXXXXXXX.p8 \
   --key-id "XXXXXXXXXX" \
   --issuer "YOUR-ISSUER-UUID"
@@ -300,10 +300,10 @@ xcrun notarytool store-credentials bloodbaas-notary \
 After building the portable executable, assemble a standard `.app` bundle:
 
 ```text
-BloodBaas Studio.app/
+Bloodhouse Studio.app/
   Contents/
     Info.plist
-    MacOS/bloodbaas-studio
+    MacOS/bloodhouse-studio
     Resources/OpenSSL-LICENSE.txt
 ```
 
@@ -317,10 +317,10 @@ the release, for example:
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>BloodBaas Studio</string>
-    <key>CFBundleExecutable</key><string>bloodbaas-studio</string>
-    <key>CFBundleIdentifier</key><string>com.github.fneves.bloodbaas.studio</string>
-    <key>CFBundleName</key><string>BloodBaas Studio</string>
+    <key>CFBundleDisplayName</key><string>Bloodhouse Studio</string>
+    <key>CFBundleExecutable</key><string>bloodhouse-studio</string>
+    <key>CFBundleIdentifier</key><string>com.github.clickhouse.bloodhouse-studio.studio</string>
+    <key>CFBundleName</key><string>Bloodhouse Studio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.6</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -331,41 +331,41 @@ the release, for example:
 ```
 
 Copy the OpenSSL license from the OpenSSL source tree at
-`$BLOODBAAS_OPENSSL_BUILD_DIR/openssl-4.1.1/LICENSE.txt` (default build directory is
-`${TMPDIR:-/tmp}/bloodbaas-studio-portable/openssl-4.1.1`).
+`$BLOODHOUSE_STUDIO_OPENSSL_BUILD_DIR/openssl-4.1.1/LICENSE.txt` (default build directory is
+`${TMPDIR:-/tmp}/bloodhouse-studio-portable/openssl-4.1.1`).
 
 ### 4. Sign with hardened runtime
 
 ```bash
 codesign --force --options runtime --timestamp \
   --sign "Developer ID Application: Your Name (TEAMID)" \
-  "BloodBaas Studio.app"
+  "Bloodhouse Studio.app"
 
-codesign --verify --deep --strict --verbose=2 "BloodBaas Studio.app"
+codesign --verify --deep --strict --verbose=2 "Bloodhouse Studio.app"
 ```
 
 ### 5. Notarize, staple, and package
 
 ```bash
-ditto -c -k --keepParent "BloodBaas Studio.app" BloodBaas-Studio.zip
+ditto -c -k --keepParent "Bloodhouse Studio.app" Bloodhouse-Studio.zip
 
-xcrun notarytool submit BloodBaas-Studio.zip \
-  --keychain-profile bloodbaas-notary --wait
+xcrun notarytool submit Bloodhouse-Studio.zip \
+  --keychain-profile bloodhouse-studio-notary --wait
 
-xcrun stapler staple "BloodBaas Studio.app"
+xcrun stapler staple "Bloodhouse Studio.app"
 ```
 
 Verify Gatekeeper accepts the stapled app:
 
 ```bash
-spctl --assess --type execute --verbose=4 "BloodBaas Studio.app"
+spctl --assess --type execute --verbose=4 "Bloodhouse Studio.app"
 ```
 
 Expected result: `accepted` with `source=Notarized Developer ID`. Then package the stapled app
 for release:
 
 ```bash
-ditto -c -k --keepParent "BloodBaas Studio.app" bloodbaas-studio-macos-arm64.zip
+ditto -c -k --keepParent "Bloodhouse Studio.app" bloodhouse-studio-macos-arm64.zip
 ```
 
 Upload that zip rather than the pre-stapling archive.

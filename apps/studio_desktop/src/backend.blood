@@ -4,13 +4,13 @@ pub struct DesktopSession {
     pub connected: bool = false
     pub active_ch: Option<engine_ch.Config> = .None
     pub saved_ch: Map<str, engine_ch.Config> = Map.new()
-    pub spill_dir: str = "/tmp/bloodbaas-studio"
+    pub spill_dir: str = "/tmp/bloodhouse-studio"
     pub next_spill_seq: u64 = 1u64
     pub max_spill_bytes: u64 = result_store.DEFAULT_MAX_SPILL_BYTES
     pub active_spill: result_store.SpillStore
 }
 
-pub fn DesktopSession.new(spill_dir: str = "/tmp/bloodbaas-studio") -> DesktopSession {
+pub fn DesktopSession.new(spill_dir: str = "/tmp/bloodhouse-studio") -> DesktopSession {
     DesktopSession {
         connected: false
         active_ch: .None
@@ -42,14 +42,14 @@ pub fn resolve_spill_dir() -> str needs { std.sys.Env } {
         .Some(tmp) => {
             let trimmed: str = tmp.trim()
             if trimmed.is_empty() {
-                "/tmp/bloodbaas-studio"
+                "/tmp/bloodhouse-studio"
             } else if trimmed.ends_with("/") {
-                "${trimmed}bloodbaas-studio"
+                "${trimmed}bloodhouse-studio"
             } else {
-                "${trimmed}/bloodbaas-studio"
+                "${trimmed}/bloodhouse-studio"
             }
         }
-        .None => "/tmp/bloodbaas-studio"
+        .None => "/tmp/bloodhouse-studio"
     }
 }
 

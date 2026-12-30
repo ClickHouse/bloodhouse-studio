@@ -899,7 +899,7 @@ fn update(
 }
 
 fn configure_shell(_s: DesktopState, mut sh: ui.app.Shell<WinId, DesktopMsg>) {
-    sh.window(WinId.Main, "BloodBaas Studio", 1280.0, 820.0)
+    sh.window(WinId.Main, "Bloodhouse Studio", 1280.0, 820.0)
     sh.on_change(|info| DesktopMsg.Resize(info.w, info.h))
     sh.on_close(DesktopMsg.Quit)
 }
@@ -915,7 +915,7 @@ pub fn main() -> u8 {
             provide { http.Call.FromClient } {
                 let raw_kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "desktop") catch {
                     err => {
-                        std.sys.Stdio.eprintln("BloodBaas Studio keypair init failed: $err")
+                        std.sys.Stdio.eprintln("Bloodhouse Studio keypair init failed: $err")
                         return 1u8
                     }
                 }

@@ -1,4 +1,4 @@
-// Thin WebGPU (with WebGL2 fallback) GPU draw-list host for BloodBaas Studio WASM.
+// Thin WebGPU (with WebGL2 fallback) GPU draw-list host for Bloodhouse Studio WASM.
 // Zero UI frameworks; the GPU canvas remains the main Studio surface.
 // All layout, hit-testing, SQL syntax highlighting, and state run inside studio.wasm (100% Blood).
 
@@ -667,7 +667,7 @@ async function boot() {
   let lastServicesRenderKey = "";
   // The router is shared. A tab may suggest its last service, never switch
   // the server on reload. Store only an opaque service ID, not a DSN or token.
-  const recentKey = "bloodbaas.studio.lastService.v1";
+  const recentKey = "bloodhouse-studio.studio.lastService.v1";
   let recentService = null;
   try { recentService = sessionStorage.getItem(recentKey); } catch {}
 
@@ -788,8 +788,8 @@ async function boot() {
     engPgBtn.setAttribute("aria-pressed", String(isPg));
     engChBtn.setAttribute("aria-pressed", String(!isPg));
     fields[1].placeholder = isPg ? "5432" : "8123";
-    fields[2].placeholder = isPg ? "bloodbaas" : "default";
-    fields[4].placeholder = isPg ? "bloodbaas" : "default";
+    fields[2].placeholder = isPg ? "bloodhouse-studio" : "default";
+    fields[4].placeholder = isPg ? "bloodhouse-studio" : "default";
 
     const syncedVals = [state.host, state.port, state.user, null, state.database, state.service_name];
     syncedVals.forEach((value, i) => {
@@ -1010,7 +1010,7 @@ async function boot() {
         try {
           if (act.kind === "load_status") {
             if (!await refreshConnection()) {
-              writeBytes(ex.studio_set_error, "Could not reach BloodBaas server.");
+              writeBytes(ex.studio_set_error, "Could not reach Bloodhouse Studio server.");
             }
           } else if (act.kind === "load_services") {
             await refreshServices();
@@ -1224,7 +1224,7 @@ async function boot() {
                 await refreshSchema();
               }
             } else if (r.status === 401) {
-              writeBytes(ex.studio_set_error, "Enter a valid BloodBaas access token in Connect / Services.");
+              writeBytes(ex.studio_set_error, "Enter a valid Bloodhouse Studio access token in Connect / Services.");
             } else if (r.status === 409) {
               writeBytes(ex.studio_set_error, "Active connection changed. Refresh or re-select your Service.");
             } else {
@@ -1334,7 +1334,7 @@ async function boot() {
     syncEditors();
     syncCompletion();
     syncDialog();
-    window.__bloodbaas = {
+    window.__bloodhouse_studio = {
       renderer: renderer.name,
       viewport: `${vw}x${vh}`,
       layout: canvas.dataset.layout,
@@ -2006,4 +2006,4 @@ async function boot() {
   await drainActions();
 }
 
-boot().catch((err) => { console.error("BloodBaas Studio boot failed:", err); });
+boot().catch((err) => { console.error("Bloodhouse Studio boot failed:", err); });

@@ -60,10 +60,10 @@ test "dialog ABI exposes services, never leaks passwords, and supports test/conn
     let h: u64 = create_session(1280.0, 800.0)
     defer { let _ = destroy_session(h) }
 
-    let status_raw: Vec<u8> = std.bytes.of_str("{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":3,\"connection_id\":\"pg-1\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}")
+    let status_raw: Vec<u8> = std.bytes.of_str("{\"mode\":\"Postgres\",\"engine\":\"Postgres\",\"epoch\":3,\"connection_id\":\"pg-1\",\"target_summary\":\"127.0.0.1:5432/bloodhouse-studio\",\"configured_profiles\":[\"Postgres\"],\"runtime_dsn_allowed\":true,\"active_service_id\":\"profile:postgres\",\"active_service_name\":\"Local Postgres\"}")
     assert ingest_status_bytes(h, status_raw) == 1u32
 
-    let svc_raw: Vec<u8> = std.bytes.of_str("{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodbaas\",\"database\":\"bloodbaas\",\"target_summary\":\"127.0.0.1:5432/bloodbaas\",\"builtin\":true},{\"id\":\"svc:ch1\",\"name\":\"Analytics\",\"engine\":\"ClickHouse\",\"host\":\"127.0.0.1\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"127.0.0.1:8123/default\",\"builtin\":false}]}")
+    let svc_raw: Vec<u8> = std.bytes.of_str("{\"services\":[{\"id\":\"profile:postgres\",\"name\":\"Local Postgres\",\"engine\":\"Postgres\",\"host\":\"127.0.0.1\",\"port\":5432,\"user\":\"bloodhouse-studio\",\"database\":\"bloodhouse-studio\",\"target_summary\":\"127.0.0.1:5432/bloodhouse-studio\",\"builtin\":true},{\"id\":\"svc:ch1\",\"name\":\"Analytics\",\"engine\":\"ClickHouse\",\"host\":\"127.0.0.1\",\"port\":8123,\"user\":\"default\",\"database\":\"default\",\"target_summary\":\"127.0.0.1:8123/default\",\"builtin\":false}]}")
     assert ingest_services_bytes(h, svc_raw) == 1u32
 
     // A confirmed live connection should take a refreshed tab straight to SQL.

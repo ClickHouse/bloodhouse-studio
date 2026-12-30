@@ -1,7 +1,7 @@
 namespace domain
 
 priv fn test_secure_map() -> std.SecureMap<str, str> {
-    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_test_k"))
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bhstudio_test_k1"))
 }
 
 test "compile_sql postgres positional params, reuse, casts, literals, comments" {

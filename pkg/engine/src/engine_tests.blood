@@ -1,7 +1,7 @@
 namespace engine
 
 priv fn test_secure_map() -> std.SecureMap<str, str> {
-    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_eng_k1"))
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bhstudio_eng_k01"))
 }
 
 test "QueryEngine.Memory bootstrap, schema introspection, and explain" {

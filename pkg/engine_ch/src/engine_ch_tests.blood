@@ -236,7 +236,7 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
 
             if body == BOOTSTRAP_TABLE_SQL {
                 if !st.db_created {
-                    return http.Response.text(500u16, "Code: 81. DB::Exception: Database _bloodbaas does not exist.")
+                    return http.Response.text(500u16, "Code: 81. DB::Exception: Database _bloodhouse_studio does not exist.")
                 }
                 st.table_created = true
                 st.bootstrap_calls += 1
@@ -256,7 +256,7 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
                 let out: str = "[\"database\",\"table\",\"name\",\"type\"]\n"
                 out.push("[\"String\",\"String\",\"String\",\"String\"]\n")
                 for col in st.system_columns {
-                    if col.0 != "system" && col.0 != "INFORMATION_SCHEMA" && col.0 != "information_schema" && col.0 != "_bloodbaas" {
+                    if col.0 != "system" && col.0 != "INFORMATION_SCHEMA" && col.0 != "information_schema" && col.0 != "_bloodhouse_studio" {
                         let w: std.json.Writer = std.json.Writer.new()
                         w.array { mut w =>
                             w.str(col.0)
@@ -273,7 +273,7 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
 
             if body.contains("coalesce(max(version), 0)") {
                 if !st.table_created {
-                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                    return http.Response.text(404u16, "Table _bloodhouse_studio.saved_queries does not exist")
                 }
                 let .Some(qname) = lookup_pair(pairs.view_of(), "param_qname") else {
                     return http.Response.text(400u16, "Missing query parameter qname")
@@ -288,11 +288,11 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
                 return http.Response.ok(move resp_text)
             }
 
-            if body.starts_with("INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n") {
+            if body.starts_with("INSERT INTO _bloodhouse_studio.saved_queries FORMAT JSONEachRow\n") {
                 if !st.table_created {
-                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                    return http.Response.text(404u16, "Table _bloodhouse_studio.saved_queries does not exist")
                 }
-                let prefix_len: u64 = "INSERT INTO _bloodbaas.saved_queries FORMAT JSONEachRow\n".len()
+                let prefix_len: u64 = "INSERT INTO _bloodhouse_studio.saved_queries FORMAT JSONEachRow\n".len()
                 let json_part: str = body[prefix_len..body.len()].trim()
                 let .Some(parsed_row) = parse_insert_saved_row(json_part) else {
                     return http.Response.text(400u16, "Malformed JSONEachRow payload")
@@ -301,9 +301,9 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
                 return http.Response.ok("")
             }
 
-            if body.contains("FROM _bloodbaas.saved_queries") {
+            if body.contains("FROM _bloodhouse_studio.saved_queries") {
                 if !st.table_created {
-                    return http.Response.text(404u16, "Table _bloodbaas.saved_queries does not exist")
+                    return http.Response.text(404u16, "Table _bloodhouse_studio.saved_queries does not exist")
                 }
                 if body.contains("AND version = {qver:UInt64}") {
                     let .Some(qname) = lookup_pair(pairs.view_of(), "param_qname") else {
@@ -364,14 +364,14 @@ priv fn test_config() -> Config {
     Config {
         base_url: "http://127.0.0.1:8123"
         database: "analytics"
-        user: "bloodbaas_ro"
+        user: "bloodhouse_studio_ro"
         password: "secret_ch_password"
         timeout_ms: 5_000
     }
 }
 
 priv fn test_secure_map() -> std.SecureMap<str, str> {
-    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bloodbaas_ch_k01"))
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"bhstudio_ch_k001"))
 }
 
 test "build_query_url percent-encodes database, format, and native param bindings" {
@@ -524,7 +524,7 @@ test "ClickHouse loopback: bootstrap, introspect_schema, explain, save/sign/get/
     store.add_column("analytics", "events", "tenant", "String")
     store.add_column("analytics", "events", "note", "Nullable(String)")
     store.add_column("analytics", "users", "id", "Int64")
-    store.add_column("_bloodbaas", "saved_queries", "name", "String")
+    store.add_column("_bloodhouse_studio", "saved_queries", "name", "String")
     store.add_column("system", "tables", "name", "String")
     store.set_reject_explain("INVALID_SQL_TOKEN")
 
@@ -543,7 +543,7 @@ test "ClickHouse loopback: bootstrap, introspect_schema, explain, save/sign/get/
                 assert store.is_bootstrapped()
                 assert store.bootstrap_calls() == 4
 
-                // 2. Schema introspection from system.columns (excludes system & _bloodbaas)
+                // 2. Schema introspection from system.columns (excludes system & _bloodhouse_studio)
                 let tables: Vec<domain.TableMeta> = engine.QueryEngine.introspect_schema()?
                 assert tables.len() == 2
                 assert tables[0].schema == "analytics"
@@ -680,7 +680,7 @@ test "ClickHouse loopback: bootstrap, introspect_schema, explain, save/sign/get/
                 assert lookup_pair(last_req.query_pairs.view_of(), "param_tenant") == .Some(hostile_tenant)
                 assert lookup_pair(last_req.query_pairs.view_of(), "param__auth_org") == .Some("acme_org")
                 assert lookup_pair(last_req.query_pairs.view_of(), "param_lim") == .Some("50")
-                assert last_req.user_header == .Some("bloodbaas_ro")
+                assert last_req.user_header == .Some("bloodhouse_studio_ro")
                 assert last_req.key_header == .Some("secret_ch_password")
 
                 // 6. Direct DB Tamper Proof: mutate stored SQL row directly in ClickHouse -> fail closed!

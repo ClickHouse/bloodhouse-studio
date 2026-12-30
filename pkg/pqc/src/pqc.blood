@@ -202,10 +202,10 @@ pub fn DsaKeypair.with_key_id(move kp: DsaKeypair, new_key_id: str) -> DsaKeypai
     }
 }
 
-priv const KEYPAIR_SELFCHECK_MSG: str = "bloodbaas-keypair-selfcheck-v1"
+priv const KEYPAIR_SELFCHECK_MSG: str = "bloodhouse-studio-keypair-selfcheck-v1"
 
 pub fn derive_key_id(level: Level, pk_der: [u8]) -> str {
-    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-key-id-v1")
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodhouse-studio-key-id-v1")
     h.update(level.dsa_alg_name())
     h.update(b"\x00")
     h.update(pk_der)
@@ -222,7 +222,7 @@ pub fn derive_key_id(level: Level, pk_der: [u8]) -> str {
 }
 
 pub fn derive_kem_key_id(level: Level, pk_der: [u8]) -> str {
-    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodbaas-kem-key-id-v1")
+    let h: std.hash.Blake3 = std.hash.Blake3.derive_key("bloodhouse-studio-kem-key-id-v1")
     h.update(level.kem_alg_name())
     h.update(b"\x00")
     h.update(pk_der)
@@ -239,7 +239,7 @@ pub fn derive_kem_key_id(level: Level, pk_der: [u8]) -> str {
 }
 
 pub fn dsa_key_envelope_aad(level: Level, key_id: str) -> str {
-    "bloodbaas:dsa-key:v1:${key_id}:${level.dsa_alg_name()}"
+    "bloodhouse-studio:dsa-key:v1:${key_id}:${level.dsa_alg_name()}"
 }
 
 pub fn export_dsa_secret_pkcs8(kp: DsaKeypair) -> std.crypto.Secret<Vec<u8>> {
@@ -810,8 +810,8 @@ priv fn array32_to_vec(a: [u8; 32]) -> Vec<u8> {
 
 pub layer PqcCrypto.Test: PqcCrypto {
     fn generate_kem_keypair(level: Level, key_id: str) -> KemKeypair fails { Error } {
-        let sk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-sk-v1", level.kem_alg_name(), key_id, b"")
-        let pk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-pk-v1", level.kem_alg_name(), sk_arr, b"")
+        let sk_arr: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-sk-v1", level.kem_alg_name(), key_id, b"")
+        let pk_arr: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-pk-v1", level.kem_alg_name(), sk_arr, b"")
         let sk_vec: Vec<u8> = array32_to_vec(sk_arr)
         std.crypto.Wipe.wipe_in_place(mut sk_arr)
         let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_vec)
@@ -822,8 +822,8 @@ pub layer PqcCrypto.Test: PqcCrypto {
     }
 
     fn generate_dsa_keypair(level: Level, key_id: str) -> DsaKeypair fails { Error } {
-        let sk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sk-v1", level.dsa_alg_name(), key_id, b"")
-        let pk_arr: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-pk-v1", level.dsa_alg_name(), sk_arr, b"")
+        let sk_arr: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-dsa-sk-v1", level.dsa_alg_name(), key_id, b"")
+        let pk_arr: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-dsa-pk-v1", level.dsa_alg_name(), sk_arr, b"")
         let sk_vec: Vec<u8> = array32_to_vec(sk_arr)
         std.crypto.Wipe.wipe_in_place(mut sk_arr)
         let secret: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move sk_vec)
@@ -837,9 +837,9 @@ pub layer PqcCrypto.Test: PqcCrypto {
         if pk.bytes.len() != 32 {
             fail .InvalidKey
         }
-        let kem_ct: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ct-v1", pk.bytes, aad, plaintext)
-        let ss: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ss-v1", pk.level.kem_alg_name(), pk.bytes, kem_ct)
-        let nonce_full: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-nonce-v1", ss, aad, kem_ct)
+        let kem_ct: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-ct-v1", pk.bytes, aad, plaintext)
+        let ss: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-ss-v1", pk.level.kem_alg_name(), pk.bytes, kem_ct)
+        let nonce_full: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-nonce-v1", ss, aad, kem_ct)
         let nonce: Vec<u8> = Vec.with_capacity(AEAD_NONCE_LEN)
         for i in 0..AEAD_NONCE_LEN {
             nonce.push(nonce_full[i])
@@ -879,12 +879,12 @@ pub layer PqcCrypto.Test: PqcCrypto {
             fail .DecryptFailed
         }
         let derived_pk: [u8; 32] = blake3_hash_parts(
-            "bloodbaas-test-kem-pk-v1",
+            "bloodhouse-studio-test-kem-pk-v1",
             sk.level.kem_alg_name(),
             sk.secret.expose_bytes(),
             b"",
         )
-        let ss: [u8; 32] = blake3_hash_parts("bloodbaas-test-kem-ss-v1", sk.level.kem_alg_name(), derived_pk, kem_ct)
+        let ss: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-kem-ss-v1", sk.level.kem_alg_name(), derived_pk, kem_ct)
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_TAG_LEN)
         try {
             std.crypto.aes_gcm_open(ss, nonce, aad, sealed, mut out)?
@@ -903,12 +903,12 @@ pub layer PqcCrypto.Test: PqcCrypto {
 
     fn sign_bytes(sk: DsaSecretKey, message: [u8]) -> domain.QuerySignature fails { Error } {
         let derived_pk: [u8; 32] = blake3_hash_parts(
-            "bloodbaas-test-dsa-pk-v1",
+            "bloodhouse-studio-test-dsa-pk-v1",
             sk.level.dsa_alg_name(),
             sk.secret.expose_bytes(),
             b"",
         )
-        let sig: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sig-v1", sk.level.dsa_alg_name(), derived_pk, message)
+        let sig: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-dsa-sig-v1", sk.level.dsa_alg_name(), derived_pk, message)
         domain.QuerySignature {
             alg: sk.level.dsa_alg_name(),
             key_id: sk.key_id.clone(),
@@ -924,14 +924,14 @@ pub layer PqcCrypto.Test: PqcCrypto {
             Error.EncodingError => fail .SignatureInvalid
             _ => ?
         }
-        let expected: [u8; 32] = blake3_hash_parts("bloodbaas-test-dsa-sig-v1", pk.level.dsa_alg_name(), pk.bytes, message)
+        let expected: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-dsa-sig-v1", pk.level.dsa_alg_name(), pk.bytes, message)
         if !std.crypto.ct_eq(got, expected) {
             fail .SignatureInvalid
         }
     }
 
     fn verify_jws_pem(alg: JwsAlg, pem_pub: [u8], signing_input: [u8], sig: [u8]) fails { Error } {
-        let expected: [u8; 32] = blake3_hash_parts("bloodbaas-test-jws-v1", jws_alg_label(alg), pem_pub, signing_input)
+        let expected: [u8; 32] = blake3_hash_parts("bloodhouse-studio-test-jws-v1", jws_alg_label(alg), pem_pub, signing_input)
         if !std.crypto.ct_eq(sig, expected) {
             fail .SignatureInvalid
         }
