@@ -108,6 +108,8 @@ install_macos_app() {
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$cache/bloodhouse-studio" "$app/Contents/MacOS/bloodhouse-studio"
     cp "$openssl_dir"/openssl-*/LICENSE.txt "$app/Contents/Resources/OpenSSL-LICENSE.txt"
+    # Refs older than the icon do not have this file.
+    [ ! -f "$src/assets/AppIcon.icns" ] || cp "$src/assets/AppIcon.icns" "$app/Contents/Resources/"
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -116,6 +118,7 @@ install_macos_app() {
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleDisplayName</key><string>Bloodhouse Studio</string>
     <key>CFBundleExecutable</key><string>bloodhouse-studio</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>com.github.clickhouse.bloodhouse-studio.studio</string>
     <key>CFBundleName</key><string>Bloodhouse Studio</string>
     <key>CFBundlePackageType</key><string>APPL</string>

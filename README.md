@@ -337,6 +337,7 @@ Bloodhouse Studio.app/
   Contents/
     Info.plist
     MacOS/bloodhouse-studio
+    Resources/AppIcon.icns
     Resources/OpenSSL-LICENSE.txt
 ```
 
@@ -352,6 +353,7 @@ the release, for example:
     <key>CFBundleDevelopmentRegion</key><string>en</string>
     <key>CFBundleDisplayName</key><string>Bloodhouse Studio</string>
     <key>CFBundleExecutable</key><string>bloodhouse-studio</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>com.github.clickhouse.bloodhouse-studio.studio</string>
     <key>CFBundleName</key><string>Bloodhouse Studio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
@@ -361,6 +363,18 @@ the release, for example:
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
+```
+
+Copy the icon from `assets/AppIcon.icns`. After editing its source, `assets/app-icon.svg`,
+regenerate it (needs `brew install librsvg`):
+
+```bash
+iconset="$(mktemp -d)/AppIcon.iconset" && mkdir "$iconset"
+for s in 16 32 128 256 512; do
+  rsvg-convert -w $s -h $s assets/app-icon.svg -o "$iconset/icon_${s}x${s}.png"
+  rsvg-convert -w $((s * 2)) -h $((s * 2)) assets/app-icon.svg -o "$iconset/icon_${s}x${s}@2x.png"
+done
+iconutil -c icns "$iconset" -o assets/AppIcon.icns
 ```
 
 Copy the OpenSSL license from the OpenSSL source tree at

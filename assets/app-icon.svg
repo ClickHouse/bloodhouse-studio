@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>Bloodhouse Studio</title>
+  <!-- A blood drop sliced into database columns, on the macOS icon grid (824px tile, 100px margin). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2e2e2a"/>
+      <stop offset="1" stop-color="#111110"/>
+    </linearGradient>
+    <clipPath id="drop">
+      <path d="M512 212C540 340 722 446 722 612A210 210 0 0 1 302 612C302 446 484 340 512 212Z"/>
+    </clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="6"/>
+  <g clip-path="url(#drop)" fill="#faff69">
+    <rect x="302" y="200" width="66" height="640"/>
+    <rect x="390.5" y="200" width="66" height="640"/>
+    <rect x="479" y="200" width="66" height="640"/>
+    <rect x="567.5" y="200" width="66" height="640"/>
+    <rect x="656" y="200" width="66" height="640"/>
+  </g>
+</svg>
