@@ -483,6 +483,11 @@ priv fn draw_connection_dialog(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                         v.text("port_lbl", "Port", muted_st)
                         v.field("conn_port", "Port", s.app.connection_fields[1], ui.FieldSpec { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(1u64, next) })
                     }
+                    if !is_pg {
+                        let (hint, warns) = s.app.clickhouse_transport_hint()
+                        v.text("conn_native_hint", "HTTP interface only, not the native protocol (ports 9000 / 9440).", muted_st)
+                        v.text("conn_transport_hint", hint, if warns { err_st } else { muted_st })
+                    }
                     v.row("user_db_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                         v.text("user_lbl", "User", muted_st)
                         v.field("conn_user", "User", s.app.connection_fields[2], ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: f_st }, { move next => DesktopMsg.DialogField(2u64, next) })

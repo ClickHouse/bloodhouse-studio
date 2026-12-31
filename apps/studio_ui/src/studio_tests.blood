@@ -1371,3 +1371,58 @@ test "simple filters enforce MAX_FILTERS in cell menu and sanitize_view_state" {
     app.apply_result(res2)
     assert app.active_tab_view().view_filters.len() == result_view.MAX_FILTERS
 }
+
+test "the connect dialog says how ClickHouse will be reached" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_connection_engine(.ClickHouse)
+    let cases: Vec<(str, str, str, bool)> = [
+        ("127.0.0.1", "8123", "Connects with HTTP.", false),
+        ("ch.example.com", "8443", "Connects with HTTPS (encrypted).", false),
+        ("https://ch.example.com", "9443", "Connects with HTTPS (encrypted).", false),
+        ("ch.example.com", "8123", "Connects with unencrypted HTTP. For HTTPS, use port 8443.", true),
+        ("ch.example.com", "9440", "Port 9440 is the native protocol. Use 8443 (HTTPS) or 8123 (HTTP).", true),
+    ]
+    for case in cases {
+        app.set_connection_field(0u64, case.0)
+        app.set_connection_field(1u64, case.1)
+        let (hint, warns) = app.clickhouse_transport_hint()
+        assert hint == case.2
+        assert warns == case.3
+    }
+}
+
+test "a long host still gets a service name within the 64 byte limit" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_connection_engine(.ClickHouse)
+    app.set_save_as_service(true)
+    app.set_connection_field(0u64, "cx9xcq722s.us-east-2.aws.clickhouse-dev.com")
+    app.set_connection_field(1u64, "8443")
+    app.submit_connection()
+    let .Some(action) = app.take_pending_action_json() else {
+        assert false
+        return
+    }
+    assert action.contains("\"service_name\":\"ClickHouse cx9xcq722s:8443/default\"")
+}
+
+test "a failed connection keeps the typed password" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_connection_engine(.ClickHouse)
+    app.set_connection_field(3u64, "secret")
+    app.submit_connection()
+    app.reject_connection("Connection probe failed")
+    assert app.connection_fields[3] == "secret"
+}
+
+test "testing or submitting clears the other button's earlier message" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_connection_engine(.ClickHouse)
+    app.submit_connection()
+    app.reject_connection("Connection probe failed")
+    app.test_draft_connection()
+    assert app.dialog_status.is_empty()
+    app.apply_test_result(true, "Connected")
+    app.submit_connection()
+    assert app.test_status.is_empty()
+}

@@ -171,12 +171,12 @@ pub fn config_from_target(target: engine.ClickHouseTarget) -> Config fails { eng
     let raw_base: str = if !target.base_url.trim().is_empty() {
         target.base_url.trim()
     } else {
-        let host: str = target.host.trim()
+        let (scheme, host) = domain.clickhouse_endpoint(target.host, target.port.to_u64())
         validate_host_component(host)?
         if target.port == 0u16 {
             fail engine.Error.ConnectionFailed("clickhouse target requires base_url or host and valid port")
         }
-        "http://${host}:${target.port}"
+        "${scheme}://${host}:${target.port}"
     }
     let parsed: std.url.Url = parse_and_validate_base_url(raw_base)?
     let base_url: str = format_sanitized_base_url(parsed)
@@ -766,7 +766,8 @@ priv fn post_sql(
 ) -> Vec<u8> needs { http.Call } fails { engine.Error } {
     let url: str = build_query_url(cfg, format, bound)
     let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: cfg.timeout_ms
+        // A wrong port often just drops packets, and a long query limit must not apply to that.
+        connect_ms: std.num.min(cfg.timeout_ms, 10_000u64)
         headers_ms: cfg.timeout_ms
         total_ms: cfg.timeout_ms
         idle_ms: cfg.timeout_ms

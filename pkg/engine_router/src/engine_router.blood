@@ -180,6 +180,17 @@ priv fn open_pg_backend(
     )
 }
 
+/// Why the server or the network refused. These messages never carry credentials.
+priv fn engine_reason(err: engine.Error) -> str {
+    match err {
+        engine.Error.ConnectionFailed(msg) => msg.clone()
+        engine.Error.QueryFailed(msg) => msg.clone()
+        engine.Error.BootstrapFailed(msg) => msg.clone()
+        engine.Error.SignatureError(msg) => msg.clone()
+        engine.Error.Domain(d) => "$d"
+    }
+}
+
 priv fn open_ch_backend(
     target: engine.ClickHouseTarget,
     keys: pqc.SharedDsaKeys,
@@ -197,7 +208,7 @@ priv fn open_ch_backend(
     try {
         engine_ch.probe_connection(ch_cfg)?
     } catch {
-        _ => fail engine.ConnectionError.ProbeFailed("clickhouse probe failed ($summary)")
+        err => fail engine.ConnectionError.ProbeFailed("clickhouse probe failed ($summary): ${engine_reason(err)}")
     }
     if do_bootstrap {
         let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
@@ -205,7 +216,14 @@ priv fn open_ch_backend(
             try {
                 engine.QueryEngine.bootstrap()?
             } catch {
-                _ => fail engine.ConnectionError.BootstrapFailed("clickhouse bootstrap failed ($summary)")
+                err => {
+                    let reason: str = engine_reason(err)
+                    // Bootstrap only prepares saved queries. A user the server refuses to let create
+                    // them (403 or 500, depending on the version) can still browse and query.
+                    if !reason.contains("ClickHouse HTTP error (status ") {
+                        fail engine.ConnectionError.BootstrapFailed("clickhouse bootstrap failed ($summary): $reason")
+                    }
+                }
             }
         }
     }

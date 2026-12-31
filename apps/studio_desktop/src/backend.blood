@@ -199,10 +199,6 @@ pub fn format_store_error(err: result_store.StoreError) -> str {
     }
 }
 
-priv fn clear_draft_password(mut app: studio_ui.StudioApp) {
-    app.set_connection_field(3u64, "")
-}
-
 priv fn elapsed_ms(t0: u64, t1: u64) -> u64 {
     if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
 }
@@ -896,7 +892,6 @@ pub fn drain_pending_actions(
                 err => app.reject_connection(format_conn_error(err))
             }
         } else if act.kind == "save_service_and_connect" {
-            clear_draft_password(mut app)
             let .Some(eng) = parse_engine_kind(act.engine) else {
                 app.reject_connection("Unsupported database engine")
                 continue(i + 1u64)
@@ -939,7 +934,6 @@ pub fn drain_pending_actions(
                 err => app.reject_connection(format_conn_error(err))
             }
         } else if act.kind == "connect" {
-            clear_draft_password(mut app)
             let .Some(eng) = parse_engine_kind(act.engine) else {
                 app.reject_connection("Invalid connection engine")
                 continue(i + 1u64)

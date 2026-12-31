@@ -6,6 +6,21 @@ pub enum EngineKind {
     ClickHouse
 }
 
+/// The scheme and bare host used to reach ClickHouse's HTTP interface. A scheme typed in the host
+/// wins. Without one, the standard HTTPS ports use TLS.
+pub fn clickhouse_endpoint(raw_host: str, port: u64) -> (str, str) {
+    let host: str = raw_host.trim()
+    let (scheme, rest) = if host.starts_with("https://") {
+        ("https", host[8u64..host.len()].clone())
+    } else if host.starts_with("http://") {
+        ("http", host[7u64..host.len()].clone())
+    } else {
+        (if port == 443u64 || port == 8443u64 { "https" } else { "http" }, host)
+    }
+    let bare: str = if rest.ends_with("/") { rest[0u64..rest.len() - 1u64].clone() } else { rest }
+    (scheme.clone(), bare)
+}
+
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum ParamType {
     Text

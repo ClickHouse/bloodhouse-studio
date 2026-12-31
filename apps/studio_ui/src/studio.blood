@@ -2440,7 +2440,6 @@ pub fn StudioApp.set_error(mut app: StudioApp, message: str) {
         app.connecting = false
         app.dialog_status = message.clone()
         app.dialog_is_error = true
-        app.connection_fields[3] = ""
     }
     if app.connection_state == "Loading" {
         app.connection_state = "Unavailable"
@@ -2472,7 +2471,6 @@ pub fn StudioApp.reject_connection(mut app: StudioApp, message: str) {
     app.connecting = false
     app.dialog_status = message.clone()
     app.dialog_is_error = true
-    app.connection_fields[3] = ""
 }
 
 pub fn StudioApp.open_connection(mut app: StudioApp) {
@@ -2559,6 +2557,40 @@ pub fn StudioApp.set_save_as_service(mut app: StudioApp, save: bool) {
     app.save_as_service = save
 }
 
+/// Saved service names are limited to 64 bytes, which long cloud host names exceed.
+priv fn default_service_name(kind: domain.EngineKind, host: str, port: u64, db: str) -> str {
+    let full: str = "${engine_display_name(kind)} ${host}:${port}/${db}"
+    if full.len() <= 64u64 {
+        return full
+    }
+    let label: str = match host.split(".").get_cloned(0u64) {
+        .Some(first) => first
+        .None => host.clone()
+    }
+    let short: str = "${engine_display_name(kind)} ${label}:${port}/${db}"
+    short[0u64..short.floor_char_boundary(std.num.min(short.len(), 64u64))].clone()
+}
+
+/// What the connect dialog says about how ClickHouse will be reached, and whether it is a warning.
+pub fn StudioApp.clickhouse_transport_hint(app: StudioApp) -> (str, bool) {
+    let port: str = app.connection_fields[1].trim()
+    if port == "9000" || port == "9440" {
+        return ("Port $port is the native protocol. Use 8443 (HTTPS) or 8123 (HTTP).", true)
+    }
+    let port_number: u64 = try { std.num.parse_u64(port)? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    let (scheme, host) = domain.clickhouse_endpoint(app.connection_fields[0], port_number)
+    if scheme == "https" {
+        ("Connects with HTTPS (encrypted).", false)
+    } else if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+        ("Connects with HTTP.", false)
+    } else {
+        ("Connects with unencrypted HTTP. For HTTPS, use port 8443.", true)
+    }
+}
+
 priv fn validate_draft_fields(app: StudioApp) -> Option<(str, u64, str, str, str, str)> {
     let host: str = app.connection_fields[0].trim()
     let port: u64 = try { std.num.parse_u64(app.connection_fields[1].trim())? } catch {
@@ -2574,7 +2606,7 @@ priv fn validate_draft_fields(app: StudioApp) -> Option<(str, u64, str, str, str
     }
     let raw_name: str = app.connection_fields[5].trim()
     let svc_name: str = if raw_name.is_empty() {
-        "${engine_display_name(app.draft_engine)} ${host}:${port}/${db}"
+        default_service_name(app.draft_engine, host, port, db)
     } else {
         raw_name
     }
@@ -2593,6 +2625,7 @@ pub fn StudioApp.test_draft_connection(mut app: StudioApp) {
     app.testing = true
     app.test_ok = .None
     app.test_status = "Testing connection..."
+    app.dialog_status = ""
     app.pending_actions.push(PendingAction {
         kind: "test_connection"
         engine: engine_slug(app.draft_engine)
@@ -2614,6 +2647,7 @@ pub fn StudioApp.submit_connection(mut app: StudioApp) {
         return
     }
     app.connecting = true
+    app.test_status = ""
     app.dialog_status = if app.save_as_service { "Saving service & connecting..." } else { "Connecting..." }
     app.dialog_is_error = false
     if app.save_as_service {
