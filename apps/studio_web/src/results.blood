@@ -99,8 +99,9 @@ priv fn start_run(mut app: studio_ui.StudioApp, mut w: WebResults, act: studio_u
     if w.unavailable {
         if act.batch_id != 0u64 {
             let _ = app.finish_batch(act.batch_id, false, UNAVAILABLE_TEXT)
+        } else {
+            app.set_error(UNAVAILABLE_TEXT)
         }
-        app.set_error(UNAVAILABLE_TEXT)
         return
     }
     let saved: bool = act.kind == "run"

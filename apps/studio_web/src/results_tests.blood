@@ -319,6 +319,8 @@ test "multi-statement run fails cleanly when browser result storage is unavailab
         assert r.tab().batch.is_none()
         assert !r.tab().is_running()
         assert r.tab().is_error
+        assert r.tab().status_text.contains("Statement 1 of 2 failed")
+        assert r.tab().status_text.contains("private file storage")
         assert r.fetches.is_empty()
     }
 }
