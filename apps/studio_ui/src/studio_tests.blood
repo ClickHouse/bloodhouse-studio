@@ -1396,14 +1396,14 @@ test "a long host still gets a service name within the 64 byte limit" {
     app.pending_actions = []
     app.set_connection_engine(.ClickHouse)
     app.set_save_as_service(true)
-    app.set_connection_field(0u64, "cx9xcq722s.us-east-2.aws.clickhouse-dev.com")
+    app.set_connection_field(0u64, "ab1cde234f.us-east-2.aws.clickhouse.example.com")
     app.set_connection_field(1u64, "8443")
     app.submit_connection()
     let .Some(action) = app.take_pending_action_json() else {
         assert false
         return
     }
-    assert action.contains("\"service_name\":\"ClickHouse cx9xcq722s:8443/default\"")
+    assert action.contains("\"service_name\":\"ClickHouse ab1cde234f:8443/default\"")
 }
 
 test "a failed connection keeps the typed password" {
