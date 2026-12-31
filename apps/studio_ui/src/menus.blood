@@ -342,7 +342,8 @@ pub fn StudioApp.covered_rect(app: StudioApp) -> Option<ui.Rect> {
     if app.service_menu_open { return .Some(app.service_menu_rect()) }
     if app.cell_menu is .Some(m) { return .Some(pointer_menu_rect(app, m.x, m.y, result_view.ops_for(m.kind, m.is_null).len(), 0.0)) }
     if app.column_menu is .Some(m) { return .Some(pointer_menu_rect(app, m.x, m.y, 1u64, 0.0)) }
-    match app.tip_box() {
+    if app.tip_box() is .Some(t) { return .Some(t.0) }
+    match app.step_tip() {
         .Some(t) => .Some(t.0)
         .None => .None
     }

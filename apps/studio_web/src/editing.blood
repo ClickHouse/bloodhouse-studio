@@ -25,6 +25,9 @@ pub struct EditField {
     @std.Json(omit_empty)
     pub name: str = ""
     pub caret: u64 = 0u64
+    /// `sql`: statements of the last run and how they ended.
+    @std.Json(omit_empty)
+    pub marks: Vec<studio_ui.StatementMark> = []
 }
 
 priv fn clamp_utf8_caret(s: str, pos: u64) -> u64 {
@@ -399,6 +402,7 @@ priv fn collect_visible_edit_fields_from(
                     app.workspaces[wi].tabs[ti].sql,
                     app.workspaces[wi].tabs[ti].caret,
                 )
+                marks: app.statement_marks()
             })
         }
     }
@@ -663,7 +667,9 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
             }
             if sess.app.focus != .SqlEditor || sess.app.workspaces[wi].tabs[ti].caret != clamped {
                 sess.app.focus = .SqlEditor
+                let before: u64 = sess.app.workspaces[wi].tabs[ti].caret
                 sess.app.workspaces[wi].tabs[ti].caret = clamped
+                sess.app.follow_caret(before)
                 changed = true
             }
             1u32

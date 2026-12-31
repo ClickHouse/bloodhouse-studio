@@ -65,7 +65,7 @@ pub fn StudioApp.grid_layout(app: StudioApp, tab: QueryTab) -> GridLayout {
         .None => 0u64
     }
     let row_num_w: f32 = std.num.max(if mobile || app.is_compact_desktop() { 34.0 } else { 42.0 }, digits.to_f32() * GRID_CHAR_W + 14.0)
-    let view_w: f32 = std.num.max(app.viewport_w - app.sidebar_width(), 180.0) - row_num_w
+    let view_w: f32 = std.num.max(app.result_width(tab), 180.0) - row_num_w
     let cap: f32 = if mobile { GRID_MAX_COL_W_MOBILE } else { GRID_MAX_COL_W }
     let cols: u64 = match tab.result {
         .Some(r) => r.columns.len()

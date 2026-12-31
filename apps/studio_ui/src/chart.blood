@@ -517,7 +517,7 @@ priv fn draw_chart<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, visual: Run
         _ => .None
     }
     let panels: u64 = data.series.len()
-    let full_w: f32 = s.viewport_w - s.sidebar_width() - CHART_PAD * 2.0
+    let full_w: f32 = s.result_width(tab) - CHART_PAD * 2.0
     // Side by side when each stays wide enough to read, otherwise under each other.
     let across: bool = panels > 1u64 && full_w / panels.to_f32() >= CHART_PANEL_MIN_W
     let share: f32 = if across { (full_w - CHART_GAP * (panels - 1u64).to_f32()) / panels.to_f32() } else { full_w }

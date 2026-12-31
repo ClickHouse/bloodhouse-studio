@@ -705,6 +705,7 @@ pub fn sync_editors_from_app(mut s: DesktopState) {
     } else {
         s.sql_editor.sync_external_text(s.app.workspaces[wi].tabs[ti].sql, tab_caret)
     }
+    s.sql_editor.marks = s.app.statement_marks()
     if s.json_viewer.synced_ws != s.app.active_ws
         || s.json_viewer.synced_tab_id != tab_id
         || s.json_viewer.synced_json_rev != tab_json_rev
@@ -770,6 +771,7 @@ fn update(
                 .None => ()
                 .TextChanged(text, caret) => s.app.set_sql_with_caret(text, caret)
                 .CaretMoved(caret) => s.app.set_sql_caret(caret)
+                .ShowStep(step) => s.app.select_result(step)
                 .Copy(text) => s.clipboard_pending = .Some(text)
                 .RequestPaste => s.paste_requested = true
                 .InvokeCompletion => {
