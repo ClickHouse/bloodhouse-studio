@@ -76,7 +76,31 @@ test "axes use round numbers and include zero" {
     assert format_measure(1.35) == "1.35" && format_measure(1.5) == "1.5" && format_measure(1.04) == "1.04" && format_measure(0.0 - 40.0) == "-40"
     assert format_measure(1_234.0) == "1,234"
     assert format_measure(100_000_000.0) == "100M" && format_measure(999_960.0) == "1M" && format_measure(12_345.0) == "12.3K"
+    // Past the largest unit there is still only one.
+    assert format_measure(1.0e16) == "10,000T" && format_measure(2.5e17) == "250,000T" && rounded_count(1.0e18) == "1,000,000T"
+    assert format_measure(0.001) == "0.001" && format_measure(0.005) == "0.01" && format_measure(0.0) == "0"
     assert format_measure(1_298_979_494.0) == "1.3B" && format_measure(2_500_000_000_000.0) == "2.5T"
+}
+
+priv fn line(days: [i64]) -> Result<ChartData, str> {
+    let rows: Vec<Vec<domain.CellValue>> = [[domain.CellValue.Text("2024-01-${if d < 10 { "0" } else { "" }}$d"), domain.CellValue.Int64(d)] for d in days]
+    chart_of(table([col("day", "Date"), col("n", "Int64")], rows))
+}
+
+test "a line chart names its first and last points, and never one twice" {
+    let .Ok(two) = line([1, 2]) else { assert false; return }
+    let .Ok(even) = line([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) else { assert false; return }
+    let .Ok(bunched) = line([1, 2, 3, 31]) else { assert false; return }
+    for w in [200.0f32, 298.0, 410.0, 908.0] {
+        assert two.label_points(w) == [0u64, 1u64]
+        // The points near the start have no room for a second label.
+        assert bunched.label_points(w) == [0u64, 3u64]
+        let named: Vec<u64> = even.label_points(w)
+        assert named[0] == 0u64 && named[named.len() - 1u64] == 12u64
+        for i in 1u64..named.len() { assert named[i] > named[i - 1u64] }
+    }
+    assert even.label_points(908.0).len() == 7u64
+    assert even.label_points(100.0) == [0u64]
 }
 
 priv fn day(s: str) -> f64 { (time_place(s) ?? 0.0) / 86_400.0 }

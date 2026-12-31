@@ -826,8 +826,6 @@ priv fn has_error_code(msg: str, codes: [str]) -> bool {
     false
 }
 
-/// READONLY and ACCESS_DENIED: the user may read but not create anything.
-priv const NO_WRITE_CODES: [str; 2] = ["164", "497"]
 /// UNKNOWN_TABLE and UNKNOWN_DATABASE.
 priv const MISSING_CODES: [str; 2] = ["60", "81"]
 
@@ -985,10 +983,7 @@ pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine nee
             let _ = post_sql(config, BOOTSTRAP_DB_SQL, "", [])?
             let _ = post_sql(config, BOOTSTRAP_TABLE_SQL, "", [])?
         } catch {
-            engine.Error.QueryFailed(msg) | engine.Error.ConnectionFailed(msg) => {
-                // Without a place for saved queries everything else still works.
-                if !has_error_code(msg, NO_WRITE_CODES) { fail engine.Error.BootstrapFailed(msg.clone()) }
-            }
+            engine.Error.QueryFailed(msg) | engine.Error.ConnectionFailed(msg) => fail engine.Error.BootstrapFailed(msg.clone())
             _ => ?
         }
     }
@@ -1158,7 +1153,7 @@ pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine nee
     fn list_queries() -> Vec<domain.SavedQuery> fails { engine.Error } {
         let body: Vec<u8> = post_sql(config, LIST_QUERIES_SQL, JSON_COMPACT_FORMAT, []) catch {
             engine.Error.QueryFailed(msg) => {
-                // Read-only users have no saved queries.
+                // Users who cannot create the table have no saved queries.
                 if has_error_code(msg, MISSING_CODES) { return [] }
                 fail engine.Error.QueryFailed(msg.clone())
             }

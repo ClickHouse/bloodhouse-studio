@@ -897,16 +897,18 @@ priv layer ReadOnlyClickHouseApp(code: str): http.App {
     }
 }
 
-test "a read-only user can connect and has no saved queries, but other failures still stop the connection" {
+test "a read-only user has no saved queries, and errors carry only the code" {
     provide { pqc.PqcCrypto.OpenSsl } {
-        for case in [("497", true), ("164", true), ("241", false), ("497 secret", false)] {
+        // Only a plain number is passed on from the header.
+        for case in [("497", true), ("164", true), ("497 secret", false)] {
             let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ch-read-only")?
             let keys: KeyRing = KeyRing.from_keypair(move kp)
             provide { ReadOnlyClickHouseApp(case.0.clone()) } {
                 provide { http.Call.Loopback } {
                     provide { ClickHouse(test_config(), move keys) } {
                         let started: Result<(), engine.Error> = try engine.QueryEngine.bootstrap()
-                        assert started.is_ok() == case.1
+                        assert started.is_err()
+                        assert "$started".contains(", code ${case.0})") == case.1
                         assert !"$started".contains("secret")
                         assert engine.QueryEngine.list_queries()?.is_empty()
                     }

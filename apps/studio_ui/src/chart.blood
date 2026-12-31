@@ -124,10 +124,10 @@ pub fn rounded_count(size: f64) -> str {
         if size >= u.0 * 0.9995 {
             let n: f64 = size / u.0
             let decimals: f64 = if n >= 99.95 { 1.0 } else if n >= 9.995 { 10.0 } else { 100.0 }
-            return "${format_measure((n * decimals).round() / decimals)}${u.1}"
+            return "${plain_measure((n * decimals).round() / decimals)}${u.1}"
         }
     }
-    format_measure(size)
+    plain_measure(size)
 }
 
 /// Short text for a measure, such as `14.5M` or `1.35`.
@@ -136,10 +136,15 @@ pub fn format_measure(value: f64) -> str {
     let size: f64 = value.abs()
     if size >= 1.0e18 { return "$value" }
     if size >= 10_000.0 { return "$sign${rounded_count(size)}" }
+    if size > 0.0 && size < 0.005 { return "$value" }
+    "$sign${plain_measure(size)}"
+}
+
+/// A positive number with up to two decimals and no unit.
+priv fn plain_measure(size: f64) -> str {
     let hundredths: u64 = (size * 100.0 + 0.5).to_u64()
-    if hundredths == 0u64 && size > 0.0 { return "$value" }
     let part: u64 = hundredths % 100u64
-    let whole: str = "$sign${group_digits(hundredths / 100u64)}"
+    let whole: str = group_digits(hundredths / 100u64)
     if part == 0u64 {
         whole
     } else if part % 10u64 == 0u64 {
@@ -351,18 +356,51 @@ priv fn draw_plot<M>(data: ChartData, si: u64, scale: ChartScale, w: f32, h: f32
     }
 }
 
-/// Labels under the plot, each starting at the point it names.
+/// The points a line chart names under its plot: the first, the last, and those between that have room.
+pub fn ChartData.label_points(c: ChartData, w: f32) -> Vec<u64> {
+    let last: u64 = c.places.len() - 1u64
+    let out: Vec<u64> = [0u64]
+    if last == 0u64 || w < CHART_X_LABEL_W * 2.0 { return out }
+    // The outer labels stay inside the plot, so they take one and a half label widths up to the next center.
+    let steps: u64 = std.num.max((w / (CHART_X_LABEL_W * 1.6)).to_u64(), 1u64)
+    let used: f32 = CHART_X_LABEL_W
+    for k in 1u64..steps {
+        let at: u64 = c.nearest(k.to_f32() / steps.to_f32())
+        let left: f32 = c.places[at] * w - CHART_X_LABEL_W * 0.5
+        if left >= used && left + CHART_X_LABEL_W <= w - CHART_X_LABEL_W {
+            out.push(at)
+            used = left + CHART_X_LABEL_W
+        }
+    }
+    out.push(last)
+    out
+}
+
+/// Labels under the plot. A bar's label starts at the left of its slot. A line's labels are centered on
+/// their points, except the first and last, which line up with the ends of the plot.
 priv fn draw_x_labels<M>(data: ChartData, w: f32, st: ui.StyleId, mut v: ui.View<M>) {
-    let n: u64 = data.labels.len()
-    let slots: u64 = std.num.max(std.num.min(n, (w / CHART_X_LABEL_W).to_u64()), 1u64)
-    let every: u64 = (n + slots - 1u64) / slots
-    let count: u64 = if data.shape == .Bars { (n + every - 1u64) / every } else { slots }
-    let slot_w: f32 = if data.shape == .Bars { w * every.to_f32() / n.to_f32() } else { w / count.to_f32() }
-    let chars: u64 = std.num.max((slot_w / 7.0).to_u64(), 4u64)
     v.row("x_labels", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CHART_LABEL_H }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for i in 0u64..count {
-            let at: u64 = if data.shape == .Bars { i * every } else { data.nearest(i.to_f32() / count.to_f32()) }
-            v.text_box("x_$i", truncate_text(data.labels[at], chars), .Fixed { pt: slot_w }, .Fill, st)
+        if data.shape == .Line {
+            let named: Vec<u64> = data.label_points(w)
+            let used: f32 = 0.0
+            for i in 0u64..named.len() {
+                let at: u64 = named[i]
+                let (left, side): (f32, ui.Justify) = if i == 0u64 { (0.0, .Start) } else if i + 1u64 == named.len() { (w - CHART_X_LABEL_W, .End) } else { (data.places[at] * w - CHART_X_LABEL_W * 0.5, .Center) }
+                v.spacer("gap_$i", .Fixed { pt: left - used }, .Fill)
+                v.row("x_$i", ui.Box { w: .Fixed { pt: CHART_X_LABEL_W }, h: .Fill, justify: side }) { mut v =>
+                    v.text("at", truncate_text(data.labels[at], (CHART_X_LABEL_W / 7.0).to_u64()), st)
+                }
+                used = left + CHART_X_LABEL_W
+            }
+            return
+        }
+        let n: u64 = data.labels.len()
+        let slots: u64 = std.num.max(std.num.min(n, (w / CHART_X_LABEL_W).to_u64()), 1u64)
+        let every: u64 = (n + slots - 1u64) / slots
+        let slot_w: f32 = w * every.to_f32() / n.to_f32()
+        let chars: u64 = std.num.max((slot_w / 7.0).to_u64(), 4u64)
+        for i in 0u64..(n + every - 1u64) / every {
+            v.text_box("x_$i", truncate_text(data.labels[i * every], chars), .Fixed { pt: slot_w }, .Fill, st)
         }
     }
 }
