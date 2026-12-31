@@ -410,3 +410,7 @@ The main package areas are:
 - `apps/studio_web` — browser WASM host and DOM glue
 - `apps/studio_web_worker` — web worker that stores and reads query results in the browser
 - `apps/studio_desktop` — native app and direct PostgreSQL/ClickHouse backends
+
+## License
+
+[Apache License 2.0](LICENSE)
