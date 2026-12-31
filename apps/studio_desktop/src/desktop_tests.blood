@@ -1128,7 +1128,7 @@ test "desktop hidden ClickHouse batch step advances to the final visible run" {
                         assert app.active_tab_view().batch.is_none()
                         assert app.active_tab_view().is_running()
                         assert app.find_run(2u64) == .Some((0u64, 0u64))
-                        assert app.live_results() == [2u64]
+                        assert app.live_results() == [1u64, 2u64]
                         let jobs: Vec<JobRequest> = move std.mem.replace(mut sess.outbox, [])
                         assert jobs.len() == 1u64
                     }

@@ -234,7 +234,7 @@ test "a long value opens in a viewer that moves through it" {
     }
 }
 
-test "multi-statement run executes sequentially, deletes intermediate results, and shows the last result" {
+test "multi-statement run retains every result and shows the last result" {
     provide { std.sys.MemFs } {
         let r: Rig = Rig.new()?
         r.run("SELECT 1; SELECT 2; SELECT 3")
@@ -250,7 +250,8 @@ test "multi-statement run executes sequentially, deletes intermediate results, a
         assert r.tab().result.is_none()
         r.app.tick(1_000u64)
         r.pump()
-        assert !std.sys.Fs.exists("/r/result-1.arrow")?
+        assert std.sys.Fs.exists("/r/result-1.arrow")?
+        assert r.tab().results.len() == 1u64
 
         r.answer(2u64, 3u64)
         assert r.fetches.len() == 3u64
@@ -263,8 +264,21 @@ test "multi-statement run executes sequentially, deletes intermediate results, a
         assert !r.tab().is_running()
         let .Some(res) = r.tab().result else { assert false; return }
         assert res.row_count == 4u64
-        assert !std.sys.Fs.exists("/r/result-1.arrow")?
-        assert !std.sys.Fs.exists("/r/result-2.arrow")?
+        assert r.tab().results.len() == 3u64
+        assert r.tab().active_result == 2u64
+        assert std.sys.Fs.exists("/r/result-1.arrow")?
+        assert std.sys.Fs.exists("/r/result-2.arrow")?
+        assert std.sys.Fs.exists("/r/result-3.arrow")?
+
+        // Selecting result 1 loads its page from storage.
+        r.app.dispatch(studio_ui.Msg.SelectResult(0u64))
+        r.pump()
+        let .Some(first) = r.tab().result else { assert false; return }
+        assert first.row_count == 2u64
+        r.app.dispatch(studio_ui.Msg.SelectResult(2u64))
+        r.pump()
+        let .Some(last) = r.tab().result else { assert false; return }
+        assert last.row_count == 4u64
     }
 }
 
@@ -288,8 +302,9 @@ test "multi-statement run stops on the first error and keeps the previous result
         assert r.fetches.len() == 3u64
         assert r.tab().is_error
         assert r.tab().status_text.contains("Statement 2 of 3 failed")
+        assert r.tab().results.len() == 1u64
         let .Some(res) = r.tab().result else { assert false; return }
-        assert res.row_count == 5u64
+        assert res.row_count == 1u64
     }
 }
 

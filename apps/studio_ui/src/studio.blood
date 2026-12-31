@@ -76,6 +76,14 @@ pub struct RunBatch {
     pub active_index: u64
     /// Hidden result ID currently running, if any.
     pub active_id: Option<u64> = .None
+    pub active_columns: Vec<domain.ColumnMeta> = []
+    pub active_rows: u64 = 0u64
+    pub active_bytes: u64 = 0u64
+    pub active_scan: Option<ScanStats> = .None
+    pub active_inline: Option<domain.QueryResult> = .None
+    pub active_inline_store: Option<u64> = .None
+    pub active_exec_ms: Option<u64> = .None
+    pub active_started_ms: u64 = 0u64
     pub steps: Vec<PendingAction>
 }
 
@@ -168,6 +176,10 @@ pub enum Msg {
     CopyResult
     BlurInput
     SetResultTab(ResultTab)
+    SelectResult(u64)
+    ScrollResultsBy(f32)
+    HoverResult(u64, f32, f32)
+    LeaveResult
     /// Distance, and the height of the tree on screen.
     ScrollTree(f32, f32)
     ScrollGridBy(f32)
@@ -287,6 +299,12 @@ pub struct QueryTab {
     pub paged: Option<PagedInfo> = .None
     pub run: Option<RunState> = .None
     pub batch: Option<RunBatch> = .None
+    pub results: Vec<ResultSlot> = []
+    pub active_result: u64 = 0u64
+    pub run_statements: Vec<sql_text.Statement> = []
+    pub run_label: str = ""
+    pub show_result_strip: bool = false
+    pub result_scroll_x: f32 = 0.0
     pub mark: TabMark = .None
 }
 
@@ -386,6 +404,7 @@ pub struct StudioApp {
     pub sidebar_hot: bool = false
     pub tree_tip: Option<TreeTip> = .None
     pub chart_hover: Option<u64> = .None
+    pub result_hover: Option<ResultHover> = .None
     pub connection_open: bool
     pub connecting: bool
     pub testing: bool
@@ -1292,14 +1311,19 @@ priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64)
     if tab.is_running() {
         return
     }
+    let stmt_infos: Vec<sql_text.Statement> = []
     let statements: Vec<str> = []
     if mode == .AtCursor {
         match sql_text.statement_at(dialect, tab.sql, tab.caret) {
-            .Some(s) => statements.push(s.text.clone())
+            .Some(s) => {
+                stmt_infos.push(s.clone())
+                statements.push(s.text.clone())
+            }
             .None => ()
         }
     } else {
         for s in sql_text.split(dialect, tab.sql) {
+            stmt_infos.push(s.clone())
             statements.push(s.text.clone())
         }
     }
@@ -1363,6 +1387,13 @@ priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64)
     // A chart stays open, so running again redraws it.
     if app.workspaces[wi].tabs[ti].result_tab != .Chart { app.workspaces[wi].tabs[ti].result_tab = .Table }
     app.workspaces[wi].tabs[ti].result_json = ""
+    app.workspaces[wi].tabs[ti].results = []
+    app.workspaces[wi].tabs[ti].active_result = 0u64
+    app.workspaces[wi].tabs[ti].result_scroll_x = 0.0
+    app.workspaces[wi].tabs[ti].run_statements = stmt_infos.clone()
+    app.workspaces[wi].tabs[ti].run_label = statement_label(statements[total - 1u64].clone())
+    app.workspaces[wi].tabs[ti].show_result_strip = total > 1u64
+    app.result_hover = .None
     app.cell_menu = .None
     app.column_menu = .None
     app.expression_editor = .None
@@ -3098,6 +3129,7 @@ priv struct ConsoleStyles {
     gutter: ui.StyleId
     code_bg: ui.StyleId
     code_line_btn: ui.StyleId
+    code_line_hover: ui.StyleId
     code_empty_btn: ui.StyleId
     caret_txt: ui.StyleId
     results_bar: ui.StyleId
@@ -3387,6 +3419,9 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
         code_line_btn: v.style(ui.Style {
             bg: .Some(bg_editor),
             hover_bg: .Some(ui.Color.srgb(38u8, 38u8, 34u8, 1.0)),
+        })
+        code_line_hover: v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(55u8, 55u8, 34u8, 1.0)),
         })
         code_empty_btn: v.style(ui.Style {
             bg: .Some(bg_editor),
@@ -4070,7 +4105,9 @@ priv fn draw_editor_pane<M, H: NativeHost<M>>(
                 } else {
                     0u64
                 }
-                v.row("sql_line_$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st.code_line_btn }) { mut v =>
+                let hovered_line: bool = s.result_hover is .Some(rh) && result_hover_matches_line(tab, rh.index, dl.src_start, dl.src_end)
+                let line_style: ui.StyleId = if hovered_line { st.code_line_hover } else { st.code_line_btn }
+                v.row("sql_line_$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: line_style }) { mut v =>
                     v.on_click(host.wrap_msg(Msg.FocusSqlLine(li)))
                     draw_highlighted_line_with_caret(mut v, li, dl, show_caret, local_caret, code_pt, st)
                 }
@@ -4476,6 +4513,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     let row_end: u64 = if row_start + GRID_PAGE_SIZE < filtered_rows { row_start + GRID_PAGE_SIZE } else { std.num.max(filtered_rows, row_start) }
 
     // Results Bar (40px): functional Search results + stats left; Table | JSON | API + Copy right
+    draw_result_strip(s, tab, st, mut v, mobile, compact, host)
     v.row("res_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
         v.row("res_bar_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             let rs_w: f32 = if mobile { 120.0 } else if compact { 126.0 } else { 188.0 }
@@ -5080,6 +5118,7 @@ priv fn draw_layout<M, H: NativeHost<M>>(
         }
         draw_service_menu(s, mut v, host)
             draw_tree_tip(s, mut v, host)
+            draw_result_tip(s, mut v, host)
             draw_column_menu(s, mut v, host)
         draw_cell_menu(s, mut v, host)
         draw_expression_dialog(s, mut v, use_slots, host)
@@ -5129,6 +5168,7 @@ priv fn draw_layout<M, H: NativeHost<M>>(
             }
             draw_service_menu(s, mut v, host)
             draw_tree_tip(s, mut v, host)
+            draw_result_tip(s, mut v, host)
             draw_column_menu(s, mut v, host)
             draw_cell_menu(s, mut v, host)
             draw_expression_dialog(s, mut v, use_slots, host)
@@ -5766,6 +5806,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 open_new_tab_in_active(mut s)
             }
             .SelectTab(idx) => {
+                s.result_hover = .None
                 if idx < s.workspaces[wi].tabs.len() {
                     s.dismiss_completion()
                     clear_view_overlays(mut s)
@@ -5775,6 +5816,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .CloseTab(idx) => {
+                s.result_hover = .None
                 s.dismiss_completion()
                 close_tab_in_active(mut s, idx)
             }
@@ -5895,6 +5937,13 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.chart_hover = .None
                 s.refresh_json_view()
             }
+            .SelectResult(idx) => {
+                s.dismiss_completion()
+                s.select_result(idx)
+            }
+            .ScrollResultsBy(dx) => scroll_results_by(mut s, dx),
+            .HoverResult(idx, x, y) => hover_result(mut s, wi, ti, idx, x, y),
+            .LeaveResult => s.result_hover = .None
             .ScrollTree(dy, height) => {
                 s.tree_tip = .None
                 scroll_tree(mut s, wi, dy, height)

@@ -718,12 +718,15 @@ priv fn run_adhoc_sql(
         if act.batch_id != 0u64 {
             let batch_id: u64 = act.batch_id
             if act.hidden {
+                let t1: u64 = std.sys.Clock.now()
+                app.note_batch_inline_result(batch_id, raw_result, elapsed_ms(t0, t1))
                 let _advanced: bool = app.finish_batch(batch_id, true, "")
             } else if app.batch_target(batch_id) is .Some(target) {
                 let _taken: bool = app.take_batch(target.0, target.1, batch_id)
                 let t1: u64 = std.sys.Clock.now()
                 app.pending_exec_ms = .Some(elapsed_ms(t0, t1))
                 apply_direct_result_at(mut app, mut sess, target.0, target.1, move raw_result)
+                app.commit_visible_result_at(target.0, target.1)
             }
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
@@ -733,6 +736,9 @@ priv fn run_adhoc_sql(
             let t1: u64 = std.sys.Clock.now()
             app.set_exec_ms(elapsed_ms(t0, t1))
             apply_direct_result(mut app, mut sess, move raw_result)
+            let wi: u64 = app.active_ws
+            let ti: u64 = app.workspaces[wi].active_tab_idx
+            app.commit_visible_result_at(wi, ti)
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
                 let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
@@ -803,6 +809,9 @@ priv fn run_saved_query(
         let t1: u64 = std.sys.Clock.now()
         app.set_exec_ms(elapsed_ms(t0, t1))
         apply_direct_result(mut app, mut sess, move raw_result)
+        let wi: u64 = app.active_ws
+        let ti: u64 = app.workspaces[wi].active_tab_idx
+        app.commit_visible_result_at(wi, ti)
     } catch {
         err => app.set_error(format_engine_error(err))
     }
@@ -1099,16 +1108,30 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
     match move ev {
         .Described { id, columns, schema } => {
             let path: str = sess.library.path_for(id)
-            app.note_run_columns(id, columns)
+            if app.is_batch_result(id) {
+                app.note_batch_columns(id, columns.clone())
+            } else {
+                app.note_run_columns(id, columns)
+            }
             let _set: bool = sess.library.set_data(id, .Paged(result_store.PagedFile.new(path, move columns, move schema)))
         }
         .Batch { id, entry } => {
             let _added: bool = sess.library.add_batch(id, entry)
         }
-        .Scanned { id, stats } => app.note_scan(id, stats)
+        .Scanned { id, stats } => {
+            if app.is_batch_result(id) {
+                app.note_batch_scan(id, stats)
+            } else {
+                app.note_scan(id, stats)
+            }
+        }
         .Inline { id, result, store } => {
             if app.is_batch_result(id) {
-                store.cleanup()
+                if !sess.library.set_data(id, .Spill(store.clone())) {
+                    store.cleanup()
+                    return
+                }
+                app.note_batch_inline(id, move result)
                 return
             }
             // The tab may have closed while the last bytes were arriving.
@@ -1127,6 +1150,19 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
                     }
                 } else {
                     false
+                }
+                let paged_size: Option<(u64, u64)> = for rec in sess.library.records {
+                    if rec.id == id {
+                        if rec.data is .Paged(f) {
+                            break .Some((f.total_rows, f.total_bytes))
+                        }
+                        break .None
+                    }
+                } else {
+                    .None
+                }
+                if paged_size is .Some(sz) {
+                    app.note_batch_progress(id, sz.0, sz.1)
                 }
                 sess.library.finish(id)
                 sess.forget_running(id)

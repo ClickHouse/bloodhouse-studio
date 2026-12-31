@@ -1452,7 +1452,7 @@ test "multi-statement run queues one statement at a time and finishes with the l
     assert app.is_batch_result(101u64)
     assert app.live_results() == [101u64]
     app.finish_hidden_run(101u64, true, "")
-    assert app.live_results().is_empty()
+    assert app.live_results() == [101u64]
     let .Some(second) = app.take_pending_action_json() else {
         assert false
         return
@@ -1476,6 +1476,10 @@ test "multi-statement run queues one statement at a time and finishes with the l
     app.note_run_columns(103u64, [domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false }])
     app.end_run(103u64, .Complete, "", 20u64)
     assert app.visible_result() == .Some(103u64)
+    assert app.active_tab_view().results.len() == 3u64
+    assert app.active_tab_view().active_result == 2u64
+    assert app.active_tab_view().results[0].label == "SELECT 1"
+    assert app.active_tab_view().results[2].label == "SELECT 3"
 }
 
 test "run at cursor uses the statement under the caret" {
@@ -1633,4 +1637,100 @@ test "closing a tab stops an in-flight hidden batch statement" {
     assert stop_json.contains("\"result_id\":501")
     assert app.live_results().is_empty()
     assert app.active_tab_view().batch.is_none()
+}
+
+test "selecting a result swaps full result state and keeps every result live" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.clock_ms = 100u64
+    app.set_sql("SELECT 1; SELECT 2")
+    app.dispatch(Msg.RunQuery)
+    let .Some(_first) = app.take_pending_action_json() else { assert false; return }
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let batch_id: u64 = batch.id
+    let _s1: bool = app.batch_started(batch_id, 11u64)
+    app.note_batch_columns(11u64, [domain.ColumnMeta { name: "a", data_type: "UInt64", nullable: false }])
+    app.note_batch_progress(11u64, 2u64, 20u64)
+    app.finish_hidden_run(11u64, true, "")
+    assert app.active_tab_view().results.len() == 1u64
+    let .Some(_final) = app.take_pending_action_json() else { assert false; return }
+    let started: bool = app.begin_batch_final(batch_id, 22u64, 200u64)
+    assert started
+    app.note_run_columns(22u64, [domain.ColumnMeta { name: "b", data_type: "String", nullable: false }])
+    app.note_run_progress(22u64, 1u64, 10u64, 210u64)
+    app.end_run(22u64, .Complete, "", 220u64)
+    app.set_page(0u64, 0u64, [0u64], [[domain.CellValue.Text("hello")]])
+    app.workspaces[0].tabs[0].row_page = 4u64
+    app.workspaces[0].tabs[0].view_filters = [result_view.FilterSpec { column: 0u64, op: .Eq, value: "hello" }]
+    assert app.active_tab_view().results.len() == 2u64 && app.active_tab_view().active_result == 1u64
+    assert app.live_results().contains(11u64) && app.live_results().contains(22u64)
+    app.dispatch(Msg.SelectResult(0u64))
+    assert app.active_tab_view().active_result == 0u64
+    assert app.visible_result() == .Some(11u64)
+    let .Some(r0) = app.active_tab_view().result else { assert false; return }
+    assert r0.columns[0].name == "a" && r0.row_count == 2u64
+    assert app.active_tab_view().view_filters.is_empty()
+    app.dispatch(Msg.SelectResult(1u64))
+    assert app.active_tab_view().active_result == 1u64
+    assert app.visible_result() == .Some(22u64)
+    assert app.active_tab_view().row_page == 4u64
+    assert app.active_tab_view().view_filters.len() == 1u64
+}
+
+test "failed batch keeps completed results and selects the last one" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_sql("SELECT 1; SELECT nope; SELECT 3")
+    app.dispatch(Msg.RunQuery)
+    let .Some(_first) = app.take_pending_action_json() else { assert false; return }
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _s1: bool = app.batch_started(batch.id, 31u64)
+    app.note_batch_columns(31u64, [domain.ColumnMeta { name: "a", data_type: "UInt64", nullable: false }])
+    app.note_batch_progress(31u64, 1u64, 5u64)
+    app.finish_hidden_run(31u64, true, "")
+    let .Some(_second) = app.take_pending_action_json() else { assert false; return }
+    let _s2: bool = app.batch_started(batch.id, 32u64)
+    app.finish_hidden_run(32u64, false, "boom")
+    assert app.active_tab_view().results.len() == 1u64
+    assert app.active_tab_view().active_result == 0u64
+    assert app.visible_result() == .Some(31u64)
+    assert app.active_tab_view().is_error
+    assert app.active_tab_view().status_text.contains("Statement 2 of 3 failed: boom")
+}
+
+test "result pill strip scrolls horizontally and hover highlights only the matching statement" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_sql("SELECT 1;\nSELECT 2")
+    app.dispatch(Msg.RunQuery)
+    let .Some(_first) = app.take_pending_action_json() else { assert false; return }
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _s1: bool = app.batch_started(batch.id, 41u64)
+    app.finish_hidden_run(41u64, true, "")
+    let .Some(_final) = app.take_pending_action_json() else { assert false; return }
+    let _started: bool = app.begin_batch_final(batch.id, 42u64, 0u64)
+    app.note_run_columns(42u64, [domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false }])
+    app.end_run(42u64, .Complete, "", 0u64)
+    let tab: QueryTab = app.active_tab_view()
+    assert tab.show_result_strip && tab.results.len() == 2u64
+    assert result_hover_matches_line(tab, 0u64, 0u64, 8u64)
+    assert !result_hover_matches_line(tab, 0u64, 9u64, 17u64)
+    assert result_hover_matches_line(tab, 1u64, 9u64, 17u64)
+    app.dispatch(Msg.HoverResult(0u64, 60.0, 120.0))
+    assert app.result_hover is .Some(h) && h.index == 0u64
+    app.dispatch(Msg.ScrollResultsBy(100000.0))
+    assert app.active_tab_view().result_scroll_x == 0.0
+    app.dispatch(Msg.ScrollResultsBy(-100000.0))
+    assert app.active_tab_view().result_scroll_x == 0.0
+    // Long strips clamp scrolling to their content.
+    let mut_tab: QueryTab = app.active_tab_view()
+    for i in 0u64..20u64 {
+        mut_tab.results.push(ResultSlot { label: "SELECT a_long_statement_preview_$i" })
+    }
+    app.workspaces[0].tabs[0] = move mut_tab
+    app.dispatch(Msg.ScrollResultsBy(100000.0))
+    let (_, max_s): (f32, f32) = result_strip_metrics(app.active_tab_view(), false, false, 800.0)
+    assert app.active_tab_view().result_scroll_x > 0.0
+    app.dispatch(Msg.ScrollResultsBy(-100000.0))
+    assert app.active_tab_view().result_scroll_x == 0.0
 }

@@ -1,0 +1,467 @@
+namespace studio_ui
+
+/// Everything needed to restore a result when its pill is selected again.
+pub struct SavedResult {
+    pub result: Option<domain.QueryResult> = .None
+    pub paged: Option<PagedInfo> = .None
+    pub store_id: Option<u64> = .None
+    pub result_json: str = ""
+    pub json_revision: u64 = 0u64
+    pub result_search: str = ""
+    pub result_tab: ResultTab = .Table
+    pub exec_ms: Option<u64> = .None
+    pub scan: Option<ScanStats> = .None
+    pub grid_x: f32 = 0.0
+    pub col_widths: Vec<f32> = []
+    pub row_page: u64 = 0u64
+    pub view_sorts: Vec<result_view.SortSpec> = []
+    pub view_filters: Vec<result_view.FilterSpec> = []
+    pub view_expressions: Vec<result_view.ExpressionFilter> = []
+    pub status_text: str = ""
+    pub is_error: bool = false
+}
+
+pub struct ResultSlot {
+    pub label: str
+    pub sql: str = ""
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub saved: Option<SavedResult> = .None
+}
+
+@derive(Copy)
+pub struct ResultHover {
+    pub index: u64
+    pub x: f32
+    pub y: f32
+    pub since_ms: u64
+}
+
+/// A short single-line name for a statement.
+pub fn statement_label(sql: str) -> str {
+    let raw: str = sql.trim()
+    let out: str = ""
+    let prev_space: bool = false
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !out.is_empty() && !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+        } else if out.len() < 48u64 {
+            out.push(raw[i..i + 1u64].clone())
+            prev_space = false
+        }
+    }
+    let t: str = out.trim().clone()
+    if t.is_empty() { "SQL" } else { t }
+}
+
+priv fn save_active_result(tab: QueryTab) -> SavedResult {
+    SavedResult {
+        result: tab.result.clone()
+        paged: tab.paged.clone()
+        store_id: tab.store_id
+        result_json: tab.result_json.clone()
+        json_revision: tab.json_revision
+        result_search: tab.result_search.clone()
+        result_tab: tab.result_tab
+        exec_ms: tab.exec_ms
+        scan: tab.scan
+        grid_x: tab.grid_x
+        col_widths: tab.col_widths.clone()
+        row_page: tab.row_page
+        view_sorts: tab.view_sorts.clone()
+        view_filters: tab.view_filters.clone()
+        view_expressions: tab.view_expressions.clone()
+        status_text: tab.status_text.clone()
+        is_error: tab.is_error
+    }
+}
+
+priv fn restore_active_result(mut app: StudioApp, wi: u64, ti: u64, move saved: SavedResult) {
+    app.workspaces[wi].tabs[ti].result = move saved.result
+    app.workspaces[wi].tabs[ti].paged = move saved.paged
+    app.workspaces[wi].tabs[ti].store_id = saved.store_id
+    app.workspaces[wi].tabs[ti].result_json = move saved.result_json
+    app.workspaces[wi].tabs[ti].json_revision = saved.json_revision
+    app.workspaces[wi].tabs[ti].result_search = move saved.result_search
+    app.workspaces[wi].tabs[ti].result_tab = saved.result_tab
+    app.workspaces[wi].tabs[ti].exec_ms = saved.exec_ms
+    app.workspaces[wi].tabs[ti].scan = saved.scan
+    app.workspaces[wi].tabs[ti].grid_x = saved.grid_x
+    app.workspaces[wi].tabs[ti].col_widths = move saved.col_widths
+    app.workspaces[wi].tabs[ti].row_page = saved.row_page
+    app.workspaces[wi].tabs[ti].view_sorts = move saved.view_sorts
+    app.workspaces[wi].tabs[ti].view_filters = move saved.view_filters
+    app.workspaces[wi].tabs[ti].view_expressions = move saved.view_expressions
+    app.workspaces[wi].tabs[ti].status_text = move saved.status_text
+    app.workspaces[wi].tabs[ti].is_error = saved.is_error
+}
+
+pub fn StudioApp.select_result(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
+    if tab.is_running() || idx >= tab.results.len() || idx == tab.active_result {
+        return
+    }
+    if tab.results[idx].saved.is_none() {
+        return
+    }
+    if tab.active_result < tab.results.len() {
+        let saved: SavedResult = save_active_result(app.workspaces[wi].tabs[ti].clone())
+        app.workspaces[wi].tabs[ti].results[tab.active_result].saved = .Some(saved)
+    }
+    let .Some(target) = std.mem.replace(mut app.workspaces[wi].tabs[ti].results[idx].saved, .None) else {
+        return
+    }
+    restore_active_result(mut app, wi, ti, move target)
+    app.workspaces[wi].tabs[ti].active_result = idx
+    app.cell_menu = .None
+    app.column_menu = .None
+    app.chart_hover = .None
+    app.result_hover = .None
+    let needs_json: bool = app.workspaces[wi].tabs[ti].result_tab == .Json
+        && app.workspaces[wi].tabs[ti].result_json.is_empty()
+        && app.workspaces[wi].tabs[ti].paged.is_some()
+    if needs_json {
+        app.pending_actions.push(PendingAction { kind: "load_result_json" })
+    }
+}
+
+pub fn StudioApp.commit_visible_result_at(mut app: StudioApp, wi: u64, ti: u64) {
+    let label: str = if app.workspaces[wi].tabs[ti].run_label.is_empty() {
+        "Result 1"
+    } else {
+        app.workspaces[wi].tabs[ti].run_label.clone()
+    }
+    let (sql, start, end): (str, u64, u64) = match app.workspaces[wi].tabs[ti].run_statements.len() {
+        0u64 => ("", 0u64, 0u64)
+        _ => {
+            let n: u64 = app.workspaces[wi].tabs[ti].run_statements.len() - 1u64
+            let st: sql_text.Statement = app.workspaces[wi].tabs[ti].run_statements[n].clone()
+            (st.text.clone(), st.start, st.end)
+        }
+    }
+    app.workspaces[wi].tabs[ti].results.push(ResultSlot { label, sql, start, end, saved: .None })
+    app.workspaces[wi].tabs[ti].active_result = app.workspaces[wi].tabs[ti].results.len() - 1u64
+    app.workspaces[wi].tabs[ti].result_scroll_x = 0.0
+    scroll_active_pill_into_view(mut app, wi, ti)
+}
+
+/// Records metadata for the hidden statement whose result ID is `id`.
+pub fn StudioApp.note_batch_columns(mut app: StudioApp, id: u64, move columns: Vec<domain.ColumnMeta>) {
+    let .Some((wi, ti)) = app.find_batch_result(id) else { return }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        batch.active_columns = move columns
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+pub fn StudioApp.note_batch_progress(mut app: StudioApp, id: u64, rows: u64, bytes: u64) {
+    let .Some((wi, ti)) = app.find_batch_result(id) else { return }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        batch.active_rows = rows
+        batch.active_bytes = bytes
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+pub fn StudioApp.note_batch_scan(mut app: StudioApp, id: u64, stats: ScanStats) {
+    let .Some((wi, ti)) = app.find_batch_result(id) else { return }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        batch.active_scan = .Some(stats)
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+pub fn StudioApp.note_batch_inline(mut app: StudioApp, id: u64, move result: domain.QueryResult) {
+    let .Some((wi, ti)) = app.find_batch_result(id) else { return }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        batch.active_columns = result.columns.clone()
+        batch.active_rows = result.row_count
+        batch.active_inline = .Some(move result)
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+pub fn StudioApp.note_batch_inline_result(mut app: StudioApp, batch_id: u64, result: domain.QueryResult, exec_ms: u64) {
+    let .Some((wi, ti)) = app.batch_target(batch_id) else { return }
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        batch.active_columns = result.columns.clone()
+        batch.active_rows = result.row_count
+        batch.active_exec_ms = .Some(exec_ms)
+        batch.active_inline = .Some(result.clone())
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+/// Builds a ResultSlot from the batch's active hidden statement metadata.
+pub fn take_batch_result_slot(mut app: StudioApp, wi: u64, ti: u64, exec_ms: u64) -> ResultSlot {
+    let .Some(batch) = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) else {
+        return ResultSlot { label: "SQL" }
+    }
+    let idx: u64 = if batch.active_index > 0u64 { batch.active_index - 1u64 } else { 0u64 }
+    let slot_stmt: Option<sql_text.Statement> = if idx < app.workspaces[wi].tabs[ti].run_statements.len() {
+        .Some(app.workspaces[wi].tabs[ti].run_statements[idx].clone())
+    } else {
+        .None
+    }
+    let label: str = match slot_stmt {
+        .Some(st) => statement_label(st.text),
+        .None => "SQL"
+    }
+    let (sql, start, end): (str, u64, u64) = match slot_stmt {
+        .Some(st) => (st.text.clone(), st.start, st.end),
+        .None => ("", 0u64, 0u64)
+    }
+    let started: u64 = if batch.active_started_ms > 0u64 { batch.active_started_ms } else { app.clock_ms }
+    let ms: u64 = match batch.active_exec_ms {
+        .Some(v) => v
+        .None => if app.clock_ms >= started { app.clock_ms - started } else { 0u64 }
+    }
+    let slot: ResultSlot = ResultSlot { label, sql, start, end, saved: .None }
+    if batch.active_inline.is_some() {
+        let saved: SavedResult = SavedResult {
+            result: batch.active_inline.clone()
+            paged: .None
+            store_id: if batch.active_inline_store is .Some(id) { .Some(id) } else { batch.active_id }
+            result_tab: .Table
+            exec_ms: .Some(ms)
+            scan: batch.active_scan
+            status_text: "${group_digits(batch.active_rows)} rows"
+        }
+        slot.saved = .Some(saved)
+    } else {
+        let cols: Vec<domain.ColumnMeta> = batch.active_columns
+        let qr: domain.QueryResult = domain.QueryResult {
+            columns: cols.clone()
+            rows: []
+            row_count: batch.active_rows
+        }
+        let saved: SavedResult = SavedResult {
+            result: .Some(qr)
+            paged: .Some(PagedInfo {
+                total_rows: batch.active_rows
+                bytes: batch.active_bytes
+                state: .Complete
+            })
+            store_id: batch.active_id
+            result_tab: .Table
+            exec_ms: .Some(ms)
+            scan: batch.active_scan
+            status_text: "${group_digits(batch.active_rows)} rows"
+        }
+        slot.saved = .Some(saved)
+    }
+    app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    slot
+}
+
+/// Makes the last completed result the visible one after a failure or cancel.
+pub fn StudioApp.activate_last_completed(mut app: StudioApp, wi: u64, ti: u64) {
+    let n: u64 = app.workspaces[wi].tabs[ti].results.len()
+    if n == 0u64 {
+        app.workspaces[wi].tabs[ti].active_result = 0u64
+        return
+    }
+    let idx: u64 = n - 1u64
+    if app.workspaces[wi].tabs[ti].active_result < n
+        && app.workspaces[wi].tabs[ti].results[app.workspaces[wi].tabs[ti].active_result].saved.is_none() {
+        let cur: u64 = app.workspaces[wi].tabs[ti].active_result
+        let saved: SavedResult = save_active_result(app.workspaces[wi].tabs[ti].clone())
+        app.workspaces[wi].tabs[ti].results[cur].saved = .Some(saved)
+    }
+    if app.workspaces[wi].tabs[ti].results[idx].saved is .Some(_) {
+        let .Some(target) = std.mem.replace(mut app.workspaces[wi].tabs[ti].results[idx].saved, .None) else { return }
+        restore_active_result(mut app, wi, ti, move target)
+    }
+    app.workspaces[wi].tabs[ti].active_result = idx
+}
+
+// ---- result strip layout
+
+fn pill_max_w(mobile: bool, compact: bool) -> f32 {
+    if mobile { 132.0 } else if compact { 154.0 } else { 208.0 }
+}
+
+fn pill_label(label: str, mobile: bool, compact: bool) -> str {
+    let limit: u64 = if mobile { 10u64 } else if compact { 14u64 } else { 22u64 }
+    truncate_text(label, limit)
+}
+
+pub fn result_pill_width(label: str, mobile: bool, compact: bool) -> f32 {
+    let shown: str = pill_label(label, mobile, compact)
+    let chars: u64 = text_units(shown, 64u64)
+    let w: f32 = 28.0 + chars.to_f32() * 7.0
+    std.num.clamp(w, 76.0, pill_max_w(mobile, compact))
+}
+
+pub fn result_strip_metrics(tab: QueryTab, mobile: bool, compact: bool, view_w: f32) -> (f32, f32) {
+    let total: f32 = 0.0
+    for i in 0u64..tab.results.len() {
+        total += result_pill_width(tab.results[i].label, mobile, compact)
+        if i + 1u64 < tab.results.len() {
+            total += 6.0
+        }
+    }
+    let max_s: f32 = std.num.max(total - view_w, 0.0)
+    (total, max_s)
+}
+
+priv fn results_view_width(s: StudioApp, mobile: bool) -> f32 {
+    let sb: f32 = if mobile { 0.0 } else { s.sidebar_width() }
+    std.num.max(s.viewport_w - sb - 24.0, 80.0)
+}
+
+priv fn result_strip_scroll(tab: QueryTab) -> f32 {
+    std.num.max(tab.result_scroll_x, 0.0)
+}
+
+fn scroll_results_by(mut app: StudioApp, dx: f32) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
+    let mobile: bool = app.is_mobile()
+    let compact: bool = app.is_compact_desktop()
+    let view_w: f32 = results_view_width(app, mobile)
+    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
+    app.workspaces[wi].tabs[ti].result_scroll_x = std.num.clamp(tab.result_scroll_x + dx, 0.0, max_s)
+}
+
+pub fn scroll_active_pill_into_view(mut app: StudioApp, wi: u64, ti: u64) {
+    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
+    if tab.results.is_empty() { return }
+    let mobile: bool = app.is_mobile()
+    let compact: bool = app.is_compact_desktop()
+    let view_w: f32 = results_view_width(app, mobile)
+    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
+    let idx: u64 = if tab.active_result < tab.results.len() { tab.active_result } else { tab.results.len() - 1u64 }
+    let x: f32 = 0.0
+    for i in 0u64..idx {
+        x += result_pill_width(tab.results[i].label, mobile, compact) + 6.0
+    }
+    let w: f32 = result_pill_width(tab.results[idx].label, mobile, compact)
+    let cur: f32 = std.num.clamp(tab.result_scroll_x, 0.0, max_s)
+    let next: f32 = if x < cur { x } else if x + w > cur + view_w { x + w - view_w } else { cur }
+    app.workspaces[wi].tabs[ti].result_scroll_x = std.num.clamp(next, 0.0, max_s)
+}
+
+priv fn hover_result(mut app: StudioApp, wi: u64, ti: u64, idx: u64, x: f32, y: f32) {
+    if app.workspaces[wi].tabs[ti].results.len() <= idx {
+        app.result_hover = .None
+        return
+    }
+    let same: bool = app.result_hover is .Some(h) && h.index == idx
+    if same { return }
+    app.result_hover = .Some(ResultHover { index: idx, x, y, since_ms: app.clock_ms })
+}
+
+pub fn result_hover_matches_line(tab: QueryTab, idx: u64, line_start: u64, line_end: u64) -> bool {
+    if idx >= tab.results.len() { return false }
+    let slot: ResultSlot = tab.results[idx].clone()
+    if slot.end <= slot.start || slot.end > tab.sql.len() || slot.start >= slot.end { return false }
+    if !tab.sql.is_char_boundary(slot.start) || !tab.sql.is_char_boundary(slot.end) { return false }
+    if tab.sql[slot.start..slot.end] != slot.sql { return false }
+    line_start < slot.end && line_end > slot.start
+}
+
+fn draw_result_pill<M, H: NativeHost<M>>(i: u64, slot: ResultSlot, active: bool, mobile: bool, compact: bool, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let label: str = "${i + 1u64}  ${pill_label(slot.label, mobile, compact)}"
+    let w: f32 = result_pill_width(slot.label, mobile, compact)
+    let style: ui.StyleId = if active { st.seg_active } else { st.seg_idle }
+    v.button_box("res_pill_$i", label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, style, host.wrap_msg(Msg.SelectResult(i)))
+}
+
+fn draw_result_strip<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, st: ConsoleStyles, mut v: ui.View<M>, mobile: bool, compact: bool, host: H) {
+    if !tab.show_result_strip { return }
+    let view_w: f32 = results_view_width(s, mobile)
+    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
+    let scroll_x: f32 = std.num.clamp(result_strip_scroll(tab), 0.0, max_s)
+    let clip: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.row("res_strip_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }, style: st.results_bar }) { mut v =>
+        v.row("res_strip", ui.Box { w: .Fixed { pt: view_w }, h: .Fixed { pt: 34.0 }, gap: 0.0, align: .Center, style: clip }) { mut v =>
+            let x: f32 = 0.0
+            for i in 0u64..tab.results.len() {
+                let slot: ResultSlot = tab.results[i].clone()
+                let w: f32 = result_pill_width(slot.label, mobile, compact)
+                if x + w + 6.0 > scroll_x && x < scroll_x + view_w {
+                    let hidden: f32 = std.num.max(scroll_x - x, 0.0)
+                    let shown_w: f32 = std.num.max(w - hidden, 1.0)
+                    if hidden > 0.0 {
+                        v.row("strip_cut_$i", ui.Box { w: .Fixed { pt: shown_w }, h: .Fixed { pt: 28.0 }, justify: .End, align: .Center }) { mut v =>
+                            draw_result_pill(i, slot, i == tab.active_result, mobile, compact, st, mut v, host)
+                        }
+                    } else {
+                        if i > 0u64 { v.spacer("strip_gap_$i", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 }) }
+                        draw_result_pill(i, slot, i == tab.active_result, mobile, compact, st, mut v, host)
+                    }
+                }
+                x += w + 6.0
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dx, dy, precise: _ } => {
+                    let d: f32 = if ev.mods.shift && dx == 0.0 { dy } else if dx.abs() > dy.abs() { dx } else { dy }
+                    ui.Reply.Send(host.wrap_msg(Msg.ScrollResultsBy(d)))
+                }
+                .Move => {
+                    let local_x: f32 = ev.x + scroll_x
+                    let xpos: f32 = 0.0
+                    for i in 0u64..tab.results.len() {
+                        let w: f32 = result_pill_width(tab.results[i].label, mobile, compact)
+                        if local_x >= xpos && local_x < xpos + w {
+                            if s.result_hover is .Some(h) && h.index == i { return ui.Reply.Pass }
+                            return ui.Reply.Send(host.wrap_msg(Msg.HoverResult(i, ev.rect.x + ev.x, ev.rect.y + ev.y)))
+                        }
+                        xpos += w + 6.0
+                    }
+                    if s.result_hover.is_some() { ui.Reply.Send(host.wrap_msg(Msg.LeaveResult)) } else { ui.Reply.Pass }
+                }
+                .Leave => if s.result_hover.is_some() { ui.Reply.Send(host.wrap_msg(Msg.LeaveResult)) } else { ui.Reply.Pass }
+                _ => ui.Reply.Pass
+            }
+        }
+    }
+    v.spacer_styled("res_strip_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+}
+
+pub fn StudioApp.result_tip_waits(app: StudioApp) -> bool {
+    match app.result_hover {
+        .Some(h) => app.clock_ms < h.since_ms + TIP_DELAY_MS
+        .None => false
+    }
+}
+
+priv fn result_tip_text(app: StudioApp) -> Option<(str, str)> {
+    let .Some(h) = app.result_hover else { return .None }
+    if app.clock_ms < h.since_ms + TIP_DELAY_MS { return .None }
+    let wi: u64 = app.active_ws
+    let tab: QueryTab = app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].clone()
+    if h.index >= tab.results.len() { return .None }
+    let slot: ResultSlot = tab.results[h.index].clone()
+    let sql: str = slot.sql.replace("\n", " ").replace("\r", " ").trim().clone()
+    let title: str = truncate_text(sql, 240u64)
+    let detail: str = "Statement ${h.index + 1u64} of ${tab.results.len()}"
+    .Some((title, detail))
+}
+
+priv fn draw_result_tip<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    let .Some((title, detail)) = result_tip_text(s) else { return }
+    let .Some(h) = s.result_hover else { return }
+    let ms: MenuStyles = menu_styles(mut v)
+    let chars: u64 = text_units(title, 80u64)
+    let w: f32 = std.num.min(std.num.max(180.0, 24.0 + chars.to_f32() * 6.6), std.num.max(s.viewport_w - 16.0, 120.0))
+    let x: f32 = std.num.clamp(h.x + 8.0, 4.0, std.num.max(s.viewport_w - w - 4.0, 4.0))
+    let y: f32 = if h.y + 52.0 < s.viewport_h { h.y + 12.0 } else { std.num.max(h.y - 50.0, 4.0) }
+    let through: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("rtip_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: std.num.max(y - host.content_inset_top(), 0.0), right: 0.0, bottom: 0.0 }, align: .Start, style: through }) { mut v =>
+        v.col("rtip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 46.0 }, gap: 1.0, justify: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: ms.card }) { mut v =>
+            v.text_box("rtip_title", title, .Fill, .Fixed { pt: 18.0 }, ms.text)
+            v.text_box("rtip_detail", detail, .Fill, .Fixed { pt: 16.0 }, ms.dim)
+        }
+    }
+}
