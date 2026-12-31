@@ -20,6 +20,8 @@
   nav { display: flex; justify-content: space-between; padding-top: 20px; font-weight: 600; }
   nav a { text-decoration: none; }
   header { text-align: center; padding: 72px 0 48px; }
+  .notice { display: inline-block; border: 1px solid var(--accent); border-radius: 8px; padding: 8px 16px; margin-bottom: 32px; font-size: .95rem; color: var(--muted); }
+  .notice strong { color: var(--accent); }
   h1 { font-size: clamp(2.2rem, 6vw, 3.6rem); line-height: 1.1; letter-spacing: -.02em; margin: 0 0 16px; text-wrap: balance; }
   h1 span { color: var(--accent); }
   h1 .bloody { position: relative; display: inline-block; }
@@ -57,6 +59,7 @@
   </nav>
 
   <header>
+    <div class="notice"><strong>Purely experimental.</strong> Not a supported ClickHouse product. Expect bugs and breaking changes, and use it at your own risk.</div>
     <h1>A <span class="bloody">Bloody<svg class="drop" viewBox="0 0 10 14" aria-hidden="true"><path d="M5 0C6 4 10 6 10 9a5 5 0 0 1-10 0C0 6 4 4 5 0Z"/></svg></span> Console for <span>ClickHouse</span> and PostgreSQL, natively</h1>
     <p>A desktop workbench that connects straight to your database. Written in
        <a href="https://blood-lang.org/">Blood</a> and drawn on the GPU.</p>

@@ -1,5 +1,9 @@
 # Bloodhouse Studio
 
+> [!WARNING]
+> **Purely experimental.** Bloodhouse Studio is not a supported ClickHouse product. Expect bugs and
+> breaking changes, and use it at your own risk.
+
 Bloodhouse Studio is a Blood-native SQL workbench for PostgreSQL and ClickHouse. It includes:
 
 - a PostgreSQL + ClickHouse execution API and MCP server,
