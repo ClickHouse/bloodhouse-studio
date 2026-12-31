@@ -85,7 +85,9 @@ pub fn StudioApp.grid_layout(app: StudioApp, tab: QueryTab) -> GridLayout {
         }
         total = view_w
     }
-    let scroll_x: f32 = std.num.clamp(tab.grid_x, 0.0, std.num.max(total - view_w, 0.0))
+    // Whole points keep text sharp while scrolling. The far end stays exact.
+    let most: f32 = std.num.max(total - view_w, 0.0)
+    let scroll_x: f32 = if tab.grid_x >= most { most } else { std.num.max(tab.grid_x, 0.0).floor() }
     let first: u64 = 0u64
     let x: f32 = 0.0
     while first + 1u64 < cols && x + widths[first] <= scroll_x {

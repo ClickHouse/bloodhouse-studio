@@ -188,3 +188,33 @@ test "the wheel scrolls the tree" {
     sc.input(mut app, .Wheel { x: 100.0, y: 500.0, dy: 45.0 })
     assert app.active_workspace_view().tree_y == 45.0
 }
+
+test "long names keep both ends, so similar tables stay apart" {
+    assert cut_middle("RecommendationReportTableEntry", 18u64) == "Recommend…bleEntry"
+    assert cut_middle("RecommendationReportTable", 18u64) != cut_middle("RecommendationReportQuery", 18u64)
+    assert cut_middle("short", 18u64) == "short"
+    assert cut_middle("漢字漢字漢字漢字", 5u64) == "漢字…漢字"
+}
+
+test "a column's name and type share the row" {
+    assert split_columns(5u64, 6u64, 24u64) == (5u64, 6u64)
+    assert split_columns(30u64, 6u64, 24u64) == (18u64, 6u64)
+    assert split_columns(9u64, 30u64, 24u64) == (9u64, 15u64)
+    assert split_columns(30u64, 30u64, 24u64) == (12u64, 12u64)
+}
+
+test "names never take a second line" {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    assert app.apply_schema_json("[{\"schema\":\"a\",\"name\":\"RecommendationReportQueryEntryWWWWWWWWWW\",\"table_engine\":\"ReplacingMergeTree\",\"columns\":[]}]")
+    let (sc, tree): (ui.Scene<Msg>, ui.Id) = tree_key(app)
+    let .Some(row) = sc.rect_of(tree.child("tbl_0")) else {
+        assert false
+        return
+    }
+    let .Some(name) = sc.rect_of(tree.child("tbl_0").child("name")) else {
+        assert false
+        return
+    }
+    assert name.h == 18.0 && name.y == row.y + (row.h - 18.0) / 2.0
+}

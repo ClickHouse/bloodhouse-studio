@@ -215,6 +215,56 @@ pub fn short_type(name: str) -> str {
     out
 }
 
+/// Shortens `text` in the middle to about `keep` characters. Names in one database often start the
+/// same and differ at the end, so the end has to stay readable.
+pub fn cut_middle(text: str, keep: u64) -> str {
+    let starts: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        starts.push(pos)
+        pos = next_char_boundary(text, pos)
+    }
+    let room: u64 = std.num.max(keep, 4u64)
+    if starts.len() <= room { return sanitize_single_line(text) }
+    let tail: u64 = (room - 1u64) / 2u64
+    let head: u64 = room - 1u64 - tail
+    sanitize_single_line("${text[0u64..starts[head]]}…${text[starts[starts.len() - tail]..text.len()]}")
+}
+
+/// A name on one line in the space it has. A fixed height keeps the host from wrapping it.
+priv fn draw_tree_name<M>(text: str, room: f32, ts: TreeStyles, mut v: ui.View<M>) {
+    let width: f32 = room * ts.measure_slack
+    let full: f32 = v.measure_text(text, tree_name_font())
+    let shown: str = if full <= width {
+        text.clone()
+    } else {
+        let chars: u64 = 0u64
+        for i in 0u64..text.len() {
+            if (text.byte(i) & 0xC0u8) != 0x80u8 { chars += 1u64 }
+        }
+        // The letters that stay may be wider than average, so the result is measured too.
+        let fits: u64 = (chars.to_f32() * width / full).to_u64()
+        let cut: str = cut_middle(text, fits)
+        for less in 1u64..5u64 {
+            if v.measure_text(cut, tree_name_font()) <= width || fits <= less + 4u64 { break }
+            cut = cut_middle(text, fits - less)
+        }
+        cut
+    }
+    v.text_box("name", shown, .Fixed { pt: room }, .Fixed { pt: 18.0 }, ts.name)
+}
+
+/// How many characters a column's name and type get. Whichever is short leaves its room to the other.
+pub fn split_columns(name: u64, kind: u64, total: u64) -> (u64, u64) {
+    if name + kind <= total { return (name, kind) }
+    let half: u64 = total / 2u64
+    if kind <= half { return (total - kind, kind) }
+    if name <= half { return (name, total - name) }
+    (total - half, half)
+}
+
+priv fn tree_name_font() -> ui.Font { ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true } }
+
 @derive(Copy)
 priv struct TreeStyles {
     row: ui.StyleId
@@ -225,6 +275,10 @@ priv struct TreeStyles {
     column_type: ui.StyleId
     badge: ui.StyleId
     badge_text: ui.StyleId
+    preview: ui.StyleId
+    preview_text: ui.StyleId
+    /// Browsers draw names narrower than the estimate they are measured with.
+    measure_slack: f32
 }
 
 priv const TREE_ICON: f32 = 14.0
@@ -233,7 +287,9 @@ priv const TREE_BADGE: f32 = 24.0
 
 priv fn tree_ink() -> ui.Color { ui.Color.srgb(176u8, 176u8, 168u8, 1.0) }
 
-priv fn tree_styles<M>(always_chevron: bool, mut v: ui.View<M>) -> TreeStyles {
+priv fn tree_accent() -> ui.Color { ui.Color.srgb(240u8, 245u8, 120u8, 1.0) }
+
+priv fn tree_styles<M>(always_chevron: bool, exact_text: bool, mut v: ui.View<M>) -> TreeStyles {
     let text: ui.Color = ui.Color.srgb(238u8, 238u8, 232u8, 1.0)
     let dim: ui.Color = ui.Color.srgb(150u8, 150u8, 142u8, 1.0)
     TreeStyles {
@@ -248,7 +304,7 @@ priv fn tree_styles<M>(always_chevron: bool, mut v: ui.View<M>) -> TreeStyles {
             opacity: if always_chevron { 1.0 } else { 0.0 }
             hover_opacity: .Some(1.0)
         })
-        name: v.style(ui.Style { color: .Some(text), font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true } })
+        name: v.style(ui.Style { color: .Some(text), font: tree_name_font() })
         label: v.style(ui.Style { color: .Some(dim), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true } })
         column: v.style(ui.Style { color: .Some(text), font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true } })
         column_type: v.style(ui.Style { color: .Some(dim), font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, explicit_face: true } })
@@ -257,6 +313,13 @@ priv fn tree_styles<M>(always_chevron: bool, mut v: ui.View<M>) -> TreeStyles {
             color: .Some(ui.Color.srgb(206u8, 206u8, 198u8, 1.0))
             font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.0, align: .Center, explicit_face: true }
         })
+        preview: v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(250u8, 255u8, 105u8, 0.0))
+            hover_bg: .Some(ui.Color.srgb(250u8, 255u8, 105u8, 0.12))
+            radius: 5.0
+        })
+        preview_text: v.style(ui.Style { color: .Some(tree_accent()), font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 11.5, explicit_face: true } })
+        measure_slack: if exact_text { 1.0 } else { 1.07 }
     }
 }
 
@@ -267,8 +330,9 @@ priv fn draw_badge<M>(label: str, ts: TreeStyles, mut v: ui.View<M>) {
     }
 }
 
+/// Lines are one point wide and centered on half points, so on any display they cover whole pixels.
 priv fn icon_stroke() -> ui.canvas.StrokeStyle {
-    ui.canvas.StrokeStyle { width: 1.2, ink: tree_ink(), caps: ui.CAP_ROUND }
+    ui.canvas.StrokeStyle { width: 1.0, ink: tree_ink(), caps: ui.CAP_ROUND }
 }
 
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
@@ -292,10 +356,10 @@ priv fn draw_chevron<M>(open: bool, ts: TreeStyles, mut v: ui.View<M>) {
 
 priv fn draw_database_icon<M>(mut v: ui.View<M>) {
     v.canvas_static("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }) { mut c =>
-        half_ellipse(mut c, 2.0, 12.0, 3.2, -2.6)
-        for y in [3.2f32, 7.0, 10.8] { half_ellipse(mut c, 2.0, 12.0, y, 2.6) }
-        c.line(pt(2.0, 3.2), pt(2.0, 10.8), icon_stroke())
-        c.line(pt(12.0, 3.2), pt(12.0, 10.8), icon_stroke())
+        half_ellipse(mut c, 2.5, 11.5, 3.0, -2.0)
+        for y in [3.0f32, 7.0, 11.0] { half_ellipse(mut c, 2.5, 11.5, y, 2.0) }
+        c.line(pt(2.5, 3.0), pt(2.5, 11.0), icon_stroke())
+        c.line(pt(11.5, 3.0), pt(11.5, 11.0), icon_stroke())
     }
 }
 
@@ -310,9 +374,9 @@ priv fn draw_table_icon<M>(mut v: ui.View<M>) {
         c.quad_bezier(pt(3.0, 12.5), pt(1.5, 12.5), pt(1.5, 11.0), st)
         c.line(pt(1.5, 11.0), pt(1.5, 3.0), st)
         c.quad_bezier(pt(1.5, 3.0), pt(1.5, 1.5), pt(3.0, 1.5), st)
-        c.line(pt(1.5, 5.2), pt(12.5, 5.2), st)
-        c.line(pt(1.5, 8.85), pt(12.5, 8.85), st)
-        c.line(pt(5.5, 5.2), pt(5.5, 12.5), st)
+        c.line(pt(1.5, 5.5), pt(12.5, 5.5), st)
+        c.line(pt(1.5, 9.5), pt(12.5, 9.5), st)
+        c.line(pt(5.5, 5.5), pt(5.5, 12.5), st)
     }
 }
 
@@ -326,15 +390,14 @@ priv fn draw_view_icon<M>(mut v: ui.View<M>) {
     }
 }
 
-priv fn draw_tree_table<M, H: NativeHost<M>>(ws: ConnectionWorkspace, ti: u64, h: f32, ts: TreeStyles, mut v: ui.View<M>, compact: bool, host: H) {
+priv fn draw_tree_table<M, H: NativeHost<M>>(ws: ConnectionWorkspace, ti: u64, h: f32, width: f32, ts: TreeStyles, mut v: ui.View<M>, host: H) {
     let engine: str = table_engine_badge(ws.tables[ti].table_engine)
     v.row("tbl_$ti", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: ts.row }) { mut v =>
         v.on_click(host.wrap_msg(Msg.ToggleTable(ti)))
         draw_chevron(is_table_expanded_in(ws, table_key(ws.tables[ti])), ts, mut v)
         if is_view(ws.tables[ti]) { draw_view_icon(mut v) } else { draw_table_icon(mut v) }
-        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-            v.text("txt", truncate_text(ws.tables[ti].name, if compact { 9u64 } else { 17u64 }), ts.name)
-        }
+        // What the padding, arrow, icon, badge and gaps leave.
+        draw_tree_name(ws.tables[ti].name, width - (if engine.is_empty() { 52.0 } else { 82.0 }), ts, mut v)
         if !engine.is_empty() { draw_badge(engine, ts, mut v) }
     }
 }
@@ -345,7 +408,7 @@ priv fn draw_tree_label<M>(key: str, text: str, h: f32, left: f32, ts: TreeStyle
     }
 }
 
-priv fn draw_tree_row<M, H: NativeHost<M>>(ws: ConnectionWorkspace, dbs: Vec<TreeDatabase>, row: TreeRow, st: ConsoleStyles, ts: TreeStyles, mut v: ui.View<M>, compact: bool, host: H) {
+priv fn draw_tree_row<M, H: NativeHost<M>>(ws: ConnectionWorkspace, dbs: Vec<TreeDatabase>, row: TreeRow, width: f32, st: ConsoleStyles, ts: TreeStyles, mut v: ui.View<M>, host: H) {
     let h: f32 = row.h
     match row.kind {
         .Heading => draw_tree_label("tree_lbl", if ws.engine == .Postgres { "Schemas" } else { "Databases" }, h, 0.0, ts, mut v)
@@ -358,36 +421,49 @@ priv fn draw_tree_row<M, H: NativeHost<M>>(ws: ConnectionWorkspace, dbs: Vec<Tre
                 v.on_click(host.wrap_msg(Msg.ToggleDatabase(dbs[di].index)))
                 draw_chevron(dbs[di].open, ts, mut v)
                 draw_database_icon(mut v)
-                v.text("txt", truncate_text(dbs[di].name, if compact { 13u64 } else { 22u64 }), ts.name)
+                draw_tree_name(dbs[di].name, width - 42.0, ts, mut v)
             }
         }
         .Tables(di) => draw_tree_label("grp_t_$di", "TABLES (${group_digits(dbs[di].tables.len())})", h, 14.0, ts, mut v)
         .Views(di) => draw_tree_label("grp_v_$di", "VIEWS (${group_digits(dbs[di].views.len())})", h, 14.0, ts, mut v)
-        .Table(ti) => draw_tree_table(ws, ti, h, ts, mut v, compact, host)
+        .Table(ti) => draw_tree_table(ws, ti, h, width, ts, mut v, host)
         .About(ti) => {
-            v.row("tact_$ti", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 28.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            v.row("tact_$ti", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 let about: str = if ws.tables[ti].table_engine.is_empty() { "${ws.tables[ti].columns.len()} columns" } else { ws.tables[ti].table_engine.clone() }
-                v.text("about", truncate_text(about, if compact { 11u64 } else { 20u64 }), ts.label)
-                v.button_box("tprev", "Preview", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.PreviewTable(ti)))
+                v.text_box("about", cut_middle(about, ((width - 106.0) / 6.4).to_u64()), .Fixed { pt: width - 106.0 }, .Fixed { pt: 16.0 }, ts.label)
+                v.row("tprev", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: ts.preview }) { mut v =>
+                    v.on_click(host.wrap_msg(Msg.PreviewTable(ti)))
+                    v.canvas_static("play", ui.Size { w: 9.0, h: 10.0 }) { mut c =>
+                        let line: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink: tree_accent(), caps: ui.CAP_ROUND }
+                        c.line(pt(1.5, 1.2), pt(8.0, 5.0), line)
+                        c.line(pt(8.0, 5.0), pt(1.5, 8.8), line)
+                        c.line(pt(1.5, 8.8), pt(1.5, 1.2), line)
+                    }
+                    v.text("lbl", "Preview", ts.preview_text)
+                }
             }
         }
         .Loading(ti) => draw_tree_label("tload_$ti", "Loading columns…", h, 28.0, ts, mut v)
         .Column(ti, ci) => {
             v.row("tcol_${ti}_$ci", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 4.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 28.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: st.col_row }) { mut v =>
                 v.on_click(host.wrap_msg(Msg.InsertColumn(ti, ci)))
-                v.text("cn", truncate_text(ws.tables[ti].columns[ci].name, if compact { 8u64 } else { 14u64 }), ts.column)
-                v.text("ct", truncate_text(short_type(ws.tables[ti].columns[ci].data_type), if compact { 6u64 } else { 10u64 }), ts.column_type)
+                let kind: str = short_type(ws.tables[ti].columns[ci].data_type)
+                let split: (u64, u64) = split_columns(text_units(ws.tables[ti].columns[ci].name, 200u64), text_units(kind, 200u64), ((width - 38.0) / GRID_CHAR_W).to_u64())
+                v.text("cn", cut_middle(ws.tables[ti].columns[ci].name, split.0), ts.column)
+                v.text("ct", truncate_text(kind, split.1), ts.column_type)
             }
         }
         .Gap(ti) => v.spacer("tgap_$ti", .Fill, .Fixed { pt: h })
     }
 }
 
-priv fn draw_tree<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, host: H) {
+priv fn draw_tree<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, exact_text: bool, host: H) {
     let dbs: Vec<TreeDatabase> = ws.tree()
-    let ts: TreeStyles = tree_styles(s.is_mobile(), mut v)
+    let ts: TreeStyles = tree_styles(s.is_mobile(), exact_text, mut v)
     let total: f32 = tree_window(ws, dbs, 0.0, 0.0).total
-    let top: f32 = std.num.clamp(ws.tree_y, 0.0, std.num.max(total - ws.tree_h, 0.0))
+    let width: f32 = (if s.is_mobile() { s.viewport_w } else { s.sidebar_width() }) - (if compact { 20.0 } else { 28.0 })
+    // Whole points keep text and icons sharp while scrolling.
+    let top: f32 = std.num.clamp(ws.tree_y, 0.0, std.num.max(total - ws.tree_h, 0.0)).floor()
     let w: TreeWindow = tree_window(ws, dbs, top, top + s.viewport_h)
     let clip: ui.StyleId = v.style(ui.Style { clip_children: true })
     v.col("tree", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: clip }) { mut v =>
@@ -396,10 +472,10 @@ priv fn draw_tree<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st
             if row.y < top {
                 // Aligned to its bottom edge, so the scrolled part hangs out above.
                 v.col("tree_cut", ui.Box { w: .Fill, h: .Fixed { pt: row.y + row.h - top }, justify: .End }) { mut v =>
-                    draw_tree_row(ws, dbs, row, st, ts, mut v, compact, host)
+                    draw_tree_row(ws, dbs, row, width, st, ts, mut v, host)
                 }
             } else {
-                draw_tree_row(ws, dbs, row, st, ts, mut v, compact, host)
+                draw_tree_row(ws, dbs, row, width, st, ts, mut v, host)
             }
         }
     }

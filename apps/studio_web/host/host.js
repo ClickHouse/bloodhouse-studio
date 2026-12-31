@@ -297,6 +297,8 @@ async function initWebGPU(canvas) {
       return out;
     }
     @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+      // Points covered by one screen pixel. Edges are smoothed over exactly that width.
+      let px = fwidth(in.world.x);
       if (in.clip.z > 0.0 && in.clip.w > 0.0) {
         if (in.world.x < in.clip.x || in.world.y < in.clip.y ||
             in.world.x > in.clip.x + in.clip.z || in.world.y > in.clip.y + in.clip.w) {
@@ -307,14 +309,13 @@ async function initWebGPU(canvas) {
       let r = min(in.radius_bw.x, min(half.x, half.y));
       let p = abs(in.local - half) - (half - vec2<f32>(r, r));
       let d = length(max(p, vec2<f32>(0.0, 0.0))) + min(max(p.x, p.y), 0.0) - r;
-      if (d > 0.5) { discard; }
       let bw = in.radius_bw.y;
-      var col = in.fill;
-      if (bw > 0.0 && d > -bw && in.border.a > 0.0) {
-        col = in.border;
+      var col = vec4<f32>(in.fill.rgb * in.fill.a, in.fill.a);
+      if (bw > 0.0 && in.border.a > 0.0) {
+        let edge = clamp(0.5 + (d + bw) / px, 0.0, 1.0);
+        col = mix(col, vec4<f32>(in.border.rgb * in.border.a, in.border.a), edge);
       }
-      let aa = clamp(0.5 - d, 0.0, 1.0);
-      return vec4<f32>(col.rgb * (col.a * aa), col.a * aa);
+      return col * clamp(0.5 - d / px, 0.0, 1.0);
     }
   `;
 
@@ -499,6 +500,7 @@ function initWebGL2(canvas) {
     in vec4 v_clip, v_fill, v_border;
     out vec4 outColor;
     void main() {
+      float px = fwidth(v_world.x);
       if (v_clip.z > 0.0 && v_clip.w > 0.0) {
         if (v_world.x < v_clip.x || v_world.y < v_clip.y ||
             v_world.x > v_clip.x + v_clip.z || v_world.y > v_clip.y + v_clip.w) discard;
@@ -507,10 +509,12 @@ function initWebGL2(canvas) {
       float r = min(v_rbw.x, min(halfSz.x, halfSz.y));
       vec2 p = abs(v_local - halfSz) - (halfSz - vec2(r));
       float d = length(max(p, vec2(0.0))) + min(max(p.x, p.y), 0.0) - r;
-      if (d > 0.5) discard;
-      vec4 col = (v_rbw.y > 0.0 && d > -v_rbw.y && v_border.a > 0.0) ? v_border : v_fill;
-      float aa = clamp(0.5 - d, 0.0, 1.0);
-      outColor = vec4(col.rgb * (col.a * aa), col.a * aa);
+      vec4 col = vec4(v_fill.rgb * v_fill.a, v_fill.a);
+      if (v_rbw.y > 0.0 && v_border.a > 0.0) {
+        float edge = clamp(0.5 + (d + v_rbw.y) / px, 0.0, 1.0);
+        col = mix(col, vec4(v_border.rgb * v_border.a, v_border.a), edge);
+      }
+      outColor = col * clamp(0.5 - d / px, 0.0, 1.0);
     }`);
 
   const textProg = link(`#version 300 es

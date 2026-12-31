@@ -433,11 +433,14 @@ test "responsive breakpoints support compact desktop at 655x940, full desktop ab
     let _ = sc_compact.step(app, mut sh_compact, ui.OutlineText {})
     assert sh_compact.quads > 0 && sh_compact.runs > 0
 
-    // Standard desktop > 850 uses ~240px sidebar
+    // Standard desktop > 850 uses ~240px sidebar, and wide windows get more
     app.set_viewport(1280.0, 800.0)
     assert !app.is_mobile()
     assert !app.is_compact_desktop()
+    assert app.sidebar_width() == 280.0
+    app.set_viewport(1100.0, 800.0)
     assert app.sidebar_width() == 240.0
+    app.set_viewport(1280.0, 800.0)
     let top_total_800: f32 = TOP_TAB_BAR_H + TOOLBAR_H + app.editor_surface_height(false)
     assert top_total_800 >= 360.0 && top_total_800 <= 376.0
 

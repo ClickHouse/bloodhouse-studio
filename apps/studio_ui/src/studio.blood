@@ -4,6 +4,9 @@ priv const MOBILE_BREAKPOINT_PT: f32 = 640.0
 priv const COMPACT_DESKTOP_MAX_PT: f32 = 850.0
 priv const COMPACT_SIDEBAR_W: f32 = 170.0
 priv const DESKTOP_SIDEBAR_W: f32 = 240.0
+/// Table names are often long, so larger windows give them more room.
+priv const WIDE_SIDEBAR_W: f32 = 280.0
+priv const WIDE_MIN_PT: f32 = 1200.0
 priv const TOP_TAB_BAR_H: f32 = 36.0
 priv const TOOLBAR_H: f32 = 44.0
 priv const PARAM_BAR_H: f32 = 32.0
@@ -578,6 +581,8 @@ pub fn StudioApp.sidebar_width(app: StudioApp) -> f32 {
         0.0
     } else if app.is_compact_desktop() {
         COMPACT_SIDEBAR_W
+    } else if app.viewport_w >= WIDE_MIN_PT {
+        WIDE_SIDEBAR_W
     } else {
         DESKTOP_SIDEBAR_W
     }
@@ -3743,7 +3748,7 @@ priv fn draw_explorer_content<M, H: NativeHost<M>>(
         }
 
         if s.explorer_tab == .Tables && !ws.tables.is_empty() {
-            draw_tree(s, ws, st, mut v, compact, host)
+            draw_tree(s, ws, st, mut v, compact, use_slots, host)
             return
         }
         v.scroll("exp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
