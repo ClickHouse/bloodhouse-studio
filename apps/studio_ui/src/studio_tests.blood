@@ -1806,3 +1806,16 @@ test "the rail takes room only when there are several statements and space for i
     app.set_viewport(800.0, 800.0)
     assert app.rail_width(tab) == 0.0
 }
+
+test "statements on one line share a mark, and each click shows the next one" {
+    let app: StudioApp = StudioApp.seeded()
+    run_two(mut app, "SELECT a FROM t; SELECT 2")
+    for want in [0u64, 1u64, 0u64] {
+        let marks: Vec<StatementMark> = app.statement_marks()
+        assert marks.len() == 1u64 && marks[0].open && marks[0].active
+        assert marks[0].step == want
+        app.select_result(marks[0].step)
+        assert app.active_tab_view().active_result == want
+    }
+    assert app.statement_marks()[0].note.starts_with("25 rows")
+}

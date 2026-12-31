@@ -1185,3 +1185,39 @@ test "the desktop window lays out the rail, and a click on a gutter mark shows t
     }
     assert state.sql_editor.handle_input(down, false) == EditorOutcome.ShowStep(0u64)
 }
+
+test "a last statement whose rows cannot be saved is shown as failed" {
+    let big: str = std.text.from_utf8_lossy(Vec.filled<u8>(result_store.DEFAULT_INLINE_THRESHOLD + 1u64, 'x').view_of())
+    let store: engine.MemoryStore = make_test_store(.Postgres)
+    store.set_canned_result("SELECT 1", one_cell_result(1i64))
+    store.set_canned_result("SELECT 2", domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "t", data_type: "text", nullable: false }]
+        rows: [[domain.CellValue.Text(big)]]
+        row_count: 1u64
+    })
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-fails")
+    sess.connected = true
+    sess.max_spill_bytes = 10u64
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("spill-fails", .Postgres) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.pending_actions = []
+                        app.connection_open = false
+                        app.set_sql("SELECT 1; SELECT 2")
+                        app.dispatch(studio_ui.Msg.RunQuery)
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        let tab: studio_ui.QueryTab = app.active_tab_view()
+                        assert tab.results[0].state == .Done && tab.results[1].state == .Failed
+                        assert tab.active_result == 1u64 && tab.is_error && tab.result.is_none()
+                        assert tab.status_text.contains("Statement 2 of 2 failed")
+                        app.dispatch(studio_ui.Msg.SelectResult(0u64))
+                        assert app.active_tab_view().result is .Some(r) && r.row_count == 1u64
+                    }
+                }
+            }
+        }
+    }
+}

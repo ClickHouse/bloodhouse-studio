@@ -246,6 +246,22 @@ priv fn fail_step(mut app: StudioApp, wi: u64, ti: u64, idx: u64, detail: str, m
     show_slot(mut app, wi, ti, idx)
 }
 
+/// Reports that a statement ran but its result could not be kept.
+pub fn StudioApp.fail_run_slot(mut app: StudioApp, wi: u64, ti: u64, detail: str) {
+    let idx: u64 = app.workspaces[wi].tabs[ti].run_slot
+    let count: u64 = app.workspaces[wi].tabs[ti].results.len()
+    let message: str = detail.clone()
+    // A statement that only ran again keeps its earlier result.
+    if idx < count && app.workspaces[wi].tabs[ti].results[idx].state == .Running {
+        message = "Statement ${idx + 1u64} of $count failed: $detail"
+        fail_step(mut app, wi, ti, idx, detail, message)
+    }
+    app.workspaces[wi].tabs[ti].status_text = message.clone()
+    app.workspaces[wi].tabs[ti].is_error = true
+    if wi != app.active_ws || ti != app.workspaces[wi].active_tab_idx { app.workspaces[wi].tabs[ti].mark = .Failed }
+    app.error_toast = .Some(move message)
+}
+
 /// Ends the run at a cancelled statement and shows the last result there is, if none is on screen.
 priv fn cancel_step(mut app: StudioApp, wi: u64, ti: u64, idx: u64) {
     skip_waiting(mut app, wi, ti)
@@ -526,9 +542,10 @@ priv fn draw_step_tip<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host
 
 // ---- statements in the editor
 
-/// What the editor shows beside one statement. Lines count from 0.
+/// What the editor shows beside one statement, or beside several that share a line. Lines count from 0.
 @derive(Eq, Show, std.Json)
 pub struct StatementMark {
+    /// The statement a click shows.
     pub step: u64
     pub first: u64
     pub last: u64
@@ -604,6 +621,55 @@ pub fn StudioApp.statement_marks(app: StudioApp) -> Vec<StatementMark> {
             }
             open: app.workspaces[wi].tabs[ti].can_show(i)
         })
+    }
+    join_marks(out)
+}
+
+/// Statements that share a line share a mark, because there is only one place to click. It looks like the
+/// statement on screen, and each click shows the next one.
+priv fn join_marks(marks: Vec<StatementMark>) -> Vec<StatementMark> {
+    let out: Vec<StatementMark> = []
+    let i: u64 = 0u64
+    while i < marks.len() {
+        let end: u64 = i + 1u64
+        while end < marks.len() && marks[end].first <= marks[end - 1u64].last { end += 1u64 }
+        let joined: StatementMark = marks[i].clone()
+        if end - i > 1u64 {
+            let shown: Option<u64> = .None
+            for k in i..end {
+                if marks[k].active { shown = .Some(k) }
+                if marks[k].hover { joined.hover = true }
+            }
+            joined.last = marks[end - 1u64].last
+            joined.active = shown.is_some()
+            joined.open = false
+            // Starts after the statement on screen and wraps around.
+            let from: u64 = match shown {
+                .Some(k) => k + 1u64
+                .None => i
+            }
+            for n in 0u64..end - i {
+                let k: u64 = i + (from - i + n) % (end - i)
+                if marks[k].open {
+                    joined.step = marks[k].step
+                    joined.open = true
+                    break
+                }
+            }
+            if shown is .Some(k) {
+                joined.tone = marks[k].tone.clone()
+                joined.note = marks[k].note.clone()
+            } else {
+                joined.note = "${end - i} statements"
+                for tone in ["done", "idle", "running", "failed"] {
+                    for k in i..end {
+                        if marks[k].tone == tone { joined.tone = tone.clone() }
+                    }
+                }
+            }
+        }
+        out.push(move joined)
+        i = end
     }
     out
 }

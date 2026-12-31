@@ -521,17 +521,8 @@ priv fn execute_clickhouse_streaming(
     }
 }
 
-/// Shows a result that arrived in one piece, moving oversized cells to disk.
-priv fn apply_direct_result(
-    mut app: studio_ui.StudioApp,
-    mut sess: DesktopSession,
-    move raw_res: domain.QueryResult,
-) needs { std.sys.Fs } {
-    let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
-    apply_direct_result_at(mut app, mut sess, wi, ti, move raw_res)
-}
-
+/// Shows a result that arrived in one piece, moving oversized cells to disk. When they cannot be saved, the
+/// tab shows why instead.
 priv fn apply_direct_result_at(
     mut app: studio_ui.StudioApp,
     mut sess: DesktopSession,
@@ -540,7 +531,9 @@ priv fn apply_direct_result_at(
     move raw_res: domain.QueryResult,
 ) needs { std.sys.Fs } {
     if !has_large_cell(raw_res) {
+        app.open_run_slot(wi, ti)
         app.apply_result_at(wi, ti, move raw_res)
+        app.close_run_slot(wi, ti)
         return
     }
     let id: u64 = sess.library.begin()
@@ -548,7 +541,7 @@ priv fn apply_direct_result_at(
     let writer: result_store.SpillWriter = result_store.SpillWriter.open(sess.library.spill_path_for(id), sess.max_spill_bytes) catch {
         err => {
             sess.library.remove(id)
-            app.set_error(format_store_error(err))
+            app.fail_run_slot(wi, ti, format_store_error(err))
             return
         }
     }
@@ -556,13 +549,15 @@ priv fn apply_direct_result_at(
     match move spilled {
         .Ok(out) => {
             let _set: bool = sess.library.set_data(id, .Spill(writer.finish()))
+            app.open_run_slot(wi, ti)
             app.apply_result_at(wi, ti, move out)
             app.own_result_at(wi, ti, id)
+            app.close_run_slot(wi, ti)
         }
         .Err(err) => {
             writer.abort()
             sess.library.remove(id)
-            app.set_error(format_store_error(err))
+            app.fail_run_slot(wi, ti, format_store_error(err))
         }
     }
 }
@@ -725,9 +720,7 @@ priv fn run_adhoc_sql(
                 let _taken: bool = app.take_batch(target.0, target.1, batch_id)
                 let t1: u64 = std.sys.Clock.now()
                 app.pending_exec_ms = .Some(elapsed_ms(t0, t1))
-                app.open_run_slot(target.0, target.1)
                 apply_direct_result_at(mut app, mut sess, target.0, target.1, move raw_result)
-                app.close_run_slot(target.0, target.1)
             }
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
@@ -736,10 +729,8 @@ priv fn run_adhoc_sql(
         } else {
             let t1: u64 = std.sys.Clock.now()
             app.set_exec_ms(elapsed_ms(t0, t1))
-            apply_direct_result(mut app, mut sess, move raw_result)
-            let wi: u64 = app.active_ws
-            let ti: u64 = app.workspaces[wi].active_tab_idx
-            app.close_run_slot(wi, ti)
+            let (wi, ti): (u64, u64) = active_tab_at(app)
+            apply_direct_result_at(mut app, mut sess, wi, ti, move raw_result)
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
                 let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
@@ -809,10 +800,8 @@ priv fn run_saved_query(
         let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
         let t1: u64 = std.sys.Clock.now()
         app.set_exec_ms(elapsed_ms(t0, t1))
-        apply_direct_result(mut app, mut sess, move raw_result)
-        let wi: u64 = app.active_ws
-        let ti: u64 = app.workspaces[wi].active_tab_idx
-        app.close_run_slot(wi, ti)
+        let (wi, ti): (u64, u64) = active_tab_at(app)
+        apply_direct_result_at(mut app, mut sess, wi, ti, move raw_result)
     } catch {
         err => app.set_error(format_engine_error(err))
     }
