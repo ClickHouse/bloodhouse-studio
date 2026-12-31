@@ -93,6 +93,30 @@
       width: 40px; padding: 9px 9px 9px 0; text-align: right; color: #989891;
     }
     .edit-box .sql-colors { left: 40px; padding-left: 4px; }
+    .marks-behind, .marks-front { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+    .marks-front { right: auto; width: 40px; }
+    .marks-behind > div, .marks-front > div { position: relative; }
+    .mark-band { position: absolute; left: 40px; right: 0; background: #faff691a; }
+    .mark-note {
+      position: absolute; right: 14px; color: #8a8a82;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .mark-note span { font: 500 12px/23px var(--font-sans); }
+    .mark-note.active { color: #c8c8c0; }
+    .mark-note.failed { color: #f87171; }
+    .mark-bar {
+      position: absolute; left: 0; width: 40px; padding: 0; border: 0; background: none;
+      pointer-events: auto; cursor: pointer;
+    }
+    .mark-bar:disabled { cursor: default; }
+    .mark-bar::before {
+      content: ""; position: absolute; left: 3px; top: 2px; bottom: 2px; width: 3px;
+      border-radius: 2px; background: #605f59;
+    }
+    .mark-bar.active::before, .mark-bar:enabled:hover::before { width: 5px; }
+    .mark-bar.done::before { background: #52cc80; }
+    .mark-bar.failed::before { background: #f87171; }
+    .mark-bar.running::before { background: var(--yellow); }
     .edit-box textarea { color: transparent; caret-color: white; }
     .edit-box textarea::selection { color: transparent; background: #739cfc66; }
     #result-json {

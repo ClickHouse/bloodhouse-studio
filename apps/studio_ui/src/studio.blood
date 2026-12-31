@@ -81,7 +81,6 @@ pub struct RunBatch {
     pub active_bytes: u64 = 0u64
     pub active_scan: Option<ScanStats> = .None
     pub active_inline: Option<domain.QueryResult> = .None
-    pub active_inline_store: Option<u64> = .None
     pub active_exec_ms: Option<u64> = .None
     pub active_started_ms: u64 = 0u64
     pub steps: Vec<PendingAction>
@@ -177,7 +176,6 @@ pub enum Msg {
     BlurInput
     SetResultTab(ResultTab)
     SelectResult(u64)
-    ScrollResultsBy(f32)
     HoverResult(u64, f32, f32)
     LeaveResult
     /// Distance, and the height of the tree on screen.
@@ -299,12 +297,12 @@ pub struct QueryTab {
     pub paged: Option<PagedInfo> = .None
     pub run: Option<RunState> = .None
     pub batch: Option<RunBatch> = .None
+    /// Every statement of the last run, when it had more than one.
     pub results: Vec<ResultSlot> = []
+    /// Which of them is on screen. Past the end while none is.
     pub active_result: u64 = 0u64
-    pub run_statements: Vec<sql_text.Statement> = []
-    pub run_label: str = ""
-    pub show_result_strip: bool = false
-    pub result_scroll_x: f32 = 0.0
+    /// Which of them the current run belongs to.
+    pub run_slot: u64 = 0u64
     pub mark: TabMark = .None
 }
 
@@ -1311,25 +1309,36 @@ priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64)
     if tab.is_running() {
         return
     }
-    let stmt_infos: Vec<sql_text.Statement> = []
+    let slots: Vec<ResultSlot> = []
     let statements: Vec<str> = []
     if mode == .AtCursor {
         match sql_text.statement_at(dialect, tab.sql, tab.caret) {
             .Some(s) => {
-                stmt_infos.push(s.clone())
                 statements.push(s.text.clone())
             }
             .None => ()
         }
     } else {
         for s in sql_text.split(dialect, tab.sql) {
-            stmt_infos.push(s.clone())
+            slots.push(ResultSlot { label: statement_label(s.text), sql: s.text.clone(), start: s.start, end: s.end })
             statements.push(s.text.clone())
         }
     }
     if statements.is_empty() {
         set_tab_error(mut app, "Enter SQL before running")
         return
+    }
+    if statements.len() > 1u64 {
+        slots[0].state = .Running
+        // Sorts and filters belong to one result, so they do not carry over to a new run of the script.
+        tab.view_sorts = []
+        tab.view_filters = []
+        tab.view_expressions = []
+        app.workspaces[wi].tabs[ti].view_sorts = []
+        app.workspaces[wi].tabs[ti].view_filters = []
+        app.workspaces[wi].tabs[ti].view_expressions = []
+    } else {
+        slots = []
     }
     let saved: bool = runs_saved_query(tab) && statements.len() == 1u64
     let pairs: Vec<ParamDraft> = tab.params.clone()
@@ -1387,12 +1396,9 @@ priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64)
     // A chart stays open, so running again redraws it.
     if app.workspaces[wi].tabs[ti].result_tab != .Chart { app.workspaces[wi].tabs[ti].result_tab = .Table }
     app.workspaces[wi].tabs[ti].result_json = ""
-    app.workspaces[wi].tabs[ti].results = []
-    app.workspaces[wi].tabs[ti].active_result = 0u64
-    app.workspaces[wi].tabs[ti].result_scroll_x = 0.0
-    app.workspaces[wi].tabs[ti].run_statements = stmt_infos.clone()
-    app.workspaces[wi].tabs[ti].run_label = statement_label(statements[total - 1u64].clone())
-    app.workspaces[wi].tabs[ti].show_result_strip = total > 1u64
+    app.workspaces[wi].tabs[ti].results = move slots
+    app.workspaces[wi].tabs[ti].active_result = total
+    app.workspaces[wi].tabs[ti].run_slot = total - 1u64
     app.result_hover = .None
     app.cell_menu = .None
     app.column_menu = .None
@@ -1409,6 +1415,40 @@ priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64)
         })
     }
     app.pending_actions.push(steps[0].clone())
+}
+
+/// Runs the statement on screen again, such as after sorting it. The other statements of a script must not
+/// run again, because they may change data.
+priv fn queue_refresh(mut app: StudioApp, target_page: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let at: u64 = app.workspaces[wi].tabs[ti].active_result
+    if at >= app.workspaces[wi].tabs[ti].results.len() {
+        queue_run_mode_page(mut app, .All, target_page)
+        return
+    }
+    if app.workspaces[wi].tabs[ti].is_running() { return }
+    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
+    app.workspaces[wi].tabs[ti].run_slot = at
+    app.workspaces[wi].tabs[ti].is_error = false
+    app.workspaces[wi].tabs[ti].result_json = ""
+    app.workspaces[wi].tabs[ti].status_text = "Running statement ${at + 1u64}..."
+    clear_view_overlays(mut app)
+    app.pending_actions.push(PendingAction {
+        kind: "run_sql"
+        engine: engine_slug(app.workspaces[wi].engine)
+        name: active_query_slug(tab)
+        sql: tab.results[at].sql.clone()
+        expected_epoch: app.connection_epoch
+        connection_id: app.workspaces[wi].connection_id.clone()
+        param_pairs: tab.params.clone()
+        view: result_view.GridView { sort: tab.view_sorts.clone(), filters: tab.view_filters.clone(), expressions: tab.view_expressions.clone() }
+        view_columns: match tab.result {
+            .Some(r) => r.columns.clone()
+            .None => []
+        }
+        target_page
+    })
 }
 
 priv fn queue_save(mut app: StudioApp) {
@@ -2336,7 +2376,7 @@ priv fn go_to_page(mut app: StudioApp) {
 
 // Materialize the filtered rows only while JSON is visible, never per GPU frame.
 // Cap at 1,000 rows so large query results (e.g. 500k rows) stay responsive.
-priv fn StudioApp.refresh_json_view(mut app: StudioApp) {
+pub fn StudioApp.refresh_json_view(mut app: StudioApp) {
     let wi: u64 = app.active_ws
     app.refresh_json_view_at(wi, app.workspaces[wi].active_tab_idx)
 }
@@ -2918,7 +2958,9 @@ pub fn StudioApp.set_sql_caret(mut app: StudioApp, caret: u64) {
         app.dismiss_completion()
     }
     app.focus = .SqlEditor
+    let before: u64 = app.workspaces[wi].tabs[ti].caret
     app.workspaces[wi].tabs[ti].caret = clamped
+    app.follow_caret(before)
 }
 
 pub fn StudioApp.set_resource_search(mut app: StudioApp, filter: str) {
@@ -3129,7 +3171,6 @@ priv struct ConsoleStyles {
     gutter: ui.StyleId
     code_bg: ui.StyleId
     code_line_btn: ui.StyleId
-    code_line_hover: ui.StyleId
     code_empty_btn: ui.StyleId
     caret_txt: ui.StyleId
     results_bar: ui.StyleId
@@ -3419,9 +3460,6 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
         code_line_btn: v.style(ui.Style {
             bg: .Some(bg_editor),
             hover_bg: .Some(ui.Color.srgb(38u8, 38u8, 34u8, 1.0)),
-        })
-        code_line_hover: v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(55u8, 55u8, 34u8, 1.0)),
         })
         code_empty_btn: v.style(ui.Style {
             bg: .Some(bg_editor),
@@ -4105,9 +4143,7 @@ priv fn draw_editor_pane<M, H: NativeHost<M>>(
                 } else {
                     0u64
                 }
-                let hovered_line: bool = s.result_hover is .Some(rh) && result_hover_matches_line(tab, rh.index, dl.src_start, dl.src_end)
-                let line_style: ui.StyleId = if hovered_line { st.code_line_hover } else { st.code_line_btn }
-                v.row("sql_line_$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: line_style }) { mut v =>
+                v.row("sql_line_$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st.code_line_btn }) { mut v =>
                     v.on_click(host.wrap_msg(Msg.FocusSqlLine(li)))
                     draw_highlighted_line_with_caret(mut v, li, dl, show_caret, local_caret, code_pt, st)
                 }
@@ -4513,7 +4549,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     let row_end: u64 = if row_start + GRID_PAGE_SIZE < filtered_rows { row_start + GRID_PAGE_SIZE } else { std.num.max(filtered_rows, row_start) }
 
     // Results Bar (40px): functional Search results + stats left; Table | JSON | API + Copy right
-    draw_result_strip(s, tab, st, mut v, mobile, compact, host)
+    if !tab.results.is_empty() && s.rail_width(tab) == 0.0 { draw_stepper(tab, st, mut v, host) }
     v.row("res_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
         v.row("res_bar_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             let rs_w: f32 = if mobile { 120.0 } else if compact { 126.0 } else { 188.0 }
@@ -4608,7 +4644,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         }
     }
     if s.tracks_runs {
-        draw_loading_bar(s, tab, visual, s.viewport_w - s.sidebar_width(), st.divider_h, mut v)
+        draw_loading_bar(s, tab, visual, s.result_width(tab), st.divider_h, mut v)
         draw_result_notice(tab, st.dim, st.status_err, st.btn_ghost, mut v, host)
     } else {
         v.spacer_styled("res_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
@@ -4620,8 +4656,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
             .Some(r) => r.columns.clone()
             .None => []
         }
-        let sb_w: f32 = if mobile { 0.0 } else { s.sidebar_width() }
-        let view_avail_w: f32 = s.viewport_w - sb_w
+        let view_avail_w: f32 = s.result_width(tab)
         draw_view_bar(tab, view_cols.view_of(), st, mut v, mobile, compact, view_avail_w, host)
         v.spacer_styled("view_bar_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
     }
@@ -4640,7 +4675,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
 
     if tab.result_tab == .Table && visual.skeleton {
         v.col("sk_wrap", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
-            let sk_cols: u64 = std.num.max(((s.viewport_w - s.sidebar_width() - row_num_w) / 150.0).to_u64(), 2u64)
+            let sk_cols: u64 = std.num.max(((s.result_width(tab) - row_num_w) / 150.0).to_u64(), 2u64)
             draw_skeleton_rows(s, "", Vec.filled<f32>(sk_cols, 150.0), row_num_w, st.mono_dim, mut v)
         }
     } else if tab.result_tab == .Table {
@@ -4716,7 +4751,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
             }
             .None => {
                 v.col("res_empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 }, style: st.results_bg }) { mut v =>
-                    v.text("re_sub", "Run a query to view results.", st.dim)
+                    v.text("re_sub", if tab.is_error && !tab.results.is_empty() { "This statement returned no result." } else { "Run a query to view results." }, st.dim)
                 }
             }
         }
@@ -5118,7 +5153,7 @@ priv fn draw_layout<M, H: NativeHost<M>>(
         }
         draw_service_menu(s, mut v, host)
             draw_tree_tip(s, mut v, host)
-            draw_result_tip(s, mut v, host)
+            draw_step_tip(s, mut v, host)
             draw_column_menu(s, mut v, host)
         draw_cell_menu(s, mut v, host)
         draw_expression_dialog(s, mut v, use_slots, host)
@@ -5138,7 +5173,19 @@ priv fn draw_layout<M, H: NativeHost<M>>(
                     draw_tab_bar(s, s.workspaces[wi], st, mut v, false, compact, host)
                     draw_editor_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, compact, use_slots, host)
                     v.col("d_results", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
-                        draw_results_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, compact, use_slots, host)
+                        let railed: bool = s.rail_width(s.workspaces[wi].tabs[ti]) > 0.0
+                        // Beside the rail there is less room for the bar above the grid.
+                        let tight: bool = compact || (railed && s.result_width(s.workspaces[wi].tabs[ti]) < 760.0)
+                        if railed {
+                            v.row("res_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                                draw_rail(s, s.workspaces[wi].tabs[ti], st, mut v, host)
+                                v.col("res_main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                                    draw_results_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, tight, use_slots, host)
+                                }
+                            }
+                        } else {
+                            draw_results_pane(s, s.workspaces[wi], s.workspaces[wi].tabs[ti], st, mut v, false, compact, use_slots, host)
+                        }
                     }
                 }
             }
@@ -5168,7 +5215,7 @@ priv fn draw_layout<M, H: NativeHost<M>>(
             }
             draw_service_menu(s, mut v, host)
             draw_tree_tip(s, mut v, host)
-            draw_result_tip(s, mut v, host)
+            draw_step_tip(s, mut v, host)
             draw_column_menu(s, mut v, host)
             draw_cell_menu(s, mut v, host)
             draw_expression_dialog(s, mut v, use_slots, host)
@@ -5287,7 +5334,7 @@ priv fn requeue_after_view_change(mut app: StudioApp) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     app.workspaces[wi].tabs[ti].row_page = 0u64
-    queue_run(mut app)
+    queue_refresh(mut app, 0u64)
 }
 
 priv fn sort_column(mut app: StudioApp, col: u64) {
@@ -5840,7 +5887,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .ReloadResult => {
                 s.dismiss_completion()
                 let page: u64 = s.workspaces[wi].tabs[ti].row_page
-                queue_run_mode_page(mut s, .All, page)
+                queue_refresh(mut s, page)
             }
             .SaveQuery => {
                 s.dismiss_completion()
@@ -5941,7 +5988,6 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.dismiss_completion()
                 s.select_result(idx)
             }
-            .ScrollResultsBy(dx) => scroll_results_by(mut s, dx),
             .HoverResult(idx, x, y) => hover_result(mut s, wi, ti, idx, x, y),
             .LeaveResult => s.result_hover = .None
             .ScrollTree(dy, height) => {

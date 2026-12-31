@@ -547,6 +547,15 @@ pub fn studio_edit_focus(handle: u64, kind: u32, index: u32, caret: u32) -> u32 
     edit_focus_session(handle, kind, index, caret)
 }
 
+/// Shows the result of statement `step`, picked in the editor.
+@export("studio_show_step")
+pub fn studio_show_step(handle: u64, step: u32) {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return }
+    sess.app.select_result(step.to_u64())
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+}
+
 @export("studio_completion_state")
 pub fn studio_completion_state(handle: u64, mut out: [u8]) -> u32 {
     completion_state_bytes(handle, mut out)

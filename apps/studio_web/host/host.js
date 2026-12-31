@@ -1533,6 +1533,53 @@ async function boot() {
     edit.scroll();
   }
 
+  // Which statements ran and how they ended. Blood decides what to show; this only places it by line.
+  const MARK_LINE = 23, MARK_TOP = 9;
+  function syncMarks(edit, marks) {
+    const signature = JSON.stringify(marks);
+    if (edit.markSignature === signature) return;
+    edit.markSignature = signature;
+    const behind = [], front = [];
+    const lines = edit.control.value.split("\n");
+    for (const mark of marks) {
+      const top = `${MARK_TOP + mark.first * MARK_LINE}px`;
+      const height = `${(mark.last - mark.first + 1) * MARK_LINE}px`;
+      if (mark.hover) {
+        const band = document.createElement("div");
+        band.className = "mark-band";
+        Object.assign(band.style, { top, height });
+        behind.push(band);
+      }
+      const note = document.createElement("div");
+      note.className = `mark-note ${mark.tone}`;
+      note.classList.toggle("active", mark.active);
+      const words = document.createElement("span");
+      words.textContent = mark.note;
+      note.append(words);
+      note.style.top = top;
+      // Only where it does not cover the statement. The note has the editor's font, so 1ch is one letter of it.
+      note.style.maxWidth = `max(0px, calc(100% - ${lines[mark.first]?.length ?? 0}ch - 80px))`;
+      behind.push(note);
+      const bar = document.createElement("button");
+      bar.type = "button";
+      bar.tabIndex = -1;
+      bar.className = `mark-bar ${mark.tone}`;
+      bar.classList.toggle("active", mark.active || mark.hover);
+      bar.disabled = !mark.open;
+      bar.setAttribute("aria-label", `Statement ${mark.step + 1}: ${mark.note}`);
+      Object.assign(bar.style, { top, height });
+      bar.addEventListener("pointerdown", (event) => event.preventDefault());
+      bar.addEventListener("click", () => {
+        ex.studio_show_step(handle, mark.step);
+        requestRender();
+      });
+      front.push(bar);
+    }
+    edit.behind.firstChild.replaceChildren(...behind);
+    edit.front.firstChild.replaceChildren(...front);
+    edit.scroll();
+  }
+
   function readResultJson() {
     const n = ex.studio_result_json(handle, editPtr, editCap) >>> 0;
     if (n <= editCap) return dec.decode(new Uint8Array(ex.memory.buffer, editPtr, n));
@@ -1840,6 +1887,12 @@ async function boot() {
       edit.colors = document.createElement("pre");
       edit.lines.className = "line-numbers";
       edit.colors.className = "sql-colors";
+      for (const name of ["behind", "front"]) {
+        edit[name] = document.createElement("div");
+        edit[name].className = `marks-${name}`;
+        edit[name].append(document.createElement("div"));
+      }
+      box.append(edit.behind);
       for (const layer of [edit.lines, edit.colors]) {
         layer.setAttribute("aria-hidden", "true");
         box.append(layer);
@@ -1847,6 +1900,7 @@ async function boot() {
       edit.scroll = () => {
         edit.lines.scrollTop = edit.colors.scrollTop = control.scrollTop;
         edit.colors.scrollLeft = control.scrollLeft;
+        for (const layer of [edit.behind, edit.front]) layer.firstChild.style.transform = `translateY(${-control.scrollTop}px)`;
       };
       control.addEventListener("scroll", edit.scroll);
       control.addEventListener("scroll", () => {
@@ -1898,6 +1952,7 @@ async function boot() {
       drainActions();
     });
     box.append(control);
+    if (edit.front) box.append(edit.front);
     document.body.append(box);
     return edit;
   }
@@ -1932,6 +1987,7 @@ async function boot() {
       if (control.value !== field.value) control.value = field.value;
       paintEditor(edit);
       if (field.kind === 1) {
+        syncMarks(edit, field.marks || []);
         const desiredByte = Number(field.caret) || 0;
         const caretIndex = utf8ByteToJsIndex(control.value, desiredByte);
         if (created && !dialog.open && ex.studio_focus_state(handle) === 1) {

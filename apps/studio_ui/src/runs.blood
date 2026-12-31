@@ -352,6 +352,8 @@ pub fn StudioApp.begin_batch_final(mut app: StudioApp, batch_id: u64, result_id:
         return false
     }
     let _ = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None)
+    // Starting a run clears parts of the tab, so the result on screen is kept first.
+    keep_shown(mut app, wi, ti)
     app.begin_run_at(wi, ti, result_id, now, target_page)
     true
 }
@@ -393,7 +395,6 @@ pub fn StudioApp.batch_started(mut app: StudioApp, batch_id: u64, result_id: u64
                     b.active_bytes = 0u64
                     b.active_scan = .None
                     b.active_inline = .None
-                    b.active_inline_store = .None
                     b.active_exec_ms = .None
                     b.active_started_ms = now
                 }
@@ -434,26 +435,15 @@ priv fn finish_batch_at(mut app: studio_ui.StudioApp, wi: u64, ti: u64, ok: bool
             "Statement $failed_at of $total failed: $detail"
         }
         app.workspaces[wi].tabs[ti].batch = .None
-        app.activate_last_completed(wi, ti)
+        fail_step(mut app, wi, ti, failed_at - 1u64, detail, msg)
         app.workspaces[wi].tabs[ti].status_text = msg.clone()
         app.workspaces[wi].tabs[ti].is_error = true
         app.workspaces[wi].tabs[ti].mark = .Failed
         app.error_toast = .Some(msg)
         return true
     }
-    app.workspaces[wi].tabs[ti].batch = .Some(batch0)
-    let started: u64 = match app.workspaces[wi].tabs[ti].batch {
-        .Some(b) => b.active_started_ms,
-        .None => app.clock_ms
-    }
-    let ms: u64 = if app.clock_ms >= started { app.clock_ms - started } else { 0u64 }
-    let slot: ResultSlot = take_batch_result_slot(mut app, wi, ti, ms)
-    app.workspaces[wi].tabs[ti].results.push(move slot)
-    app.workspaces[wi].tabs[ti].active_result = app.workspaces[wi].tabs[ti].results.len()
-    scroll_active_pill_into_view(mut app, wi, ti)
-    let .Some(batch) = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) else {
-        return true
-    }
+    let batch: RunBatch = move batch0
+    keep_step(mut app, wi, ti, batch)
     if batch.next_index >= batch.total || batch.next_index >= batch.steps.len() {
         return true
     }
@@ -466,9 +456,11 @@ priv fn finish_batch_at(mut app: studio_ui.StudioApp, wi: u64, ti: u64, ok: bool
     batch.active_bytes = 0u64
     batch.active_scan = .None
     batch.active_inline = .None
-    batch.active_inline_store = .None
     batch.active_exec_ms = .None
     batch.active_started_ms = app.clock_ms
+    if batch.active_index <= app.workspaces[wi].tabs[ti].results.len() {
+        app.workspaces[wi].tabs[ti].results[batch.active_index - 1u64].state = .Running
+    }
     app.workspaces[wi].tabs[ti].status_text = "Running statement ${batch.active_index} of $total..."
     app.workspaces[wi].tabs[ti].batch = .Some(batch)
     app.pending_actions.push(next_act)
@@ -517,7 +509,7 @@ pub fn StudioApp.cancel_batch(mut app: StudioApp, wi: u64, ti: u64) -> Option<u6
     }
     app.pending_actions = move kept
     app.workspaces[wi].tabs[ti].batch = .None
-    app.activate_last_completed(wi, ti)
+    cancel_step(mut app, wi, ti, batch.active_index - 1u64)
     app.workspaces[wi].tabs[ti].status_text = "Cancelled"
     app.workspaces[wi].tabs[ti].is_error = false
     batch.active_id
@@ -578,6 +570,7 @@ priv fn adopt_run(mut app: StudioApp, wi: u64, ti: u64, now: u64) {
         return
     }
     run.adopted = true
+    app.open_run_slot(wi, ti)
     app.workspaces[wi].tabs[ti].store_id = .Some(run.id)
     app.workspaces[wi].tabs[ti].paged = .Some(PagedInfo { total_rows: run.rows, bytes: run.bytes, state: .Streaming })
     reset_grid_for(mut app, wi, ti, run.columns)
@@ -672,12 +665,17 @@ pub fn StudioApp.end_run(mut app: StudioApp, id: u64, state: ResultState, detail
     let failed: bool = state == .Failed
     app.workspaces[wi].tabs[ti].is_error = failed && !shown
     finish_run_state(mut app, wi, ti, now)
+    let slot: u64 = app.workspaces[wi].tabs[ti].run_slot
+    // A statement that only ran again, such as to sort it, keeps its earlier result when it fails.
+    let first_run: bool = slot < app.workspaces[wi].tabs[ti].results.len() && app.workspaces[wi].tabs[ti].results[slot].state == .Running
     if shown {
-        app.commit_visible_result_at(wi, ti)
-    } else if failed && !app.workspaces[wi].tabs[ti].results.is_empty() {
-        app.activate_last_completed(wi, ti)
-        app.workspaces[wi].tabs[ti].status_text = detail.clone()
-        app.workspaces[wi].tabs[ti].is_error = true
+        app.close_run_slot(wi, ti, if failed { .Failed } else if state == .Cancelled { .Cancelled } else { .Done })
+        if failed && slot < app.workspaces[wi].tabs[ti].results.len() { app.workspaces[wi].tabs[ti].results[slot].detail = one_line(detail, 200u64) }
+    } else if first_run && state == .Cancelled {
+        cancel_step(mut app, wi, ti, slot)
+        app.workspaces[wi].tabs[ti].status_text = "Cancelled"
+    } else if first_run {
+        fail_step(mut app, wi, ti, slot, detail, detail)
     }
     let visible: bool = wi == app.active_ws && ti == app.workspaces[wi].active_tab_idx
     if !visible {
@@ -704,6 +702,7 @@ pub fn StudioApp.end_run_inline(mut app: StudioApp, id: u64, move result: domain
         .Some(r) => r.started_ms
         .None => now
     }
+    app.open_run_slot(wi, ti)
     app.pending_exec_ms = .Some(now - std.num.min(started, now))
     app.apply_result_at(wi, ti, move result)
     app.workspaces[wi].tabs[ti].store_id = .Some(id)
@@ -712,7 +711,7 @@ pub fn StudioApp.end_run_inline(mut app: StudioApp, id: u64, move result: domain
         run.adopted = true
     }
     finish_run_state(mut app, wi, ti, now)
-    app.commit_visible_result_at(wi, ti)
+    app.close_run_slot(wi, ti)
     if !(wi == app.active_ws && ti == app.workspaces[wi].active_tab_idx) {
         app.workspaces[wi].tabs[ti].mark = .Done
     }
@@ -969,7 +968,7 @@ priv fn draw_result_notice<M, H: NativeHost<M>>(tab: QueryTab, text_st: ui.Style
     let bar: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(38u8, 38u8, 35u8, 1.0)), pad: ui.Insets.xy(14.0, 5.0) })
     v.row("res_notice", ui.Box { w: .Fill, h: .Fixed { pt: NOTICE_H }, gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
         v.text("res_notice_txt", truncate_text(message, 160u64), if is_problem { err_st } else { text_st })
-        v.button_box("res_notice_btn", if is_problem { "Retry" } else { "Reload" }, .Hug, .Hug, btn_st, host.wrap_msg(if is_problem { Msg.RunQuery } else { Msg.ReloadResult }))
+        v.button_box("res_notice_btn", if is_problem { "Retry" } else { "Reload" }, .Hug, .Hug, btn_st, host.wrap_msg(if is_problem && tab.results.is_empty() { Msg.RunQuery } else { Msg.ReloadResult }))
     }
 }
 

@@ -1,6 +1,6 @@
 namespace studio_desktop
 
-pub const EDITOR_GUTTER_W: f32 = 44.0
+pub const EDITOR_GUTTER_W: f32 = 52.0
 pub const EDITOR_PAD_X: f32 = 10.0
 pub const EDITOR_PAD_Y: f32 = 8.0
 pub const EDITOR_LINE_H: f32 = 20.0
@@ -16,6 +16,7 @@ pub enum EditorOutcome {
     None
     TextChanged(str, u64)
     CaretMoved(u64)
+    ShowStep(u64)
     Copy(str)
     RequestPaste
     InvokeCompletion
@@ -49,6 +50,8 @@ pub struct CodeEditor {
     pub last_rect: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 240.0 }
     pub char_w: f32 = 7.8
     pub code_pt: f32 = 13.0
+    /// Statements of the last run and how they ended.
+    pub marks: Vec<studio_ui.StatementMark> = []
     pub synced_ws: u64 = 0u64
     pub synced_tab_id: u64 = 0u64
     pub synced_json_rev: u64 = 0u64
@@ -268,6 +271,29 @@ pub fn CodeEditor.gutter_width(ed: CodeEditor) -> f32 {
     if ed.show_gutter { EDITOR_GUTTER_W } else { 0.0 }
 }
 
+/// The statement whose mark in the gutter is at this point.
+pub fn CodeEditor.mark_at(ed: CodeEditor, x: f32, y: f32) -> Option<u64> {
+    let at: f32 = y + ed.scroll_y - EDITOR_PAD_Y
+    if x >= ed.gutter_width() || at < 0.0 { return .None }
+    let line: u64 = (at / EDITOR_LINE_H).to_u64()
+    for m in ed.marks {
+        if line >= m.first && line <= m.last { return .Some(m.step) }
+    }
+    .None
+}
+
+priv fn mark_ink(tone: str) -> ui.Color {
+    if tone == "done" {
+        ui.Color.srgb(82u8, 204u8, 128u8, 1.0)
+    } else if tone == "failed" {
+        ui.Color.srgb(248u8, 113u8, 113u8, 1.0)
+    } else if tone == "running" {
+        ui.Color.srgb(250u8, 255u8, 105u8, 1.0)
+    } else {
+        ui.Color.srgb(96u8, 96u8, 89u8, 1.0)
+    }
+}
+
 pub fn CodeEditor.point_to_offset(ed: CodeEditor, x: f32, y: f32) -> u64 {
     let text: str = ed.text()
     let lines: Vec<LineSpan> = compute_lines(text)
@@ -473,6 +499,7 @@ pub fn CodeEditor.handle_input(
             if button != .Left {
                 return .None
             }
+            if ed.mark_at(ev.x, ev.y) is .Some(step) { return .ShowStep(step) }
             ed.focused = true
             ed.preferred_col = .None
             let off: u64 = ed.point_to_offset(ev.x, ev.y)
@@ -784,6 +811,15 @@ pub fn draw_code_editor<M>(
         if ed.show_gutter {
             let gutter_st: ui.StyleId = v.style(ui.Style { bg: .Some(gutter_col), clip_children: true })
             v.col("gutter", ui.Box { w: .Fixed { pt: gw - 1.0 }, h: .Fill, style: gutter_st }) { mut v =>
+                for m in ed.marks {
+                    let my: f32 = EDITOR_PAD_Y + m.first.to_f32() * EDITOR_LINE_H - ed.scroll_y
+                    let mh: f32 = (m.last - m.first + 1u64).to_f32() * EDITOR_LINE_H
+                    let _ok_m: bool = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: 4.0, y: my + 2.0, w: if m.active || m.hover { 5.0 } else { 3.0 }, h: mh - 4.0 }
+                        fill: mark_ink(m.tone)
+                        radius: 1.5
+                    })
+                }
                 let ln_font: ui.Font = ui.Font.aligned(code_pt - 1.0, ui.FACE_MONO, .Right)
                 for li in first_vis..last_vis {
                     let ln_no: u64 = li + 1u64
@@ -802,6 +838,13 @@ pub fn draw_code_editor<M>(
         }
 
         v.col("code", ui.Box { w: .Fill, h: .Fill, style: content_st }) { mut v =>
+            for m in ed.marks {
+                if !m.hover { continue }
+                let _ok_h: bool = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect { x: 0.0, y: EDITOR_PAD_Y + m.first.to_f32() * EDITOR_LINE_H - ed.scroll_y, w: ed.last_rect.w, h: (m.last - m.first + 1u64).to_f32() * EDITOR_LINE_H }
+                    fill: ui.Color.srgb(250u8, 255u8, 105u8, 0.1)
+                })
+            }
             if ed.focused && caret_li >= first_vis && caret_li < last_vis {
                 let ay: f32 = EDITOR_PAD_Y + caret_li.to_f32() * EDITOR_LINE_H - ed.scroll_y
                 let _ok_al: bool = v.paint_rect(ui.PaintRect {
@@ -844,6 +887,24 @@ pub fn draw_code_editor<M>(
                     fill: caret_col
                     radius: 1.0
                 })
+            }
+
+            let note_font: ui.Font = ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right)
+            for m in ed.marks {
+                if m.first < first_vis || m.first >= last_vis { continue }
+                let note_w: f32 = char_count_in_slice(m.note, 0u64, m.note.len()).to_f32() * 6.6 + 8.0
+                let text_end: f32 = EDITOR_PAD_X + char_count_in_slice(text, lines[m.first].start, lines[m.first].end).to_f32() * cw - ed.scroll_x
+                let note_x: f32 = ed.last_rect.w - gw - 14.0 - note_w
+                // Only where it does not cover the statement.
+                if note_x < text_end + 16.0 { continue }
+                let _ok_n: bool = v.paint_text(
+                    m.note,
+                    ui.PaintText {
+                        at: ui.Rect { x: note_x, y: EDITOR_PAD_Y + m.first.to_f32() * EDITOR_LINE_H - ed.scroll_y + 3.0, w: note_w, h: EDITOR_LINE_H }
+                        color: if m.tone == "failed" { mark_ink(m.tone) } else if m.active { ui.Color.srgb(200u8, 200u8, 192u8, 1.0) } else { ln_col }
+                        font: note_font
+                    },
+                )
             }
 
             for li in first_vis..last_vis {

@@ -21,41 +21,103 @@ pub struct SavedResult {
     pub is_error: bool = false
 }
 
+@derive(Copy, Eq, Show)
+pub enum StepState {
+    Waiting
+    Running
+    Done
+    Failed
+    Cancelled
+    /// Never ran, because an earlier statement failed or the run was cancelled.
+    Skipped
+}
+
+/// One statement of a run with several statements, and its result once there is one.
 pub struct ResultSlot {
+    /// What the statement works on, such as `system.tables` or `INSERT orders`.
     pub label: str
     pub sql: str = ""
+    /// Where the statement was in the editor when it ran.
     pub start: u64 = 0u64
     pub end: u64 = 0u64
+    pub state: StepState = .Waiting
+    pub rows: u64 = 0u64
+    pub has_columns: bool = false
+    pub ms: u64 = 0u64
+    pub detail: str = ""
+    /// The result while another one is on screen. The one on screen is in the tab itself.
     pub saved: Option<SavedResult> = .None
 }
 
 @derive(Copy)
 pub struct ResultHover {
     pub index: u64
+    /// Right edge and top of the row under the pointer.
     pub x: f32
     pub y: f32
     pub since_ms: u64
 }
 
-/// A short single-line name for a statement.
-pub fn statement_label(sql: str) -> str {
-    let raw: str = sql.trim()
-    let out: str = ""
-    let prev_space: bool = false
-    for i in 0u64..raw.len() {
-        let b: u8 = raw.byte(i)
-        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
-            if !out.is_empty() && !prev_space {
-                out.push(" ")
-                prev_space = true
-            }
-        } else if out.len() < 48u64 {
-            out.push(raw[i..i + 1u64].clone())
-            prev_space = false
-        }
+/// One line of at most `limit` characters.
+priv fn one_line(sql: str, limit: u64) -> str {
+    let words: Vec<str> = [w.clone() for w in sql.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") if !w.is_empty()]
+    truncate_text(std.text.join(words, " "), limit)
+}
+
+priv fn same_word(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(a).view_of(), 0u64, b.len(), b)
+}
+
+priv fn is_any_word(word: str, list: [str]) -> bool {
+    for w in list {
+        if same_word(word, w) { return true }
     }
-    let t: str = out.trim().clone()
-    if t.is_empty() { "SQL" } else { t }
+    false
+}
+
+/// A short name for a statement. Most statements start alike, so the table says more than the first words.
+pub fn statement_label(sql: str) -> str {
+    let line: str = one_line(sql, 2_000u64)
+    let words: Vec<str> = line.split(" ")
+    let verb: str = words[0].clone()
+    let reads: bool = is_any_word(verb, ["SELECT", "WITH"])
+    let after: bool = is_any_word(verb, ["UPDATE", "TRUNCATE"])
+    for i in 1u64..words.len() {
+        let w: str = words[i].clone()
+        // Words inside text are not keywords.
+        if w.contains("'") || w.contains("$$") { break }
+        if after && !is_any_word(w, ["TABLE", "ONLY", "IF", "EXISTS", "NOT"]) {
+            let name: str = table_word(w)
+            if name.is_empty() { break }
+            return if reads { name } else { "$verb $name" }
+        }
+        if is_any_word(w, ["FROM", "INTO", "TABLE", "VIEW"]) { after = true }
+    }
+    one_line(line, 60u64)
+}
+
+/// The table name at the start of a word, or nothing when a subquery starts there.
+priv fn table_word(word: str) -> str {
+    for i in 0u64..word.len() {
+        let b: u8 = word.byte(i)
+        if b == '(' || b == ')' || b == ',' || b == ';' { return word[0u64..i].clone() }
+    }
+    word.clone()
+}
+
+pub fn step_note(slot: ResultSlot) -> str {
+    match slot.state {
+        .Waiting => "Waiting"
+        .Running => "Running…"
+        .Done => if slot.has_columns {
+            "${compact_count(slot.rows)} ${if slot.rows == 1u64 { "row" } else { "rows" }} · ${format_elapsed(slot.ms)}"
+        } else {
+            "Done · ${format_elapsed(slot.ms)}"
+        }
+        .Failed => if slot.detail.is_empty() { "Failed" } else { slot.detail.clone() }
+        .Cancelled => "Cancelled"
+        .Skipped => "Not run"
+    }
 }
 
 priv fn save_active_result(tab: QueryTab) -> SavedResult {
@@ -100,55 +162,102 @@ priv fn restore_active_result(mut app: StudioApp, wi: u64, ti: u64, move saved: 
     app.workspaces[wi].tabs[ti].is_error = saved.is_error
 }
 
-pub fn StudioApp.select_result(mut app: StudioApp, idx: u64) {
-    let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
-    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
-    if tab.is_running() || idx >= tab.results.len() || idx == tab.active_result {
-        return
+/// Keeps the result on screen, so another one can take its place.
+priv fn keep_shown(mut app: StudioApp, wi: u64, ti: u64) {
+    let at: u64 = app.workspaces[wi].tabs[ti].active_result
+    if at < app.workspaces[wi].tabs[ti].results.len() && app.workspaces[wi].tabs[ti].results[at].saved.is_none() {
+        let saved: SavedResult = save_active_result(app.workspaces[wi].tabs[ti])
+        app.workspaces[wi].tabs[ti].results[at].saved = .Some(move saved)
     }
-    if tab.results[idx].saved.is_none() {
-        return
-    }
-    if tab.active_result < tab.results.len() {
-        let saved: SavedResult = save_active_result(app.workspaces[wi].tabs[ti].clone())
-        app.workspaces[wi].tabs[ti].results[tab.active_result].saved = .Some(saved)
-    }
-    let .Some(target) = std.mem.replace(mut app.workspaces[wi].tabs[ti].results[idx].saved, .None) else {
-        return
-    }
+}
+
+/// Puts the kept result of statement `idx` on screen.
+priv fn show_slot(mut app: StudioApp, wi: u64, ti: u64, idx: u64) {
+    keep_shown(mut app, wi, ti)
+    let .Some(target) = std.mem.replace(mut app.workspaces[wi].tabs[ti].results[idx].saved, .None) else { return }
     restore_active_result(mut app, wi, ti, move target)
     app.workspaces[wi].tabs[ti].active_result = idx
     app.cell_menu = .None
     app.column_menu = .None
+    app.expression_editor = .None
     app.chart_hover = .None
-    app.result_hover = .None
-    let needs_json: bool = app.workspaces[wi].tabs[ti].result_tab == .Json
-        && app.workspaces[wi].tabs[ti].result_json.is_empty()
-        && app.workspaces[wi].tabs[ti].paged.is_some()
-    if needs_json {
-        app.pending_actions.push(PendingAction { kind: "load_result_json" })
+}
+
+/// Whether statement `idx` has a result, or an error, that can be shown now.
+pub fn QueryTab.can_show(tab: QueryTab, idx: u64) -> bool {
+    // The last statement writes its rows straight into the tab, so nothing can be swapped meanwhile.
+    let busy: bool = match tab.run {
+        .Some(r) => r.phase != .Ended
+        .None => false
+    }
+    !busy && idx < tab.results.len() && idx != tab.active_result && tab.results[idx].saved.is_some()
+}
+
+pub fn StudioApp.select_result(mut app: StudioApp, idx: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if !app.workspaces[wi].tabs[ti].can_show(idx) { return }
+    show_slot(mut app, wi, ti, idx)
+    let needs_json: bool = app.workspaces[wi].tabs[ti].result_tab == .Json && app.workspaces[wi].tabs[ti].result_json.is_empty()
+    if needs_json { app.refresh_json_view() }
+}
+
+/// Makes room for the result of the statement that is running. Does nothing for a single statement.
+pub fn StudioApp.open_run_slot(mut app: StudioApp, wi: u64, ti: u64) {
+    let idx: u64 = app.workspaces[wi].tabs[ti].run_slot
+    if idx >= app.workspaces[wi].tabs[ti].results.len() || idx == app.workspaces[wi].tabs[ti].active_result { return }
+    keep_shown(mut app, wi, ti)
+    app.workspaces[wi].tabs[ti].active_result = idx
+    app.workspaces[wi].tabs[ti].view_sorts = []
+    app.workspaces[wi].tabs[ti].view_filters = []
+    app.workspaces[wi].tabs[ti].view_expressions = []
+}
+
+/// Records that the result now in the tab belongs to the statement that just ran.
+pub fn StudioApp.close_run_slot(mut app: StudioApp, wi: u64, ti: u64, state: StepState = .Done) {
+    let idx: u64 = app.workspaces[wi].tabs[ti].run_slot
+    if idx >= app.workspaces[wi].tabs[ti].results.len() { return }
+    let (rows, has_columns): (u64, bool) = match app.workspaces[wi].tabs[ti].result {
+        .Some(r) => (r.row_count, !r.columns.is_empty())
+        .None => (0u64, false)
+    }
+    app.workspaces[wi].tabs[ti].results[idx].state = state
+    app.workspaces[wi].tabs[ti].results[idx].rows = rows
+    app.workspaces[wi].tabs[ti].results[idx].has_columns = has_columns
+    app.workspaces[wi].tabs[ti].results[idx].ms = app.workspaces[wi].tabs[ti].exec_ms ?? 0u64
+    app.workspaces[wi].tabs[ti].results[idx].saved = .None
+}
+
+priv fn skip_waiting(mut app: StudioApp, wi: u64, ti: u64) {
+    for i in 0u64..app.workspaces[wi].tabs[ti].results.len() {
+        if app.workspaces[wi].tabs[ti].results[i].state == .Waiting {
+            app.workspaces[wi].tabs[ti].results[i].state = .Skipped
+        }
     }
 }
 
-pub fn StudioApp.commit_visible_result_at(mut app: StudioApp, wi: u64, ti: u64) {
-    let label: str = if app.workspaces[wi].tabs[ti].run_label.is_empty() {
-        "Result 1"
-    } else {
-        app.workspaces[wi].tabs[ti].run_label.clone()
+/// Ends the run at a failed statement and shows its error. Earlier results stay available.
+priv fn fail_step(mut app: StudioApp, wi: u64, ti: u64, idx: u64, detail: str, message: str) {
+    skip_waiting(mut app, wi, ti)
+    if idx >= app.workspaces[wi].tabs[ti].results.len() { return }
+    app.workspaces[wi].tabs[ti].results[idx].state = .Failed
+    app.workspaces[wi].tabs[ti].results[idx].detail = one_line(detail, 200u64)
+    app.workspaces[wi].tabs[ti].results[idx].saved = .Some(SavedResult { status_text: message.clone(), is_error: true })
+    show_slot(mut app, wi, ti, idx)
+}
+
+/// Ends the run at a cancelled statement and shows the last result there is, if none is on screen.
+priv fn cancel_step(mut app: StudioApp, wi: u64, ti: u64, idx: u64) {
+    skip_waiting(mut app, wi, ti)
+    let count: u64 = app.workspaces[wi].tabs[ti].results.len()
+    if idx >= count { return }
+    app.workspaces[wi].tabs[ti].results[idx].state = .Cancelled
+    if app.workspaces[wi].tabs[ti].active_result < count { return }
+    let last: Option<u64> = .None
+    for i in 0u64..count {
+        if app.workspaces[wi].tabs[ti].results[i].saved.is_some() { last = .Some(i) }
     }
-    let (sql, start, end): (str, u64, u64) = match app.workspaces[wi].tabs[ti].run_statements.len() {
-        0u64 => ("", 0u64, 0u64)
-        _ => {
-            let n: u64 = app.workspaces[wi].tabs[ti].run_statements.len() - 1u64
-            let st: sql_text.Statement = app.workspaces[wi].tabs[ti].run_statements[n].clone()
-            (st.text.clone(), st.start, st.end)
-        }
-    }
-    app.workspaces[wi].tabs[ti].results.push(ResultSlot { label, sql, start, end, saved: .None })
-    app.workspaces[wi].tabs[ti].active_result = app.workspaces[wi].tabs[ti].results.len() - 1u64
-    app.workspaces[wi].tabs[ti].result_scroll_x = 0.0
-    scroll_active_pill_into_view(mut app, wi, ti)
+    if last is .Some(i) { show_slot(mut app, wi, ti, i) }
 }
 
 /// Records metadata for the hidden statement whose result ID is `id`.
@@ -198,235 +307,180 @@ pub fn StudioApp.note_batch_inline_result(mut app: StudioApp, batch_id: u64, res
     }
 }
 
-/// Builds a ResultSlot from the batch's active hidden statement metadata.
-pub fn take_batch_result_slot(mut app: StudioApp, wi: u64, ti: u64, exec_ms: u64) -> ResultSlot {
-    let .Some(batch) = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) else {
-        return ResultSlot { label: "SQL" }
+/// Keeps the result of an intermediate statement.
+priv fn keep_step(mut app: StudioApp, wi: u64, ti: u64, batch: RunBatch) {
+    let idx: u64 = batch.active_index - 1u64
+    if idx >= app.workspaces[wi].tabs[ti].results.len() { return }
+    let ms: u64 = batch.active_exec_ms ?? (app.clock_ms - std.num.min(batch.active_started_ms, app.clock_ms))
+    let saved: SavedResult = SavedResult {
+        exec_ms: .Some(ms)
+        scan: batch.active_scan
+        store_id: batch.active_id
+        status_text: "${group_digits(batch.active_rows)} rows"
     }
-    let idx: u64 = if batch.active_index > 0u64 { batch.active_index - 1u64 } else { 0u64 }
-    let slot_stmt: Option<sql_text.Statement> = if idx < app.workspaces[wi].tabs[ti].run_statements.len() {
-        .Some(app.workspaces[wi].tabs[ti].run_statements[idx].clone())
-    } else {
-        .None
-    }
-    let label: str = match slot_stmt {
-        .Some(st) => statement_label(st.text),
-        .None => "SQL"
-    }
-    let (sql, start, end): (str, u64, u64) = match slot_stmt {
-        .Some(st) => (st.text.clone(), st.start, st.end),
-        .None => ("", 0u64, 0u64)
-    }
-    let started: u64 = if batch.active_started_ms > 0u64 { batch.active_started_ms } else { app.clock_ms }
-    let ms: u64 = match batch.active_exec_ms {
-        .Some(v) => v
-        .None => if app.clock_ms >= started { app.clock_ms - started } else { 0u64 }
-    }
-    let slot: ResultSlot = ResultSlot { label, sql, start, end, saved: .None }
     if batch.active_inline.is_some() {
-        let saved: SavedResult = SavedResult {
-            result: batch.active_inline.clone()
-            paged: .None
-            store_id: if batch.active_inline_store is .Some(id) { .Some(id) } else { batch.active_id }
-            result_tab: .Table
-            exec_ms: .Some(ms)
-            scan: batch.active_scan
-            status_text: "${group_digits(batch.active_rows)} rows"
-        }
-        slot.saved = .Some(saved)
+        saved.result = batch.active_inline.clone()
     } else {
-        let cols: Vec<domain.ColumnMeta> = batch.active_columns
-        let qr: domain.QueryResult = domain.QueryResult {
-            columns: cols.clone()
-            rows: []
-            row_count: batch.active_rows
-        }
-        let saved: SavedResult = SavedResult {
-            result: .Some(qr)
-            paged: .Some(PagedInfo {
-                total_rows: batch.active_rows
-                bytes: batch.active_bytes
-                state: .Complete
-            })
-            store_id: batch.active_id
-            result_tab: .Table
-            exec_ms: .Some(ms)
-            scan: batch.active_scan
-            status_text: "${group_digits(batch.active_rows)} rows"
-        }
-        slot.saved = .Some(saved)
+        saved.result = .Some(domain.QueryResult { columns: batch.active_columns.clone(), rows: [], row_count: batch.active_rows })
+        saved.paged = .Some(PagedInfo { total_rows: batch.active_rows, bytes: batch.active_bytes, state: .Complete })
     }
-    app.workspaces[wi].tabs[ti].batch = .Some(move batch)
-    slot
+    app.workspaces[wi].tabs[ti].results[idx].state = .Done
+    app.workspaces[wi].tabs[ti].results[idx].rows = batch.active_rows
+    app.workspaces[wi].tabs[ti].results[idx].has_columns = !batch.active_columns.is_empty()
+    app.workspaces[wi].tabs[ti].results[idx].ms = ms
+    app.workspaces[wi].tabs[ti].results[idx].saved = .Some(move saved)
 }
 
-/// Makes the last completed result the visible one after a failure or cancel.
-pub fn StudioApp.activate_last_completed(mut app: StudioApp, wi: u64, ti: u64) {
-    let n: u64 = app.workspaces[wi].tabs[ti].results.len()
-    if n == 0u64 {
-        app.workspaces[wi].tabs[ti].active_result = 0u64
-        return
-    }
-    let idx: u64 = n - 1u64
-    if app.workspaces[wi].tabs[ti].active_result < n
-        && app.workspaces[wi].tabs[ti].results[app.workspaces[wi].tabs[ti].active_result].saved.is_none() {
-        let cur: u64 = app.workspaces[wi].tabs[ti].active_result
-        let saved: SavedResult = save_active_result(app.workspaces[wi].tabs[ti].clone())
-        app.workspaces[wi].tabs[ti].results[cur].saved = .Some(saved)
-    }
-    if app.workspaces[wi].tabs[ti].results[idx].saved is .Some(_) {
-        let .Some(target) = std.mem.replace(mut app.workspaces[wi].tabs[ti].results[idx].saved, .None) else { return }
-        restore_active_result(mut app, wi, ti, move target)
-    }
-    app.workspaces[wi].tabs[ti].active_result = idx
+// ---- statement rail
+
+priv const RAIL_W: f32 = 232.0
+/// Below this width the results need all the room, and a single row replaces the rail.
+priv const RAIL_MIN_PANE_W: f32 = 780.0
+priv const RAIL_HEAD_H: f32 = 40.0
+priv const RAIL_ROW_H: f32 = 48.0
+priv const STEP_TIP_LINES: u64 = 8u64
+priv const STEP_TIP_CHARS: u64 = 80u64
+
+pub fn StudioApp.pane_width(app: StudioApp) -> f32 { app.viewport_w - app.sidebar_width() }
+
+/// Width of the statement rail. Zero when there is one statement, or no room.
+pub fn StudioApp.rail_width(app: StudioApp, tab: QueryTab) -> f32 {
+    if tab.results.is_empty() || app.is_mobile() || app.pane_width() < RAIL_MIN_PANE_W { 0.0 } else { RAIL_W }
 }
 
-// ---- result strip layout
-
-fn pill_max_w(mobile: bool, compact: bool) -> f32 {
-    if mobile { 132.0 } else if compact { 154.0 } else { 208.0 }
-}
-
-fn pill_label(label: str, mobile: bool, compact: bool) -> str {
-    let limit: u64 = if mobile { 10u64 } else if compact { 14u64 } else { 22u64 }
-    truncate_text(label, limit)
-}
-
-pub fn result_pill_width(label: str, mobile: bool, compact: bool) -> f32 {
-    let shown: str = pill_label(label, mobile, compact)
-    let chars: u64 = text_units(shown, 64u64)
-    let w: f32 = 28.0 + chars.to_f32() * 7.0
-    std.num.clamp(w, 76.0, pill_max_w(mobile, compact))
-}
-
-pub fn result_strip_metrics(tab: QueryTab, mobile: bool, compact: bool, view_w: f32) -> (f32, f32) {
-    let total: f32 = 0.0
-    for i in 0u64..tab.results.len() {
-        total += result_pill_width(tab.results[i].label, mobile, compact)
-        if i + 1u64 < tab.results.len() {
-            total += 6.0
-        }
-    }
-    let max_s: f32 = std.num.max(total - view_w, 0.0)
-    (total, max_s)
-}
-
-priv fn results_view_width(s: StudioApp, mobile: bool) -> f32 {
-    let sb: f32 = if mobile { 0.0 } else { s.sidebar_width() }
-    std.num.max(s.viewport_w - sb - 24.0, 80.0)
-}
-
-priv fn result_strip_scroll(tab: QueryTab) -> f32 {
-    std.num.max(tab.result_scroll_x, 0.0)
-}
-
-fn scroll_results_by(mut app: StudioApp, dx: f32) {
-    let wi: u64 = app.active_ws
-    let ti: u64 = app.workspaces[wi].active_tab_idx
-    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
-    let mobile: bool = app.is_mobile()
-    let compact: bool = app.is_compact_desktop()
-    let view_w: f32 = results_view_width(app, mobile)
-    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
-    app.workspaces[wi].tabs[ti].result_scroll_x = std.num.clamp(tab.result_scroll_x + dx, 0.0, max_s)
-}
-
-pub fn scroll_active_pill_into_view(mut app: StudioApp, wi: u64, ti: u64) {
-    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
-    if tab.results.is_empty() { return }
-    let mobile: bool = app.is_mobile()
-    let compact: bool = app.is_compact_desktop()
-    let view_w: f32 = results_view_width(app, mobile)
-    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
-    let idx: u64 = if tab.active_result < tab.results.len() { tab.active_result } else { tab.results.len() - 1u64 }
-    let x: f32 = 0.0
-    for i in 0u64..idx {
-        x += result_pill_width(tab.results[i].label, mobile, compact) + 6.0
-    }
-    let w: f32 = result_pill_width(tab.results[idx].label, mobile, compact)
-    let cur: f32 = std.num.clamp(tab.result_scroll_x, 0.0, max_s)
-    let next: f32 = if x < cur { x } else if x + w > cur + view_w { x + w - view_w } else { cur }
-    app.workspaces[wi].tabs[ti].result_scroll_x = std.num.clamp(next, 0.0, max_s)
+/// Width left for the result itself.
+pub fn StudioApp.result_width(app: StudioApp, tab: QueryTab) -> f32 {
+    app.pane_width() - app.rail_width(tab)
 }
 
 priv fn hover_result(mut app: StudioApp, wi: u64, ti: u64, idx: u64, x: f32, y: f32) {
-    if app.workspaces[wi].tabs[ti].results.len() <= idx {
+    if idx >= app.workspaces[wi].tabs[ti].results.len() {
         app.result_hover = .None
         return
     }
-    let same: bool = app.result_hover is .Some(h) && h.index == idx
-    if same { return }
+    if app.result_hover is .Some(h) {
+        if h.index == idx { return }
+    }
     app.result_hover = .Some(ResultHover { index: idx, x, y, since_ms: app.clock_ms })
 }
 
-pub fn result_hover_matches_line(tab: QueryTab, idx: u64, line_start: u64, line_end: u64) -> bool {
-    if idx >= tab.results.len() { return false }
-    let slot: ResultSlot = tab.results[idx].clone()
-    if slot.end <= slot.start || slot.end > tab.sql.len() || slot.start >= slot.end { return false }
-    if !tab.sql.is_char_boundary(slot.start) || !tab.sql.is_char_boundary(slot.end) { return false }
-    if tab.sql[slot.start..slot.end] != slot.sql { return false }
-    line_start < slot.end && line_end > slot.start
+priv fn step_ink(state: StepState) -> ui.Color {
+    match state {
+        .Done => ui.Color.srgb(82u8, 204u8, 128u8, 1.0)
+        .Failed => ui.Color.srgb(248u8, 113u8, 113u8, 1.0)
+        .Running => ui.Color.srgb(250u8, 255u8, 105u8, 1.0)
+        .Waiting | .Cancelled | .Skipped => ui.Color.srgb(112u8, 112u8, 104u8, 1.0)
+    }
 }
 
-fn draw_result_pill<M, H: NativeHost<M>>(i: u64, slot: ResultSlot, active: bool, mobile: bool, compact: bool, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
-    let label: str = "${i + 1u64}  ${pill_label(slot.label, mobile, compact)}"
-    let w: f32 = result_pill_width(slot.label, mobile, compact)
-    let style: ui.StyleId = if active { st.seg_active } else { st.seg_idle }
-    v.button_box("res_pill_$i", label, .Fixed { pt: w }, .Fixed { pt: 28.0 }, style, host.wrap_msg(Msg.SelectResult(i)))
-}
-
-fn draw_result_strip<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, st: ConsoleStyles, mut v: ui.View<M>, mobile: bool, compact: bool, host: H) {
-    if !tab.show_result_strip { return }
-    let view_w: f32 = results_view_width(s, mobile)
-    let (_, max_s): (f32, f32) = result_strip_metrics(tab, mobile, compact, view_w)
-    let scroll_x: f32 = std.num.clamp(result_strip_scroll(tab), 0.0, max_s)
-    let clip: ui.StyleId = v.style(ui.Style { clip_children: true })
-    v.row("res_strip_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }, style: st.results_bar }) { mut v =>
-        v.row("res_strip", ui.Box { w: .Fixed { pt: view_w }, h: .Fixed { pt: 34.0 }, gap: 0.0, align: .Center, style: clip }) { mut v =>
-            let x: f32 = 0.0
-            for i in 0u64..tab.results.len() {
-                let slot: ResultSlot = tab.results[i].clone()
-                let w: f32 = result_pill_width(slot.label, mobile, compact)
-                if x + w + 6.0 > scroll_x && x < scroll_x + view_w {
-                    let hidden: f32 = std.num.max(scroll_x - x, 0.0)
-                    let shown_w: f32 = std.num.max(w - hidden, 1.0)
-                    if hidden > 0.0 {
-                        v.row("strip_cut_$i", ui.Box { w: .Fixed { pt: shown_w }, h: .Fixed { pt: 28.0 }, justify: .End, align: .Center }) { mut v =>
-                            draw_result_pill(i, slot, i == tab.active_result, mobile, compact, st, mut v, host)
-                        }
-                    } else {
-                        if i > 0u64 { v.spacer("strip_gap_$i", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 }) }
-                        draw_result_pill(i, slot, i == tab.active_result, mobile, compact, st, mut v, host)
-                    }
-                }
-                x += w + 6.0
+/// Drawn rather than written, so it looks the same in both apps.
+priv fn draw_step_icon<M>(state: StepState, mut v: ui.View<M>) {
+    let line: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.6, ink: step_ink(state), caps: ui.CAP_ROUND }
+    v.canvas_static("step_icon", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+        match state {
+            .Done => {
+                c.line(pt(1.8, 6.4), pt(4.8, 9.4), line)
+                c.line(pt(4.8, 9.4), pt(10.4, 2.8), line)
             }
-        }
-        v.on_input { move ev =>
-            match ev.kind {
-                .Wheel { dx, dy, precise: _ } => {
-                    let d: f32 = if ev.mods.shift && dx == 0.0 { dy } else if dx.abs() > dy.abs() { dx } else { dy }
-                    ui.Reply.Send(host.wrap_msg(Msg.ScrollResultsBy(d)))
-                }
-                .Move => {
-                    let local_x: f32 = ev.x + scroll_x
-                    let xpos: f32 = 0.0
-                    for i in 0u64..tab.results.len() {
-                        let w: f32 = result_pill_width(tab.results[i].label, mobile, compact)
-                        if local_x >= xpos && local_x < xpos + w {
-                            if s.result_hover is .Some(h) && h.index == i { return ui.Reply.Pass }
-                            return ui.Reply.Send(host.wrap_msg(Msg.HoverResult(i, ev.rect.x + ev.x, ev.rect.y + ev.y)))
-                        }
-                        xpos += w + 6.0
-                    }
-                    if s.result_hover.is_some() { ui.Reply.Send(host.wrap_msg(Msg.LeaveResult)) } else { ui.Reply.Pass }
-                }
-                .Leave => if s.result_hover.is_some() { ui.Reply.Send(host.wrap_msg(Msg.LeaveResult)) } else { ui.Reply.Pass }
-                _ => ui.Reply.Pass
+            .Failed => {
+                c.line(pt(2.6, 2.6), pt(9.4, 9.4), line)
+                c.line(pt(9.4, 2.6), pt(2.6, 9.4), line)
             }
+            .Running => {
+                c.line(pt(3.4, 2.2), pt(9.6, 6.0), line)
+                c.line(pt(9.6, 6.0), pt(3.4, 9.8), line)
+                c.line(pt(3.4, 9.8), pt(3.4, 2.2), line)
+            }
+            .Waiting => c.line(pt(6.0, 6.0), pt(6.1, 6.0), ui.canvas.StrokeStyle { width: 3.5, ink: step_ink(state), caps: ui.CAP_ROUND })
+            .Cancelled | .Skipped => c.line(pt(2.6, 6.0), pt(9.4, 6.0), line)
         }
     }
-    v.spacer_styled("res_strip_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+}
+
+priv fn rail_summary(tab: QueryTab) -> str {
+    let total: u64 = tab.results.len()
+    let ms: u64 = 0u64
+    for i in 0u64..total {
+        if tab.results[i].state == .Running { return "Running ${i + 1u64} of $total" }
+        if tab.results[i].state == .Failed { return "Stopped at ${i + 1u64} of $total" }
+        if tab.results[i].state == .Cancelled { return "Cancelled at ${i + 1u64} of $total" }
+        ms += tab.results[i].ms
+    }
+    "$total statements · ${format_elapsed(ms)}"
+}
+
+priv fn draw_step_row<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, i: u64, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let state: StepState = tab.results[i].state
+    let active: bool = i == tab.active_result
+    let row_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(if active { ui.Color.srgb(44u8, 44u8, 41u8, 1.0) } else { ui.Color.srgb(31u8, 31u8, 29u8, 1.0) })
+        hover_bg: .Some(ui.Color.srgb(48u8, 48u8, 44u8, 1.0))
+    })
+    let edge: ui.StyleId = if active { v.style(ui.Style { bg: .Some(accent(1.0)) }) } else { ui.StyleId.none() }
+    let note_st: ui.StyleId = if state == .Failed { v.style(ui.Style { color: .Some(step_ink(.Failed)), font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.0, explicit_face: true } }) } else { st.dim }
+    v.row("step_$i", ui.Box { w: .Fill, h: .Fixed { pt: RAIL_ROW_H }, gap: 9.0, align: .Center, style: row_st }) { mut v =>
+        if tab.can_show(i) { v.on_click(host.wrap_msg(Msg.SelectResult(i))) }
+        v.row("step_edge", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: edge }) { mut _v => }
+        draw_step_icon(state, mut v)
+        v.col("step_text", ui.Box { w: .Fixed { pt: RAIL_W - 48.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("step_name", "${i + 1u64}  ${cut_middle(tab.results[i].label, 22u64)}", .Fill, .Fixed { pt: 16.0 }, if state == .Skipped || state == .Waiting { st.dim } else { st.body_semi })
+            v.text_box("step_note", truncate_text(step_note(tab.results[i]), 28u64), .Fill, .Fixed { pt: 15.0 }, note_st)
+        }
+    }
+    let hovered: bool = match s.result_hover {
+        .Some(h) => h.index == i
+        .None => false
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Move => if hovered { ui.Reply.Pass } else { ui.Reply.Send(host.wrap_msg(Msg.HoverResult(i, ev.rect.x + ev.rect.w, ev.rect.y))) }
+            .Leave => if hovered { ui.Reply.Send(host.wrap_msg(Msg.LeaveResult)) } else { ui.Reply.Pass }
+            _ => ui.Reply.Pass
+        }
+    }
+}
+
+priv fn draw_rail<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let bg: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(31u8, 31u8, 29u8, 1.0)), clip_children: true })
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W - 1.0 }, h: .Fill, gap: 0.0, style: bg }) { mut v =>
+        v.row("rail_head", ui.Box { w: .Fill, h: .Fixed { pt: RAIL_HEAD_H }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("rail_sum", rail_summary(tab), st.muted)
+        }
+        v.spacer_styled("rail_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
+        v.scroll("rail_rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: bg }) { mut v =>
+            for i in 0u64..tab.results.len() { draw_step_row(s, tab, i, st, mut v, host) }
+        }
+    }
+    v.spacer_styled("rail_edge", .Fixed { pt: 1.0 }, .Fill, st.divider_v)
+}
+
+/// The nearest statement before or after the shown one that has something to show.
+priv fn step_beside(tab: QueryTab, forward: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..tab.results.len() {
+        if !tab.can_show(i) { continue }
+        if forward && i > tab.active_result { return .Some(i) }
+        if !forward && i < tab.active_result { found = .Some(i) }
+    }
+    found
+}
+
+/// Replaces the rail where there is no room for it.
+priv fn draw_stepper<M, H: NativeHost<M>>(tab: QueryTab, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let at: u64 = tab.active_result
+    let back: Option<u64> = step_beside(tab, false)
+    let next: Option<u64> = step_beside(tab, true)
+    v.row("stepper", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: st.results_bar }) { mut v =>
+        draw_page_button("step_back", false, back.is_some(), Msg.SelectResult(back ?? 0u64), st, mut v, host)
+        draw_page_button("step_next", true, next.is_some(), Msg.SelectResult(next ?? 0u64), st, mut v, host)
+        if at < tab.results.len() {
+            draw_step_icon(tab.results[at].state, mut v)
+            v.text("step_at", "${at + 1u64} of ${tab.results.len()}  ${cut_middle(tab.results[at].label, 20u64)}", st.body_semi)
+        } else {
+            v.text("step_sum", rail_summary(tab), st.muted)
+        }
+    }
+    v.spacer_styled("stepper_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
 }
 
 pub fn StudioApp.result_tip_waits(app: StudioApp) -> bool {
@@ -436,32 +490,140 @@ pub fn StudioApp.result_tip_waits(app: StudioApp) -> bool {
     }
 }
 
-priv fn result_tip_text(app: StudioApp) -> Option<(str, str)> {
+/// The hovered statement as written, cut to a readable size, and where the card goes.
+pub fn StudioApp.step_tip(app: StudioApp) -> Option<(ui.Rect, Vec<str>)> {
     let .Some(h) = app.result_hover else { return .None }
-    if app.clock_ms < h.since_ms + TIP_DELAY_MS { return .None }
+    if app.result_tip_waits() || app.menu_is_open() { return .None }
     let wi: u64 = app.active_ws
-    let tab: QueryTab = app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].clone()
-    if h.index >= tab.results.len() { return .None }
-    let slot: ResultSlot = tab.results[h.index].clone()
-    let sql: str = slot.sql.replace("\n", " ").replace("\r", " ").trim().clone()
-    let title: str = truncate_text(sql, 240u64)
-    let detail: str = "Statement ${h.index + 1u64} of ${tab.results.len()}"
-    .Some((title, detail))
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    if h.index >= app.workspaces[wi].tabs[ti].results.len() { return .None }
+    let all: Vec<str> = app.workspaces[wi].tabs[ti].results[h.index].sql.lines()
+    let lines: Vec<str> = []
+    let widest: u64 = 0u64
+    for i in 0u64..std.num.min(all.len(), STEP_TIP_LINES) {
+        let line: str = if i + 1u64 == STEP_TIP_LINES && all.len() > STEP_TIP_LINES { "…" } else { truncate_text(all[i].replace("\t", "    "), STEP_TIP_CHARS) }
+        widest = std.num.max(widest, text_units(line, 200u64))
+        lines.push(move line)
+    }
+    let w: f32 = std.num.min(widest.to_f32() * 7.2 + 24.0, std.num.max(app.viewport_w - 8.0, 80.0))
+    let height: f32 = lines.len().to_f32() * 17.0 + 14.0
+    let x: f32 = std.num.clamp(h.x + 6.0, 4.0, std.num.max(app.viewport_w - w - 4.0, 4.0))
+    let y: f32 = std.num.clamp(h.y, 4.0, std.num.max(app.viewport_h - height - 4.0, 4.0))
+    .Some((ui.Rect.new(x, y, w, height), move lines))
 }
 
-priv fn draw_result_tip<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
-    let .Some((title, detail)) = result_tip_text(s) else { return }
-    let .Some(h) = s.result_hover else { return }
+priv fn draw_step_tip<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    let .Some((at, lines)) = s.step_tip() else { return }
     let ms: MenuStyles = menu_styles(mut v)
-    let chars: u64 = text_units(title, 80u64)
-    let w: f32 = std.num.min(std.num.max(180.0, 24.0 + chars.to_f32() * 6.6), std.num.max(s.viewport_w - 16.0, 120.0))
-    let x: f32 = std.num.clamp(h.x + 8.0, 4.0, std.num.max(s.viewport_w - w - 4.0, 4.0))
-    let y: f32 = if h.y + 52.0 < s.viewport_h { h.y + 12.0 } else { std.num.max(h.y - 50.0, 4.0) }
     let through: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.row("rtip_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: std.num.max(y - host.content_inset_top(), 0.0), right: 0.0, bottom: 0.0 }, align: .Start, style: through }) { mut v =>
-        v.col("rtip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 46.0 }, gap: 1.0, justify: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: ms.card }) { mut v =>
-            v.text_box("rtip_title", title, .Fill, .Fixed { pt: 18.0 }, ms.text)
-            v.text_box("rtip_detail", detail, .Fill, .Fixed { pt: 16.0 }, ms.dim)
+    let code: ui.StyleId = v.style(ui.Style { overlay: true, color: .Some(ui.Color.srgb(232u8, 232u8, 226u8, 1.0)), font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true } })
+    v.row("step_tip_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: std.num.max(at.y - host.content_inset_top(), 0.0), right: 0.0, bottom: 0.0 }, align: .Start, style: through }) { mut v =>
+        v.col("step_tip", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, gap: 0.0, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: ms.card }) { mut v =>
+            for i in 0u64..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Fixed { pt: 17.0 }, code) }
         }
+    }
+}
+
+// ---- statements in the editor
+
+/// What the editor shows beside one statement. Lines count from 0.
+@derive(Eq, Show, std.Json)
+pub struct StatementMark {
+    pub step: u64
+    pub first: u64
+    pub last: u64
+    /// `done`, `failed`, `running` or `idle`.
+    pub tone: str
+    pub note: str
+    pub active: bool
+    pub hover: bool
+    pub open: bool
+}
+
+/// Where each statement of the last run is in the editor now. Edited statements are not found, because their
+/// results no longer belong to the text.
+priv fn step_spans(tab: QueryTab, engine: domain.EngineKind) -> Vec<Option<(u64, u64)>> {
+    let out: Vec<Option<(u64, u64)>> = []
+    if tab.results.is_empty() { return out }
+    let now: Vec<sql_text.Statement> = sql_text.split(completion_text_dialect(engine), tab.sql)
+    let from: u64 = 0u64
+    for i in 0u64..tab.results.len() {
+        let found: Option<(u64, u64)> = .None
+        for k in from..now.len() {
+            if now[k].text == tab.results[i].sql {
+                found = .Some((now[k].start, now[k].end))
+                from = k + 1u64
+                break
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+priv fn completion_text_dialect(engine: domain.EngineKind) -> sql_text.Dialect {
+    match engine {
+        .ClickHouse => .ClickHouse
+        .Postgres => .Postgres
+    }
+}
+
+pub fn StudioApp.statement_marks(app: StudioApp) -> Vec<StatementMark> {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let spans: Vec<Option<(u64, u64)>> = step_spans(app.workspaces[wi].tabs[ti], app.workspaces[wi].engine)
+    let out: Vec<StatementMark> = []
+    let line: u64 = 0u64
+    let pos: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let .Some((start, end)) = spans[i] else { continue }
+        while pos < start {
+            if app.workspaces[wi].tabs[ti].sql.byte(pos) == '\n' { line += 1u64 }
+            pos += 1u64
+        }
+        let first: u64 = line
+        while pos < end {
+            if app.workspaces[wi].tabs[ti].sql.byte(pos) == '\n' { line += 1u64 }
+            pos += 1u64
+        }
+        out.push(StatementMark {
+            step: i
+            first
+            last: line
+            tone: match app.workspaces[wi].tabs[ti].results[i].state {
+                .Done => "done"
+                .Failed => "failed"
+                .Running => "running"
+                .Waiting | .Cancelled | .Skipped => "idle"
+            }
+            note: truncate_text(step_note(app.workspaces[wi].tabs[ti].results[i]), 48u64)
+            active: i == app.workspaces[wi].tabs[ti].active_result
+            hover: match app.result_hover {
+                .Some(h) => h.index == i
+                .None => false
+            }
+            open: app.workspaces[wi].tabs[ti].can_show(i)
+        })
+    }
+    out
+}
+
+/// Shows the result of the statement the caret moved into. Moving within a statement changes nothing, so a
+/// result picked elsewhere stays.
+pub fn StudioApp.follow_caret(mut app: StudioApp, before: u64) {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let after: u64 = app.workspaces[wi].tabs[ti].caret
+    if after == before { return }
+    let was: Option<u64> = .None
+    let now: Option<u64> = .None
+    let spans: Vec<Option<(u64, u64)>> = step_spans(app.workspaces[wi].tabs[ti], app.workspaces[wi].engine)
+    for i in 0u64..spans.len() {
+        let .Some((start, end)) = spans[i] else { continue }
+        if before >= start && before <= end { was = .Some(i) }
+        if after >= start && after <= end { now = .Some(i) }
+    }
+    if now is .Some(i) {
+        if was != .Some(i) { app.select_result(i) }
     }
 }

@@ -417,6 +417,7 @@ pub fn apply_result_text(mut app: studio_ui.StudioApp, mut w: WebResults, ev: re
 /// The worker and its files are gone, such as after returning with the Back button.
 pub fn results_lost(mut app: studio_ui.StudioApp, mut w: WebResults) {
     for id in app.live_results() {
+        app.finish_hidden_run(id, false, "The results were lost. Run the script again.")
         app.end_run(id, .Cancelled, "", app.clock_ms)
         app.mark_released(id)
     }

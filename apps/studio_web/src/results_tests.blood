@@ -251,7 +251,7 @@ test "multi-statement run retains every result and shows the last result" {
         r.app.tick(1_000u64)
         r.pump()
         assert std.sys.Fs.exists("/r/result-1.arrow")?
-        assert r.tab().results.len() == 1u64
+        assert r.tab().results[0].state == .Done && r.tab().results[1].state == .Running
 
         r.answer(2u64, 3u64)
         assert r.fetches.len() == 3u64
@@ -282,7 +282,7 @@ test "multi-statement run retains every result and shows the last result" {
     }
 }
 
-test "multi-statement run stops on the first error and keeps the previous result" {
+test "multi-statement run stops on the first error and keeps earlier results" {
     provide { std.sys.MemFs } {
         let r: Rig = Rig.new()?
         r.run("SELECT n FROM t")
@@ -302,7 +302,9 @@ test "multi-statement run stops on the first error and keeps the previous result
         assert r.fetches.len() == 3u64
         assert r.tab().is_error
         assert r.tab().status_text.contains("Statement 2 of 3 failed")
-        assert r.tab().results.len() == 1u64
+        assert r.tab().active_result == 1u64 && r.tab().result.is_none()
+        r.app.dispatch(studio_ui.Msg.SelectResult(0u64))
+        r.pump()
         let .Some(res) = r.tab().result else { assert false; return }
         assert res.row_count == 1u64
     }

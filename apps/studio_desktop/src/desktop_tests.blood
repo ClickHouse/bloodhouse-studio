@@ -1137,3 +1137,51 @@ test "desktop hidden ClickHouse batch step advances to the final visible run" {
         }
     }
 }
+
+test "the desktop window lays out the rail, and a click on a gutter mark shows that statement" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.connection_open = false
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    app.set_sql("SELECT a\nFROM t;\nSELECT 2")
+    app.dispatch(studio_ui.Msg.RunQuery)
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _s: bool = app.batch_started(batch.id, 1u64)
+    app.note_batch_inline(1u64, one_cell_result(1i64))
+    app.finish_hidden_run(1u64, true, "")
+    let _f: bool = app.begin_batch_final(batch.id, 2u64, 0u64)
+    app.end_run_inline(2u64, one_cell_result(2i64), 5u64)
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/rail")
+        inspector: CellInspectorState.closed()
+    }
+    sync_editors_from_app(mut state)
+    assert state.sql_editor.marks.len() == 2u64
+
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let rows: u64 = 0u64
+    for i in 0u64..scene.slab.v.decl.len() {
+        for k in 0u64..2u64 {
+            if scene.rect_of(scene.slab.v.decl.id[i].child("step_$k")) is .Some(r) {
+                rows += 1u64
+                assert r.x >= state.app.sidebar_width() && r.x + r.w <= 1280.0
+            }
+        }
+    }
+    assert rows == 2u64
+
+    let down: ui.InputEvent = ui.InputEvent {
+        kind: ui.InputKind.Down { button: .Left, clicks: 1u32 }
+        x: 6.0
+        y: EDITOR_PAD_Y + EDITOR_LINE_H * 1.5
+        rect: ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 }
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    assert state.sql_editor.handle_input(down, false) == EditorOutcome.ShowStep(0u64)
+}

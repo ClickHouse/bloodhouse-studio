@@ -1572,7 +1572,7 @@ test "parameter extraction follows each engine's quoted content rules" {
     assert extract_sql_params(.ClickHouse, ch) == ["kept"]
 }
 
-test "intermediate batch steps drop grid view transforms and only the final step keeps them" {
+test "running a script starts without the sorts and filters of an earlier result" {
     let app: StudioApp = StudioApp.seeded()
     app.pending_actions = []
     app.set_sql("SELECT 1; SELECT 2")
@@ -1598,8 +1598,7 @@ test "intermediate batch steps drop grid view transforms and only the final step
         std.json.Bad { .. } => return
     }
     assert !final_act.hidden
-    assert final_act.view.filters.len() == 1u64
-    assert final_act.view_columns.len() == 1u64
+    assert final_act.view.filters.is_empty() && app.active_tab_view().view_filters.is_empty()
 }
 
 test "reloading a multi-statement result keeps the page target for the final statement" {
@@ -1652,7 +1651,7 @@ test "selecting a result swaps full result state and keeps every result live" {
     app.note_batch_columns(11u64, [domain.ColumnMeta { name: "a", data_type: "UInt64", nullable: false }])
     app.note_batch_progress(11u64, 2u64, 20u64)
     app.finish_hidden_run(11u64, true, "")
-    assert app.active_tab_view().results.len() == 1u64
+    assert app.active_tab_view().results[0].state == .Done && app.active_tab_view().results[1].state == .Running
     let .Some(_final) = app.take_pending_action_json() else { assert false; return }
     let started: bool = app.begin_batch_final(batch_id, 22u64, 200u64)
     assert started
@@ -1677,7 +1676,7 @@ test "selecting a result swaps full result state and keeps every result live" {
     assert app.active_tab_view().view_filters.len() == 1u64
 }
 
-test "failed batch keeps completed results and selects the last one" {
+test "a failed script shows the error at its statement and keeps earlier results" {
     let app: StudioApp = StudioApp.seeded()
     app.pending_actions = []
     app.set_sql("SELECT 1; SELECT nope; SELECT 3")
@@ -1691,46 +1690,119 @@ test "failed batch keeps completed results and selects the last one" {
     let .Some(_second) = app.take_pending_action_json() else { assert false; return }
     let _s2: bool = app.batch_started(batch.id, 32u64)
     app.finish_hidden_run(32u64, false, "boom")
-    assert app.active_tab_view().results.len() == 1u64
-    assert app.active_tab_view().active_result == 0u64
-    assert app.visible_result() == .Some(31u64)
-    assert app.active_tab_view().is_error
-    assert app.active_tab_view().status_text.contains("Statement 2 of 3 failed: boom")
+    let failed: QueryTab = app.active_tab_view()
+    assert failed.active_result == 1u64 && failed.is_error && failed.result.is_none()
+    assert failed.status_text.contains("Statement 2 of 3 failed: boom")
+    assert failed.results[0].state == .Done && failed.results[1].state == .Failed && failed.results[2].state == .Skipped
+    app.dispatch(Msg.SelectResult(2u64))
+    assert app.active_tab_view().active_result == 1u64
+    app.dispatch(Msg.SelectResult(0u64))
+    assert app.visible_result() == .Some(31u64) && !app.active_tab_view().is_error
+    app.dispatch(Msg.SelectResult(1u64))
+    assert app.active_tab_view().is_error && app.active_tab_view().status_text.contains("boom")
 }
 
-test "result pill strip scrolls horizontally and hover highlights only the matching statement" {
+/// Runs a script of two statements to the end. Their results are 41 and 42.
+priv fn run_two(mut app: StudioApp, sql: str) {
+    app.pending_actions = []
+    app.set_sql(sql)
+    app.dispatch(Msg.RunQuery)
+    let .Some(batch) = app.active_tab_view().batch else { return }
+    let cols: Vec<domain.ColumnMeta> = [domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false }]
+    let _s: bool = app.batch_started(batch.id, 41u64)
+    app.note_batch_columns(41u64, cols.clone())
+    app.note_batch_progress(41u64, 25u64, 100u64)
+    app.finish_hidden_run(41u64, true, "")
+    let _f: bool = app.begin_batch_final(batch.id, 42u64, 0u64)
+    app.note_run_columns(42u64, cols)
+    app.end_run(42u64, .Complete, "", 5u64)
+    app.pending_actions = []
+}
+
+test "sorting or reloading one result of a script runs only its statement" {
+    let app: StudioApp = StudioApp.seeded()
+    run_two(mut app, "INSERT INTO t VALUES (1); SELECT n FROM t")
+    app.dispatch(Msg.SortColumn(0u64))
+    assert app.pending_actions.len() == 1u64 && app.pending_actions[0].batch_id == 0u64
+    assert app.pending_actions[0].sql == "SELECT n FROM t" && app.pending_actions[0].view.sort.len() == 1u64
+    app.begin_run(43u64, 10u64)
+    app.note_run_columns(43u64, [domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false }])
+    app.end_run(43u64, .Complete, "", 20u64)
+    let tab: QueryTab = app.active_tab_view()
+    assert tab.results.len() == 2u64 && tab.active_result == 1u64 && tab.view_sorts.len() == 1u64
+    assert app.live_results().contains(41u64) && !app.live_results().contains(42u64)
+
+    app.pending_actions = []
+    app.dispatch(Msg.SelectResult(0u64))
+    app.dispatch(Msg.ReloadResult)
+    assert app.pending_actions.len() == 1u64 && app.pending_actions[0].sql.starts_with("INSERT")
+    // A failed second try keeps the rows there were.
+    app.begin_run(44u64, 30u64)
+    app.end_run(44u64, .Failed, "nope", 31u64)
+    assert app.visible_result() == .Some(41u64) && app.active_tab_view().results[0].state == .Done
+}
+
+test "cancelling the last statement shows the last result there is" {
     let app: StudioApp = StudioApp.seeded()
     app.pending_actions = []
-    app.set_sql("SELECT 1;\nSELECT 2")
+    app.set_sql("SELECT 1; SELECT 2")
     app.dispatch(Msg.RunQuery)
-    let .Some(_first) = app.take_pending_action_json() else { assert false; return }
     let .Some(batch) = app.active_tab_view().batch else { assert false; return }
-    let _s1: bool = app.batch_started(batch.id, 41u64)
-    app.finish_hidden_run(41u64, true, "")
-    let .Some(_final) = app.take_pending_action_json() else { assert false; return }
-    let _started: bool = app.begin_batch_final(batch.id, 42u64, 0u64)
-    app.note_run_columns(42u64, [domain.ColumnMeta { name: "n", data_type: "UInt64", nullable: false }])
-    app.end_run(42u64, .Complete, "", 0u64)
+    let _s: bool = app.batch_started(batch.id, 51u64)
+    app.finish_hidden_run(51u64, true, "")
+    let _f: bool = app.begin_batch_final(batch.id, 52u64, 0u64)
+    app.end_run(52u64, .Cancelled, "", 5u64)
     let tab: QueryTab = app.active_tab_view()
-    assert tab.show_result_strip && tab.results.len() == 2u64
-    assert result_hover_matches_line(tab, 0u64, 0u64, 8u64)
-    assert !result_hover_matches_line(tab, 0u64, 9u64, 17u64)
-    assert result_hover_matches_line(tab, 1u64, 9u64, 17u64)
+    assert tab.active_result == 0u64 && app.visible_result() == .Some(51u64)
+    assert tab.results[1].state == .Cancelled
+}
+
+test "statement names say which table is used, in any language" {
+    assert statement_label("SELECT database, name\nFROM system.tables\nLIMIT 25") == "system.tables"
+    assert statement_label("select 1") == "select 1"
+    assert statement_label("INSERT INTO orders(id) VALUES (1)") == "INSERT orders"
+    assert statement_label("DROP TABLE IF EXISTS données") == "DROP données"
+    assert statement_label("UPDATE users SET a = 1") == "UPDATE users"
+    assert statement_label("SELECT 'from here' AS x") == "SELECT 'from here' AS x"
+    assert statement_label("SELECT * FROM (SELECT * FROM inner_table)") .starts_with("SELECT * FROM (")
+    let wide: str = "SELECT 'é日本語é日本語é日本語é日本語é日本語é日本語é日本語é日本語é日本語'"
+    assert !statement_label(wide).is_empty()
+}
+
+test "editor marks follow their statements and go away when a statement is edited" {
+    let app: StudioApp = StudioApp.seeded()
+    run_two(mut app, "SELECT a\nFROM t;\n\nSELECT 2")
+    let marks: Vec<StatementMark> = app.statement_marks()
+    assert marks.len() == 2u64
+    assert marks[0].first == 0u64 && marks[0].last == 1u64 && marks[0].open && !marks[0].active
+    assert marks[1].first == 3u64 && marks[1].last == 3u64 && marks[1].active && marks[0].note.starts_with("25 rows")
     app.dispatch(Msg.HoverResult(0u64, 60.0, 120.0))
-    assert app.result_hover is .Some(h) && h.index == 0u64
-    app.dispatch(Msg.ScrollResultsBy(100000.0))
-    assert app.active_tab_view().result_scroll_x == 0.0
-    app.dispatch(Msg.ScrollResultsBy(-100000.0))
-    assert app.active_tab_view().result_scroll_x == 0.0
-    // Long strips clamp scrolling to their content.
-    let mut_tab: QueryTab = app.active_tab_view()
-    for i in 0u64..20u64 {
-        mut_tab.results.push(ResultSlot { label: "SELECT a_long_statement_preview_$i" })
-    }
-    app.workspaces[0].tabs[0] = move mut_tab
-    app.dispatch(Msg.ScrollResultsBy(100000.0))
-    let (_, max_s): (f32, f32) = result_strip_metrics(app.active_tab_view(), false, false, 800.0)
-    assert app.active_tab_view().result_scroll_x > 0.0
-    app.dispatch(Msg.ScrollResultsBy(-100000.0))
-    assert app.active_tab_view().result_scroll_x == 0.0
+    assert app.statement_marks()[0].hover && !app.statement_marks()[1].hover
+
+    // Text added above moves the marks. An edited statement loses its mark.
+    app.set_sql("-- note\nSELECT a\nFROM t;\n\nSELECT 3")
+    let moved: Vec<StatementMark> = app.statement_marks()
+    assert moved.len() == 1u64 && moved[0].first == 1u64 && moved[0].last == 2u64
+}
+
+test "moving the caret into another statement shows its result" {
+    let app: StudioApp = StudioApp.seeded()
+    run_two(mut app, "SELECT a FROM t; SELECT 2")
+    app.set_sql_caret(3u64)
+    assert app.active_tab_view().active_result == 0u64
+    app.dispatch(Msg.SelectResult(1u64))
+    app.set_sql_caret(5u64)
+    assert app.active_tab_view().active_result == 1u64
+}
+
+test "the rail takes room only when there are several statements and space for it" {
+    let app: StudioApp = StudioApp.seeded()
+    assert app.rail_width(app.active_tab_view()) == 0.0
+    run_two(mut app, "SELECT a FROM t; SELECT 2")
+    let tab: QueryTab = app.active_tab_view()
+    assert app.rail_width(tab) > 0.0
+    let g: GridLayout = app.grid_layout(tab)
+    assert g.view_w + g.row_num_w + app.rail_width(tab) + app.sidebar_width() == app.viewport_w
+    app.set_viewport(800.0, 800.0)
+    assert app.rail_width(tab) == 0.0
 }

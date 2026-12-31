@@ -725,8 +725,9 @@ priv fn run_adhoc_sql(
                 let _taken: bool = app.take_batch(target.0, target.1, batch_id)
                 let t1: u64 = std.sys.Clock.now()
                 app.pending_exec_ms = .Some(elapsed_ms(t0, t1))
+                app.open_run_slot(target.0, target.1)
                 apply_direct_result_at(mut app, mut sess, target.0, target.1, move raw_result)
-                app.commit_visible_result_at(target.0, target.1)
+                app.close_run_slot(target.0, target.1)
             }
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
@@ -738,7 +739,7 @@ priv fn run_adhoc_sql(
             apply_direct_result(mut app, mut sess, move raw_result)
             let wi: u64 = app.active_ws
             let ti: u64 = app.workspaces[wi].active_tab_idx
-            app.commit_visible_result_at(wi, ti)
+            app.close_run_slot(wi, ti)
             if is_ddl_sql(clean_sql) {
                 let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
                 let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
@@ -811,7 +812,7 @@ priv fn run_saved_query(
         apply_direct_result(mut app, mut sess, move raw_result)
         let wi: u64 = app.active_ws
         let ti: u64 = app.workspaces[wi].active_tab_idx
-        app.commit_visible_result_at(wi, ti)
+        app.close_run_slot(wi, ti)
     } catch {
         err => app.set_error(format_engine_error(err))
     }
