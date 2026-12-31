@@ -263,6 +263,27 @@ test "multi-column (20 cols) and multi-row (120 rows) grid pages cleanly and ren
     app.dispatch(Msg.PrevPage)
     assert app.active_tab_view().row_page == 1u64
 
+    // Jump to a page by typing its number (1-based, clamped to the valid range)
+    app.dispatch(Msg.FocusPageInput)
+    assert app.focus == .PageInput && app.focus_state_code() == 7u32
+    app.insert_text("x")
+    assert app.page_draft.is_empty()
+    app.insert_text("3")
+    app.handle_key(KEY_ENTER, 0u32)
+    assert app.active_tab_view().row_page == 2u64 && app.focus == .None
+    app.dispatch(Msg.FocusPageInput)
+    app.insert_text("99")
+    app.handle_key(KEY_ENTER, 0u32)
+    assert app.active_tab_view().row_page == 2u64
+    app.dispatch(Msg.FocusPageInput)
+    app.insert_text("0")
+    app.handle_key(KEY_ENTER, 0u32)
+    assert app.active_tab_view().row_page == 0u64
+    app.dispatch(Msg.FocusPageInput)
+    app.insert_text("2")
+    app.handle_key(KEY_ESCAPE, 0u32)
+    assert app.focus == .None && app.active_tab_view().row_page == 0u64
+
     // Truncation safety on UTF-8 text
     let truncated: str = truncate_text("hello world from bloodhouse-studio console", 10u64)
     assert truncated.ends_with("…")
@@ -1264,9 +1285,7 @@ test "view bar wraps many chips into bounded rows at desktop and mobile widths" 
         return
     }
     assert d_bar_rect.h > 0.0 && d_bar_rect.h < 150.0
-    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_lbl")).is_some()
-    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_clear")).is_some()
-    assert sc_d.rect_of(d_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_none()
+    assert sc_d.rect_of(d_view_bar.child("view_end").child("view_clear")).is_some()
     let d_chips = d_view_bar.child("view_chips_scroll").child("view_chips")
     assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
     assert sc_d.rect_of(d_chips.child("view_chip_row_0").child("view_filter_0")).is_some()
@@ -1276,7 +1295,7 @@ test "view bar wraps many chips into bounded rows at desktop and mobile widths" 
         .None => []
     }
     let specs_v: Vec<ViewChipKind> = view_chip_specs(tab_v)
-    let rows_d: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), false, false, 1280.0 - app.sidebar_width() - 28.0)
+    let rows_d: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), false, false, 1280.0 - app.sidebar_width() - 128.0)
     assert rows_d[rows_d.len() - 1u64] + 1u64 > 3u64
     let last_row_d: u64 = rows_d[rows_d.len() - 1u64]
     assert sc_d.rect_of(d_chips.child("view_chip_row_$last_row_d").child("view_expr_x_${result_view.MAX_EXPRESSIONS - 1u64}")).is_some()
@@ -1294,11 +1313,10 @@ test "view bar wraps many chips into bounded rows at desktop and mobile widths" 
         return
     }
     assert m_bar_rect.h > 0.0 && m_bar_rect.h < 140.0
-    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_clear")).is_some()
-    assert sc_m.rect_of(m_view_bar.child("view_bar_head").child("view_head_left").child("view_limit_warn")).is_none()
+    assert sc_m.rect_of(m_view_bar.child("view_end").child("view_clear")).is_some()
     let m_chips = m_view_bar.child("view_chips_scroll").child("view_chips")
     assert sc_m.rect_of(m_chips.child("view_chip_row_0").child("view_sort_chip_0")).is_some()
-    let rows_m: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), true, false, 390.0 - 28.0)
+    let rows_m: Vec<u64> = layout_view_chip_rows(specs_v.view_of(), tab_v, cols_v.view_of(), true, false, 390.0 - 128.0)
     assert rows_m[rows_m.len() - 1u64] + 1u64 > 2u64
     let last_row_m: u64 = rows_m[rows_m.len() - 1u64]
     assert sc_m.rect_of(m_chips.child("view_chip_row_$last_row_m").child("view_expr_x_${result_view.MAX_EXPRESSIONS - 1u64}")).is_some()

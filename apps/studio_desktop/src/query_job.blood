@@ -52,6 +52,8 @@ pub enum StopKind {
 priv const READ_CHUNK_BYTES: u64 = 262_144u64
 /// A sort can keep ClickHouse busy for a long time before its first byte. Cancel is always available.
 priv const WAIT_MS: u64 = 3_600_000u64
+/// ClickHouse needs a moment to give back the memory of the query that failed.
+priv const MEMORY_RETRY_WAIT: std.time.Duration = std.time.Duration { ns: 1_000_000_000i64 }
 priv const SEARCH_REPORT_ROWS: u64 = 200_000u64
 
 priv enum StreamEnd {
@@ -189,6 +191,7 @@ priv fn stream_arrow(
     bound: [(str, str)],
     columns: Vec<domain.ColumnMeta>,
     with_settings: bool,
+    low_memory: bool,
     stop: || -> Option<StopKind> from { stop },
     emit: |move JobEvent| -> () from { emit },
 ) -> StreamEnd needs { http.Client, std.sys.Fs } {
@@ -198,6 +201,7 @@ priv fn stream_arrow(
     if with_settings {
         url.push("&output_format_arrow_compression_method=zstd&output_format_arrow_string_as_string=0")
     }
+    if low_memory { url.push(engine_ch.LOW_MEMORY_SORT) }
     let req: http.ClientRequest = match ch_request(job.cfg, url, sql, WAIT_MS) {
         .Ok(r) => r
         .Err(msg) => return .Failed(msg)
@@ -217,7 +221,7 @@ priv fn stream_arrow(
             return .Stopped(kind)
         }
         if with_settings && is_settings_error(text) {
-            return stream_arrow(job, sql, bound, columns, false, stop, emit)
+            return stream_arrow(job, sql, bound, columns, false, low_memory, stop, emit)
         }
         return .Failed(if text.is_empty() { "ClickHouse HTTP error (status $status)" } else { text })
     }
@@ -343,7 +347,7 @@ pub fn run_query_job(
     job: QueryJob,
     stop: || -> Option<StopKind> from { stop },
     emit: |move JobEvent| -> () from { emit },
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let end: StreamEnd = run_query_stream(job, stop, emit)
     let (state, detail): (studio_ui.ResultState, str) = match end {
         .Complete | .UseJson => (.Complete, "")
@@ -374,7 +378,7 @@ priv fn run_query_stream(
     job: QueryJob,
     stop: || -> Option<StopKind> from { stop },
     emit: |move JobEvent| -> () from { emit },
-) -> StreamEnd needs { http.Client, std.sys.Fs } {
+) -> StreamEnd needs { http.Client, std.sys.Fs, std.sys.Clock } {
     if stop() is .Some(kind) {
         return .Stopped(kind)
     }
@@ -396,12 +400,29 @@ priv fn run_query_stream(
     if stop() is .Some(kind) {
         return .Stopped(kind)
     }
-    let end: StreamEnd = stream_arrow(job, prepared.compiled.sql, prepared.bound.view_of(), columns, true, stop, emit)
+    let end: StreamEnd = stream_arrow(job, prepared.compiled.sql, prepared.bound.view_of(), columns, true, false, stop, emit)
+    if end is .Failed(first) {
+        // A sort that ran out of memory can use the disk instead. Rows already shown are kept as they are.
+        if engine_ch.is_memory_error(first) && !first_rows_saved(job.path) && result_view.may_sort(job.compiled.sql, job.view) {
+            remove_quiet(job.path)
+            std.sys.Clock.sleep(MEMORY_RETRY_WAIT)
+            if stop() is .Some(kind) { return .Stopped(kind) }
+            let again: StreamEnd = stream_arrow(job, prepared.compiled.sql, prepared.bound.view_of(), columns, true, true, stop, emit)
+            return if again is .Failed(_) { .Failed(first.clone()) } else { again }
+        }
+    }
     if end is .UseJson {
         remove_quiet(job.path)
         return run_json(job, stop, emit)
     }
     end
+}
+
+priv fn first_rows_saved(path: str) -> bool needs { std.sys.Fs } {
+    let info: std.sys.Stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    info.len > 0u64
 }
 
 /// Scans a saved result for text, reporting matches as it goes.

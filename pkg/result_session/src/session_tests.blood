@@ -216,3 +216,25 @@ test "a long value is previewed in the page and read in windows on whole charact
         assert seen == long
     }
 }
+
+test "a sort that runs out of memory is fetched again with less memory, once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let s: Session = Session.new("/r", "page", 10_000_000u64)
+        let memory: str = "Code: 241. DB::Exception: (total) memory limit exceeded"
+        s.command(Command { kind: "start", id: 1u64, request: .Some(QueryRequest { sql: "SELECT a FROM t ORDER BY a" }) }, 0u64)
+        let _first: Vec<Event> = s.take_events()
+        s.finished(1u64, 500u32, memory, 1u64)
+        let again: Vec<Event> = s.take_events()
+        assert again.len() == 1u64 && again[0].kind == "fetch"
+        assert again[0].request is .Some(r) && r.low_memory
+        s.finished(1u64, 500u32, "Code: 1. DB::Exception: something else", 1u64)
+        assert of_kind(s.take_events(), "ended")[0].detail == memory
+
+        // Nothing to gain for a query that does not sort.
+        s.command(Command { kind: "start", id: 2u64, request: .Some(QueryRequest { sql: "SELECT a FROM t" }) }, 0u64)
+        let _second: Vec<Event> = s.take_events()
+        s.finished(2u64, 500u32, memory, 1u64)
+        assert of_kind(s.take_events(), "ended").len() == 1u64
+    }
+}

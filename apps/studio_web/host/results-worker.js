@@ -3,6 +3,8 @@
 importScripts("./results-cleanup.js");
 
 const YIELD_MS = 8;
+// ClickHouse needs a moment to give back the memory of the query that failed.
+const MEMORY_RETRY_WAIT_MS = 1000;
 const NO_STORAGE = 1;
 const NO_SPACE = 2;
 const enc = new TextEncoder();
@@ -104,7 +106,10 @@ async function runQuery(id, body) {
 
   // The query and its file start together, so opening the file costs no time.
   const opened = names.has(name) ? Promise.resolve(null) : createFile(name);
-  const replied = request("stream", body, control.signal);
+  const wait = JSON.parse(dec.decode(body)).low_memory ? MEMORY_RETRY_WAIT_MS : 0;
+  const replied = wait
+    ? new Promise((resolve) => { setTimeout(resolve, wait); }).then(() => request("stream", body, control.signal))
+    : request("stream", body, control.signal);
   replied.catch(() => {});
   try {
     const file = await opened;

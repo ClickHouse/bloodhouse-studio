@@ -172,7 +172,7 @@ pub service ConnectionRouter {
     /// Columns of a query without running it. `.None` when it cannot be described.
     fn describe(_pin: ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)]) -> Option<Vec<domain.ColumnMeta>> { .None }
     /// Request that streams a query as Arrow. `.None` when this engine cannot stream.
-    fn upstream(_pin: ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)], _query_id: str, _plain_settings: bool) -> Option<UpstreamQuery> fails { Error } { .None }
+    fn upstream(_pin: ConnectionPin, _compiled: domain.CompiledSql, _bound: [(str, str)], _query_id: str, _plain_settings: bool, _low_memory: bool) -> Option<UpstreamQuery> fails { Error } { .None }
 }
 
 /// Static single-engine adapter wrapping any `QueryEngine` layer as a fixed-epoch `ConnectionRouter`.

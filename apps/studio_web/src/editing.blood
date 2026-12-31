@@ -8,6 +8,7 @@ pub const EDIT_KIND_RESOURCE_SEARCH: u32 = 5u32
 pub const EDIT_KIND_RESULT_SEARCH: u32 = 6u32
 pub const VIEW_KIND_JSON: u32 = 7u32
 pub const EDIT_KIND_EXPRESSION: u32 = 8u32
+pub const EDIT_KIND_PAGE_INPUT: u32 = 9u32
 
 priv const SINGLE_LINE_MAX_BYTES: u64 = 64u64
 
@@ -213,6 +214,7 @@ priv fn collect_visible_edit_fields_from(
     let seen_res_search: bool = false
     let seen_result_search: bool = false
     let seen_expression: bool = false
+    let seen_page_input: bool = false
 
     for i in 0u64..live_len {
         if shown.id[i] != decl.id[i] {
@@ -326,6 +328,29 @@ priv fn collect_visible_edit_fields_from(
                             h: r.h
                             value: app.workspaces[wi].tabs[ti].result_search.clone()
                             key: "${ws_key}:tab:${tab_id}:result_search"
+                            name: ""
+                        })
+                    }
+                }
+            }
+            .FocusPageInput => {
+                if !expression_modal && !seen_page_input {
+                    if visible_rect(shown, vp_rect, i) is .Some(r) {
+                        seen_page_input = true
+                        let page_value: str = if app.focus == .PageInput {
+                            app.page_draft.clone()
+                        } else {
+                            "${app.workspaces[wi].tabs[ti].row_page + 1u64}"
+                        }
+                        fields.push(EditField {
+                            kind: EDIT_KIND_PAGE_INPUT
+                            index: 0u32
+                            x: r.x
+                            y: r.y
+                            w: r.w
+                            h: r.h
+                            value: page_value
+                            key: "${ws_key}:tab:${tab_id}:page"
                             name: ""
                         })
                     }
@@ -513,6 +538,13 @@ pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [
             sess.app.set_result_search(clean)
             1u32
         }
+    } else if kind == EDIT_KIND_PAGE_INPUT {
+        if index != 0u32 {
+            0u32
+        } else {
+            sess.app.set_page_draft(text)
+            1u32
+        }
     } else if kind == EDIT_KIND_EXPRESSION {
         if index != 0u32 || sess.app.expression_editor.is_none() {
             0u32
@@ -678,6 +710,16 @@ pub fn edit_focus_session(handle: u64, kind: u32, index: u32, caret: u32) -> u32
             sess.app.dismiss_completion()
             if sess.app.focus != .ResultSearch {
                 sess.app.focus = .ResultSearch
+                changed = true
+            }
+            1u32
+        }
+    } else if kind == EDIT_KIND_PAGE_INPUT {
+        if index != 0u32 {
+            0u32
+        } else {
+            if sess.app.focus != .PageInput {
+                sess.app.focus_page_input()
                 changed = true
             }
             1u32

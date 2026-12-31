@@ -34,7 +34,7 @@ pub fn query_worker(
     jobs: std.sync.Channel<QueryJob>,
     events: std.sync.Channel<JobEvent>,
     control: view std.sync.Shared<std.sync.Mutex<WorkerControl>>,
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     while true {
         let job: QueryJob = jobs.recv() catch {
             std.sync.ChannelClosed { .. } => return

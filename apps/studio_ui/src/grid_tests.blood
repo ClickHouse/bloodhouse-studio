@@ -109,3 +109,10 @@ test "wheel over a cell scrolls columns or rows, and the scrollbar thumb can be 
     sc.input(mut app, .Up { x: track.x + track.w + 200.0, y: y - 80.0 })
     assert app.grid_grab.is_none()
 }
+
+test "the row number column fits the last row of a large result" {
+    let app: StudioApp = grid_fixture(3u64, "x")
+    assert layout_of(app).row_num_w == 42.0
+    app.apply_result(domain.QueryResult { columns: [domain.ColumnMeta { name: "n", data_type: "Int64", nullable: false }], rows: [], row_count: 7_999_358u64 })
+    assert layout_of(app).row_num_w >= 7.0 * 7.1 + 12.0
+}

@@ -19,6 +19,7 @@ pub struct QueryRequest {
     pub view_columns: Vec<domain.ColumnMeta> = []
     pub saved_query_name: Option<str> = .None
     pub plain_settings: bool = false
+    pub low_memory: bool = false
 }
 
 /// Page to worker. `kind` says which fields matter.

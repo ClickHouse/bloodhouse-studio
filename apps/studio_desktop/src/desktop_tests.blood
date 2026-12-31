@@ -170,6 +170,7 @@ priv fn layout_draw(s: DesktopState, mut v: ui.View<DesktopMsg>) {
 
 priv fn layout_on(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg> {
     if msg is .Studio(studio_msg) { s.app.dispatch(studio_msg) }
+    if msg is .PageDraftChanged(text) { s.app.set_page_draft(text) }
     move cmds
 }
 
@@ -960,4 +961,36 @@ test "Native error toast renders with a dismiss control above the workspace" {
     }
     assert card.w > 300.0 && card.w < 380.0
     assert scene.rect_of(toast_card.child("error_toast_dismiss")).is_some()
+}
+
+test "A page number typed into the native pager jumps to that page" {
+    let state: DesktopState = test_state()
+    state.app.set_viewport(1280.0, 820.0)
+    state.app.connection_open = false
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in 0u64..500u64 { rows.push([domain.CellValue.Int64(i.to_i64())]) }
+    state.app.apply_result(domain.QueryResult { columns: [domain.ColumnMeta { name: "id", data_type: "Int64", nullable: false }], rows: move rows, row_count: 500u64 })
+
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let field: Option<ui.Id> = .None
+    for i in 0u64..scene.slab.v.decl.len() {
+        let id: ui.Id = scene.slab.v.decl.id[i].child("page_field")
+        if scene.rect_of(id).is_some() { field = .Some(id) }
+    }
+    let .Some(id) = field else {
+        assert false
+        return
+    }
+    let .Some(r) = scene.rect_of(id) else { return }
+    scene.input_with(mut state, .Down { x: r.x + 10.0, y: r.y + 10.0 }, layout_draw, layout_on)
+    scene.input_with(mut state, .Up { x: r.x + 10.0, y: r.y + 10.0 }, layout_draw, layout_on)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    scene.input_with(mut state, .Commit { text: "7" }, layout_draw, layout_on)
+    assert state.app.page_draft == "7"
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    scene.input_with(mut state, .Key { key: .Enter }, layout_draw, layout_on)
+    assert state.app.active_tab_view().row_page == 6u64
+    assert state.app.page_draft.is_empty()
 }

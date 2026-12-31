@@ -21,6 +21,8 @@ pub struct StreamBody {
     pub saved_query_version: Option<u64> = .None
     /// Set on a retry when the database refused our output settings, as it does for read-only users.
     pub plain_settings: bool = false
+    /// Set on a retry when a sort ran out of memory.
+    pub low_memory: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -245,7 +247,7 @@ priv fn open_stream(
     let (sql, final_bound): (domain.CompiledSql, Vec<(str, str)>) = plan_stream(pin, compiled, bound, body.view, body.view_columns.view_of())?
 
     let upstream: Option<engine.UpstreamQuery> = try {
-        engine.ConnectionRouter.upstream(pin, sql, final_bound.view_of(), query_id, body.plain_settings)?
+        engine.ConnectionRouter.upstream(pin, sql, final_bound.view_of(), query_id, body.plain_settings, body.low_memory)?
     } catch {
         e => fail map_engine_error(e)
     }

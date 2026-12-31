@@ -23,7 +23,7 @@ priv layer Streaming: engine.ConnectionRouter needs { engine.ConnectionRouter } 
             domain.ColumnMeta { name: "at", data_type: "DateTime", nullable: false },
         ])
     }
-    fn upstream(_pin: engine.ConnectionPin, compiled: domain.CompiledSql, _bound: [(str, str)], query_id: str, plain_settings: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
+    fn upstream(_pin: engine.ConnectionPin, compiled: domain.CompiledSql, _bound: [(str, str)], query_id: str, plain_settings: bool, _low_memory: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
         .Some(engine.UpstreamQuery {
             url: "http://db/?query_id=$query_id&plain=$plain_settings"
             sql: compiled.sql.clone()

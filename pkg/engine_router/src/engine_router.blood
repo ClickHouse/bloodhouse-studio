@@ -1433,10 +1433,10 @@ pub layer DynamicRouter(
         engine_ch.describe(cfg, compiled, bound)
     }
 
-    fn upstream(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
+    fn upstream(pin: engine.ConnectionPin, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool, low_memory: bool) -> Option<engine.UpstreamQuery> fails { engine.Error } {
         let .Some(cfg) = pinned_clickhouse(manager, pin) else {
             return .None
         }
-        .Some(engine_ch.upstream(cfg, compiled, bound, query_id, plain_settings))
+        .Some(engine_ch.upstream(cfg, compiled, bound, query_id, plain_settings, low_memory))
     }
 }

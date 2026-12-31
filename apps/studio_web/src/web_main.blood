@@ -314,12 +314,9 @@ pub fn cursor_code_session(handle: u64) -> u32 {
         match ui.engine.Decl.find(sess.surface.win.slab.v.decl, hovered) {
             .Some(ix) => {
                 let k: ui.engine.Kind = sess.surface.win.slab.v.decl.kind[ix.to_u64()]
-                if k is ui.engine.Kind.Button {
+                // Text boxes are page elements with their own cursor, so anything else here is clickable.
+                if k is ui.engine.Kind.Button | ui.engine.Kind.Row { align: _ } | ui.engine.Kind.Col { align: _ } {
                     1u32
-                } else if k is ui.engine.Kind.Row { align: _ } {
-                    2u32
-                } else if k is ui.engine.Kind.Col { align: _ } {
-                    2u32
                 } else {
                     0u32
                 }

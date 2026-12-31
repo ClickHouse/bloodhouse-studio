@@ -1,5 +1,16 @@
 namespace result_view
 
+/// Whether running a query may sort its rows, which is what usually runs out of memory.
+pub fn may_sort(sql: str, view: GridView) -> bool {
+    if !view.sort.is_empty() { return true }
+    let word: str = "ORDER BY"
+    let raw: Vec<u8> = std.bytes.of_str(sql)
+    for i in 0u64..raw.len() {
+        if i + word.len() <= raw.len() && std.bytes.eq_ignore_ascii_case(raw.view_of(), i, i + word.len(), word) { return true }
+    }
+    false
+}
+
 priv fn sorted_contains(sorted: Vec<str>, needle: str) -> bool {
     try {
         let _: u64 = sorted.binary_search(needle)?

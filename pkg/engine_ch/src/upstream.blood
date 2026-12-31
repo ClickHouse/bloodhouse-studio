@@ -26,15 +26,23 @@ pub fn describe(cfg: Config, compiled: domain.CompiledSql, bound: [(str, str)]) 
     if out.is_empty() { .None } else { .Some(move out) }
 }
 
+/// Settings for sorting more than fits in memory. ClickHouse ignores the byte limit while its ratio
+/// setting is on, and each thread holds its own rows until they are written to disk.
+pub const LOW_MEMORY_SORT: str = "&max_threads=2&max_bytes_ratio_before_external_sort=0&max_bytes_before_external_sort=100000000"
+
+/// Whether a failed query is worth running again with `LOW_MEMORY_SORT`.
+pub fn is_memory_error(text: str) -> bool { text.contains("Code: 241.") }
+
 /// Request that streams `compiled` as zstd-compressed Arrow. `plain_settings` leaves out settings that
 /// read-only users may not change.
-pub fn upstream(cfg: Config, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool) -> engine.UpstreamQuery {
+pub fn upstream(cfg: Config, compiled: domain.CompiledSql, bound: [(str, str)], query_id: str, plain_settings: bool, low_memory: bool) -> engine.UpstreamQuery {
     let url: str = build_query_url(cfg, "ArrowStream", bound)
     url.push("&query_id=")
     std.url.encode_component(mut url, query_id)
     if !plain_settings {
         url.push("&output_format_arrow_compression_method=zstd&output_format_arrow_string_as_string=0")
     }
+    if low_memory { url.push(LOW_MEMORY_SORT) }
     engine.UpstreamQuery {
         url
         sql: compiled.sql.clone()

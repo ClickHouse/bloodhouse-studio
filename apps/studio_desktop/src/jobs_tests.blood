@@ -58,7 +58,7 @@ priv fn queue_query(mut s: DesktopState, sql: str) {
 }
 
 /// Runs queued work on this thread and returns its events without applying them.
-priv fn run_outbox(mut s: DesktopState, stop: Option<StopKind>) -> Vec<JobEvent> needs { http.Client, std.sys.Fs } {
+priv fn run_outbox(mut s: DesktopState, stop: Option<StopKind>) -> Vec<JobEvent> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let events: Vec<JobEvent> = []
     for req in move std.mem.replace(mut s.session.outbox, []) {
         match move req {
@@ -353,6 +353,36 @@ test "a query that cannot run shows ClickHouse's own message" {
             let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
             assert tab_of(s).is_error
             assert tab_of(s).status_text == "Code: 60. DB::Exception: Unknown table"
+        }
+    }
+}
+
+test "a sort that runs out of memory runs again using the disk" {
+    let memory: str = "Code: 241. DB::Exception: (total) memory limit exceeded"
+    for works in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+                .with_route(http.StubRoute.text(.Post, .Target { target: DESCRIBE_TARGET }, 200u16, DESCRIBE_BODY))
+                .with_route(http.StubRoute.text(.Post, .Target { target: STREAM_TARGET }, 500u16, memory))
+            let again: str = "$STREAM_TARGET${engine_ch.LOW_MEMORY_SORT}"
+            cfg = if works {
+                cfg.with_route(http.StubRoute.ok(.Post, .Target { target: again }, 200u16, http.ClientHeaders.new(), arrow_rows(1u64)?))
+            } else {
+                cfg.with_route(http.StubRoute.text(.Post, .Target { target: again }, 500u16, "Code: 115. DB::Exception: Unknown setting"))
+            }
+            cfg = cfg.with_route(http.StubRoute.text(.Post, .Target { target: "$PLAIN_STREAM_TARGET${engine_ch.LOW_MEMORY_SORT}" }, 500u16, "Code: 115. DB::Exception: Unknown setting"))
+            provide { http.Client.Stub(move cfg) } {
+                std.sys.Fs.make_dir_all("/run")?
+                let s: DesktopState = test_state()
+                queue_query(mut s, "SELECT id, note FROM t order by id")
+                let _c: bool = apply_events(mut s, run_outbox(mut s, .None))
+                if works {
+                    assert tab_of(s).pageable_rows() == 100u64 && !tab_of(s).is_error
+                } else {
+                    // The first error says what went wrong. The second one is about our own settings.
+                    assert tab_of(s).is_error && tab_of(s).status_text.contains("memory limit exceeded")
+                }
+            }
         }
     }
 }

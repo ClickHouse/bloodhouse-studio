@@ -14,6 +14,8 @@ priv struct Stream {
     cursor: result_store.BatchCursor
     received: u64 = 0u64
     described: bool = false
+    /// Why the first try ran out of memory, shown if the second one fails too.
+    memory_error: str = ""
     reported_ms: u64 = 0u64
     reported_rows: u64 = 0u64
 }
@@ -308,6 +310,21 @@ priv struct ServerError {
     message: str
 }
 
+/// Runs a sort again with less memory when it ran out before any row arrived.
+priv fn Session.retry_sort(mut s: Session, i: u64, text: str) -> bool {
+    let req: QueryRequest = s.streams[i].request.clone()
+    let sorts: bool = result_view.may_sort(req.sql, req.view) || req.saved_query_name.is_some()
+    if req.low_memory || !sorts || s.streams[i].cursor.rows > 0u64 || !text.contains("Code: 241.") {
+        return false
+    }
+    s.streams[i].memory_error = text.trim().clone()
+    s.streams[i].request.low_memory = true
+    s.streams[i].framer = result_store.ArrowFramer.new()
+    s.streams[i].received = 0u64
+    s.out.push(Event { kind: "fetch", id: s.streams[i].id, request: .Some(s.streams[i].request.clone()) })
+    true
+}
+
 /// Ends a stream. `status` is the HTTP status, or 0 when the connection failed, and `text` is the body of
 /// an error reply.
 pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms: u64) {
@@ -324,6 +341,7 @@ pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms:
             s.end(id, "complete", "")
         } else {
             let why: str = s.streams[i].framer.trailing_text() ?? "The database ended the result early."
+            if s.retry_sort(i, why) { return }
             s.end(id, "failed", why)
         }
         return
@@ -345,6 +363,11 @@ pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms:
         // Read-only users may not change settings. The server's defaults still work.
         s.streams[i].request.plain_settings = true
         s.out.push(Event { kind: "fetch", id, request: .Some(s.streams[i].request.clone()) })
+        return
+    }
+    if s.retry_sort(i, text) { return }
+    if !s.streams[i].memory_error.is_empty() {
+        s.end(id, "failed", s.streams[i].memory_error.clone())
         return
     }
     // ClickHouse also answers 401 when it rejects its own user, which a Studio token cannot fix.

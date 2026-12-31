@@ -37,6 +37,7 @@ pub enum FocusTarget {
     Connection
     ResourceSearch
     ResultSearch
+    PageInput
 }
 
 @derive(Copy, Eq)
@@ -66,6 +67,7 @@ pub enum NativeSlot {
     ParamValue(u64)
     SqlEditor { height: f32, code_pt: f32 }
     ResultSearch { width: f32 }
+    PageInput { width: f32 }
     JsonView
     ExpressionInput
 }
@@ -136,6 +138,8 @@ pub enum Msg {
     ReleaseGridBar
     PrevPage
     NextPage
+    FocusPageInput
+    GoToPage
     InspectCell(u64, u64)
     SortColumn(u64)
     OpenCellMenu(u64, u64, i32, i32)
@@ -322,6 +326,8 @@ pub struct StudioApp {
     pub explorer_tab: ExplorerTab
     pub mobile_tab: MobileTab
     pub focus: FocusTarget
+    /// Page number being typed into the results pager, 1-based.
+    pub page_draft: str = ""
     pub workspaces: Vec<ConnectionWorkspace>
     pub active_ws: u64
     pub services: Vec<ServiceInfo>
@@ -599,6 +605,7 @@ pub fn StudioApp.focus_state_code(app: StudioApp) -> u32 {
         .Connection => 4u32
         .ResourceSearch => 5u32
         .ResultSearch => 6u32
+        .PageInput => 7u32
     }
 }
 
@@ -1129,6 +1136,7 @@ priv fn copy_context(mut app: StudioApp) {
             }
         }
         .Connection => (),
+        .PageInput => (),
         .ResourceSearch => {
             if !ws.resource_search.is_empty() {
                 queue_copy(mut app, ws.resource_search, "resource filter")
@@ -1548,6 +1556,10 @@ pub fn StudioApp.insert_text(mut app: StudioApp, text: str) {
                 }
             }
         }
+        .PageInput => {
+            let cur_draft: str = app.page_draft.clone()
+            app.set_page_draft("${cur_draft}${text}")
+        }
         .None => ()
     }
 }
@@ -1779,6 +1791,14 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
                 app.set_result_search(cur[0u64..prev].clone())
             } else if key_code == KEY_ENTER {
                 app.focus = .None
+            }
+        }
+        .PageInput => {
+            let cur_draft: str = app.page_draft.clone()
+            if key_code == KEY_BACKSPACE && !cur_draft.is_empty() {
+                app.page_draft = cur_draft[0u64..cur_draft.len() - 1u64].clone()
+            } else if key_code == KEY_ENTER {
+                go_to_page(mut app)
             }
         }
         .None => ()
@@ -2070,6 +2090,66 @@ pub fn StudioApp.set_result_search(mut app: StudioApp, filter: str) {
         app.pending_actions.push(PendingAction { kind: "search_result" })
     }
     app.refresh_json_view()
+}
+
+pub fn StudioApp.focus_page_input(mut app: StudioApp) {
+    app.dismiss_completion()
+    if app.focus != .PageInput {
+        app.focus = .PageInput
+        app.page_draft = ""
+    }
+}
+
+pub fn StudioApp.set_page_draft(mut app: StudioApp, text: str) {
+    if text.len() > 9u64 {
+        return
+    }
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return
+        }
+    }
+    app.focus = .PageInput
+    app.page_draft = text.clone()
+}
+
+priv fn tab_last_page(tab: QueryTab) -> u64 {
+    let rows: u64 = if tab.paged.is_some() {
+        tab.pageable_rows()
+    } else {
+        match tab.result {
+            .Some(r) => if tab.result_search.trim().is_empty() { r.rows.len() } else { matching_row_indices(r, tab.result_search).len() }
+            .None => 0u64
+        }
+    }
+    let pages: u64 = if rows == 0u64 { 1u64 } else { (rows + GRID_PAGE_SIZE - 1u64) / GRID_PAGE_SIZE }
+    // While rows still stream in, the page after the last loaded one is reachable too.
+    if tab.expects_more_rows() { pages } else { pages - 1u64 }
+}
+
+priv fn go_to_page(mut app: StudioApp) {
+    let draft: str = app.page_draft.clone()
+    app.page_draft = ""
+    app.focus = .None
+    if draft.is_empty() {
+        return
+    }
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
+    let released: bool = match tab.paged {
+        .Some(p) => p.state == .Released
+        .None => false
+    }
+    if released || tab.result_tab != .Table {
+        return
+    }
+    let typed: u64 = std.num.parse_u64(draft) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return
+    }
+    let target: u64 = if typed == 0u64 { 0u64 } else { std.num.min(typed - 1u64, tab_last_page(tab)) }
+    app.workspaces[wi].tabs[ti].row_page = target
 }
 
 // Materialize the filtered rows only while JSON is visible, never per GPU frame.
@@ -3358,14 +3438,9 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
             font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.0, explicit_face: true },
         })
         btn_pager: v.style(ui.Style {
-            bg: .Some(bg_elevated),
+            bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 0.0)),
             hover_bg: .Some(bg_hover),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 4.0,
-            color: .Some(text_primary),
-            pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.5, explicit_face: true },
+            radius: 5.0,
         })
         nav_active: v.style(ui.Style {
             bg: .Some(ch_tint),
@@ -4124,29 +4199,19 @@ priv fn draw_view_bar<M, H: NativeHost<M>>(
     avail_w: f32,
     host: H,
 ) {
-    let row_max_w: f32 = if avail_w - 28.0 > 140.0 { avail_w - 28.0 } else { 140.0 }
+    // Leaves room for "Clear view", which shares the first line.
+    let row_max_w: f32 = std.num.max(avail_w - 128.0, 140.0)
     let specs: Vec<ViewChipKind> = view_chip_specs(tab)
     let rows: Vec<u64> = layout_view_chip_rows(specs.view_of(), tab, cols, mobile, compact, row_max_w)
     let row_count: u64 = if rows.is_empty() { 0u64 } else { rows[rows.len() - 1u64] + 1u64 }
-    let max_visible_rows: u64 = if mobile { 2u64 } else { 3u64 }
-    let visible_rows: u64 = if row_count > max_visible_rows { max_visible_rows } else { row_count }
-    let scroll_h: f32 = if visible_rows == 0u64 {
-        0.0
-    } else {
-        visible_rows.to_f32() * 26.0 + (visible_rows - 1u64).to_f32() * 4.0 + 6.0
-    }
+    let shown: u64 = std.num.min(row_count, if mobile { 2u64 } else { 3u64 })
+    let bar_h: f32 = shown.to_f32() * 32.0 + 4.0
 
-    v.col("view_bar", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st.results_bar }) { mut v =>
-        v.row("view_bar_head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_bar }) { mut v =>
-            v.row("view_head_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("view_lbl", "VIEW", st.section_lbl)
-            }
-            v.button_box("view_clear", "Clear view", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.ClearView))
-        }
-        v.scroll("view_chips_scroll", ui.Box { w: .Fill, h: .Fixed { pt: scroll_h }, gap: 0.0, style: st.results_bar }) { mut v =>
-            v.col("view_chips", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+    v.row("view_bar", ui.Box { w: .Fill, h: .Fixed { pt: bar_h }, gap: 8.0, align: .Start, style: st.results_bar }) { mut v =>
+        v.scroll("view_chips_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.col("view_chips", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 4.0 } }) { mut v =>
                 for ri in 0u64..row_count {
-                    v.row("view_chip_row_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    v.row("view_chip_row_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center }) { mut v =>
                         for ci in 0u64..specs.len() {
                             if rows[ci] == ri {
                                 let kind: ViewChipKind = specs[ci]
@@ -4162,6 +4227,24 @@ priv fn draw_view_bar<M, H: NativeHost<M>>(
                     }
                 }
             }
+        }
+        v.row("view_end", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+            v.button_box("view_clear", "Clear view", .Hug, .Hug, st.btn_ghost, host.wrap_msg(Msg.ClearView))
+        }
+    }
+}
+
+/// A square button with a drawn arrow, faded when there is no page that way.
+priv fn draw_page_button<M, H: NativeHost<M>>(key: str, forward: bool, enabled: bool, move msg: Msg, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let ink: ui.Color = ui.Color.srgb(224u8, 224u8, 216u8, if enabled { 1.0 } else { 0.28 })
+    let line: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
+    v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: if enabled { st.btn_pager } else { ui.StyleId.none() } }) { mut v =>
+        if enabled { v.on_click(host.wrap_msg(move msg)) }
+        v.canvas_static("arrow", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+            let back: f32 = if forward { 4.3 } else { 7.7 }
+            let tip: f32 = if forward { 7.9 } else { 4.1 }
+            c.line(pt(back, 2.4), pt(tip, 6.0), line)
+            c.line(pt(tip, 6.0), pt(back, 9.6), line)
         }
     }
 }
@@ -4565,10 +4648,22 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         v.text("ftr_counts", count_txt, st.dim)
 
         if tab.result_tab == .Table && !released && (total_pages > 1u64 || tab.expects_more_rows()) {
-            v.row("row_pager", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                v.button_box("btn_rprev", "◀", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.PrevPage))
-                v.text("row_pg_lbl", if paged { "${group_digits(cur_page + 1u64)} / ${group_digits(std.num.max(total_pages, cur_page + 1u64))}${if tab.expects_more_rows() { "+" } else { "" }}" } else { "${cur_page + 1u64} / ${total_pages}" }, st.mono_dim)
-                v.button_box("btn_rnext", "▶", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.NextPage))
+            let pg_focused: bool = s.focus == .PageInput
+            let pg_st: ui.StyleId = if pg_focused { st.search_box_focused } else { st.search_box }
+            let pg_txt: str = if pg_focused { "${s.page_draft}▎" } else { "${cur_page + 1u64}" }
+            let pg_total: str = if paged { "${group_digits(std.num.max(total_pages, cur_page + 1u64))}${if tab.expects_more_rows() { "+" } else { "" }}" } else { "${total_pages}" }
+            v.row("row_pager", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_page_button("btn_rprev", false, cur_page > 0u64, Msg.PrevPage, st, mut v, host)
+                if use_slots {
+                    host.draw_slot(.PageInput { width: 72.0 }, mut v)
+                } else {
+                    v.row("row_pg_input", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: pg_st }) { mut v =>
+                        v.on_click(host.wrap_msg(Msg.FocusPageInput))
+                        v.text("row_pg_val", pg_txt, st.mono_dim)
+                    }
+                }
+                v.text("row_pg_lbl", "of $pg_total", st.dim)
+                draw_page_button("btn_rnext", true, cur_page + 1u64 < total_pages || tab.expects_more_rows(), Msg.NextPage, st, mut v, host)
             }
         }
 
@@ -5825,6 +5920,8 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                     }
                 }
             }
+            .FocusPageInput => s.focus_page_input()
+            .GoToPage => go_to_page(mut s)
             .InspectCell(row, col) => {
                 // Only hosts that keep rows on disk have longer values than the grid shows.
                 if s.tracks_runs {

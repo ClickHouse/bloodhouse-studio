@@ -463,6 +463,7 @@ test "auth capability token exchange and static studio serving" {
                         assert js_resp.status == 200u16
                         assert resp_text(js_resp)?.contains("blood-studio")
                         assert js_resp.header("X-Frame-Options") == .Some("DENY")
+                        assert js_resp.header("Cache-Control") == .Some("no-cache")
                     }
                 }
             }

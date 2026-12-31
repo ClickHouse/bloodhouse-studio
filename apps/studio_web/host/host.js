@@ -1824,7 +1824,7 @@ async function boot() {
       document.body.append(box);
       return edit;
     }
-    const labels = {1:"SQL editor", 2:"Query name", 3:`Parameter ${field.name || index + 1}`, 5:"Search resources", 6:"Search results", 8:"Filter expression"};
+    const labels = {1:"SQL editor", 2:"Query name", 3:`Parameter ${field.name || index + 1}`, 5:"Search resources", 6:"Search results", 8:"Filter expression", 9:"Page number"};
     control.setAttribute("aria-label", labels[kind]);
     control.spellcheck = false;
     control.autocomplete = "off";
@@ -1859,6 +1859,17 @@ async function boot() {
     } else if (kind === 8) {
       control.type = "text";
       control.placeholder = "toDate({{col}}) >= today() - 7";
+    } else if (kind === 9) {
+      control.inputMode = "numeric";
+      control.style.textAlign = "center";
+      control.addEventListener("keydown", (e) => {
+        if (e.isComposing || (e.key !== "Enter" && e.key !== "Escape")) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          dispatchKeyCode(KEY_ENTER, 0);
+        }
+        control.blur();
+      });
     }
     const caret = () => enc.encode(control.value.slice(0,
       control.selectionDirection === "backward" ? control.selectionStart : control.selectionEnd)).length;

@@ -15,6 +15,7 @@ pub enum DesktopMsg {
     ParamValueChanged(u64, str)
     ResourceSearchChanged(str)
     ResultSearchChanged(str)
+    PageDraftChanged(str)
     ExpressionChanged(str)
     CompletionInvoke
     CompletionSelect(u64)
@@ -139,6 +140,9 @@ priv struct DesktopHost {
     tab_title: str
     params: Vec<studio_ui.ParamDraft>
     result_search: str
+    page_draft: str
+    /// Page on screen, counted from 1.
+    page: u64
     expression_draft: str
     modal_open: bool
     sql_editor: CodeEditor
@@ -263,6 +267,19 @@ impl studio_ui.NativeHost<DesktopMsg> for DesktopHost {
                     ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: 26.0 }, style: st },
                     { move next => DesktopMsg.ResultSearchChanged(next) },
                 )
+            }
+            .PageInput { width } => {
+                let st: ui.StyleId = inline_field_style(mut v, true)
+                // The current page is the placeholder, so typing starts from an empty box.
+                v.field(
+                    "page_field",
+                    "${h.page}",
+                    h.page_draft,
+                    ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: 26.0 }, style: st },
+                    { move next => DesktopMsg.PageDraftChanged(next) },
+                )
+                v.on_key(.Enter, ui.Mods {}, DesktopMsg.Studio(studio_ui.Msg.GoToPage))
+                v.on_key(.Escape, ui.Mods {}, DesktopMsg.PageDraftChanged(""))
             }
             .ExpressionInput => {
                 let st: ui.StyleId = inline_field_style(mut v, true)
@@ -643,6 +660,8 @@ fn draw(_id: WinId, s: DesktopState, mut v: ui.View<DesktopMsg>) {
         tab_title: s.app.workspaces[wi].tabs[ti].title.clone()
         params: s.app.workspaces[wi].tabs[ti].params.clone()
         result_search: s.app.workspaces[wi].tabs[ti].result_search.clone()
+        page_draft: s.app.page_draft.clone()
+        page: s.app.workspaces[wi].tabs[ti].row_page + 1u64
         expression_draft
         modal_open: s.app.expression_editor.is_some()
         sql_editor: s.sql_editor.clone()
@@ -789,6 +808,7 @@ fn update(
         DesktopMsg.ParamValueChanged(idx, text) => s.app.set_param_value_at(idx, text)
         DesktopMsg.ResourceSearchChanged(text) => s.app.set_resource_search(text)
         DesktopMsg.ResultSearchChanged(text) => s.app.set_result_search(text)
+        DesktopMsg.PageDraftChanged(text) => s.app.set_page_draft(text)
         DesktopMsg.ExpressionChanged(text) => s.app.set_expression_draft(text)
         DesktopMsg.CompletionInvoke => {
             let _ok: bool = s.app.invoke_completion()

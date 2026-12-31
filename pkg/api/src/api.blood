@@ -1866,6 +1866,12 @@ priv fn plane_cors(req: http.Request, security: SecurityConfig) -> http.CorsConf
     }
 }
 
+/// Browsers ask each time whether a file changed. Otherwise parts of Studio could come from different
+/// versions after an update.
+priv fn serve_studio_file(dir: str, path: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    apply_studio_security_headers(http.serve_file(std.path.OsPath.from_str(dir), path, req)).with_header("Cache-Control", "no-cache")
+}
+
 /// HTTP Gateway layer serving Control Plane (`/api/v1/...`), Data Plane (`/q/{engine}/{name}`),
 /// `/healthz`, fail-closed split-plane CORS, and optional static Blood Studio assets (`studio_dir`).
 pub layer Gateway(
@@ -1968,7 +1974,7 @@ pub layer Gateway(
             ROUTE_EXEC_VER_GET | ROUTE_EXEC_VER_POST => handle_execute_proxy(cache, req, true)
             ROUTE_STATIC_ROOT => {
                 if studio_dir is .Some(dir) {
-                    apply_studio_security_headers(http.serve_file(std.path.OsPath.from_str(dir), "/", req))
+                    serve_studio_file(dir, "/", req)
                 } else {
                     http.Response.json(404u16, ErrorBody { code: "not_found", message: "route not found" })
                 }
@@ -1976,7 +1982,7 @@ pub layer Gateway(
             ROUTE_STATIC_ASSET => {
                 if studio_dir is .Some(dir) {
                     let rel: str = req.param(0) ?? ""
-                    apply_studio_security_headers(http.serve_file(std.path.OsPath.from_str(dir), rel, req))
+                    serve_studio_file(dir, rel, req)
                 } else {
                     http.Response.json(404u16, ErrorBody { code: "not_found", message: "route not found" })
                 }
