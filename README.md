@@ -16,6 +16,18 @@ for architecture decisions and current project status.
 — native SQL for macOS, direct PostgreSQL and ClickHouse connections, expression filters,
 and ClickHouse-yellow neon.
 
+## Install Studio Desktop (macOS and Linux)
+
+On an Apple Silicon Mac (macOS 15+, Xcode Command Line Tools) or Linux (x86-64 or arm64):
+
+```bash
+curl -fsSL https://clickhouse.github.io/bloodhouse-studio/install.sh | sh
+```
+
+This builds the app from source. Run it again to update. macOS installs to `~/Applications`.
+Linux installs to `~/.local/bin`, and uses `sudo` to install missing `apt` packages and
+`wgpu-native` into `/usr/local`; OpenSSL is linked statically.
+
 ## Build from source
 
 The repository is a Blood workspace pinned to toolchain `0.0.23`. All build commands below

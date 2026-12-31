@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodhouse Studio — a native SQL workbench for macOS and Linux</title>
+<meta name="description" content="A native SQL workbench for PostgreSQL and ClickHouse, on macOS and Linux.">
+<meta property="og:title" content="Bloodhouse Studio">
+<meta property="og:description" content="A native SQL workbench for PostgreSQL and ClickHouse.">
+<meta property="og:image" content="https://clickhouse.github.io/bloodhouse-studio/screenshot.png">
+<style>
+  :root { --bg: #111110; --panel: #1b1b19; --line: #30302c; --text: #ececea; --muted: #a3a39c; --accent: #faff69; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  a { color: var(--accent); }
+  p, li { color: var(--muted); }
+  code, pre { font-family: ui-monospace, Menlo, monospace; }
+  code { font-size: .9em; color: var(--text); }
+  nav { display: flex; justify-content: space-between; padding-top: 20px; font-weight: 600; }
+  nav a { text-decoration: none; }
+  header { text-align: center; padding: 72px 0 48px; }
+  h1 { font-size: clamp(2.2rem, 6vw, 3.6rem); line-height: 1.1; letter-spacing: -.02em; margin: 0 0 16px; text-wrap: balance; }
+  h1 span { color: var(--accent); }
+  h1 .bloody { position: relative; display: inline-block; }
+  .drop { position: absolute; left: .215em; top: .9em; width: .15em; height: .21em; fill: var(--accent); pointer-events: none; transform-origin: top; animation: fall 3.5s infinite; }
+  @keyframes fall {
+    0%, 10% { transform: scale(.6, 0); opacity: 1; }
+    45% { transform: scale(1); }
+    60% { transform: translateY(.04em) scale(.85, 1.5); animation-timing-function: cubic-bezier(.5, 0, 1, .6); }
+    85% { transform: translateY(.7em) scale(1); opacity: 1; }
+    92%, 100% { transform: translateY(.8em) scale(1); opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { .drop { display: none; } }
+  header p { font-size: 1.15rem; max-width: 620px; margin: 0 auto 32px; }
+  h2 { font-size: 1.5rem; margin: 0 0 16px; }
+  h3 { font-size: 1.05rem; margin: 0 0 8px; }
+  pre { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin: 0; overflow-x: auto; font-size: .9rem; }
+  .install { display: flex; max-width: 720px; margin: 0 auto; text-align: left; }
+  .install pre { flex: 1; min-width: 0; border-radius: 8px 0 0 8px; }
+  button { background: var(--accent); color: #111; border: 0; border-radius: 0 8px 8px 0; padding: 0 20px; font: 600 .95rem system-ui, sans-serif; cursor: pointer; }
+  header small { display: block; margin-top: 12px; color: var(--muted); }
+  .shot { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 0 80px rgba(250, 255, 105, .12); }
+  section { padding-top: 72px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .card { min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .card p, .card ul { margin: 0 0 8px; }
+  .card ul { padding-left: 20px; }
+  footer { border-top: 1px solid var(--line); margin-top: 72px; padding: 24px 0 40px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <span>Bloodhouse Studio</span>
+    <a href="https://github.com/ClickHouse/bloodhouse-studio">GitHub</a>
+  </nav>
+
+  <header>
+    <h1>A <span class="bloody">Bloody<svg class="drop" viewBox="0 0 10 14" aria-hidden="true"><path d="M5 0C6 4 10 6 10 9a5 5 0 0 1-10 0C0 6 4 4 5 0Z"/></svg></span> Console for <span>ClickHouse</span> and PostgreSQL, natively</h1>
+    <p>A desktop workbench that connects straight to your database. Written in
+       <a href="https://blood-lang.org/">Blood</a> and drawn on the GPU.</p>
+    <div class="install">
+      <pre><code id="cmd">curl -fsSL https://clickhouse.github.io/bloodhouse-studio/install.sh | sh</code></pre>
+      <button type="button" id="copy">Copy</button>
+    </div>
+    <small>macOS and Linux · builds from source on your machine · <a href="install.sh">read the script</a></small>
+  </header>
+
+  <img class="shot" src="screenshot.png" width="1279" height="792"
+       alt="Bloodhouse Studio showing a ClickHouse query over an orders table and its 35 result rows">
+
+  <section>
+    <h2>What you get</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Direct connections</h3>
+        <p>PostgreSQL and ClickHouse, with no server in between.</p>
+      </div>
+      <div class="card">
+        <h3>Large results</h3>
+        <p>Results are stored on disk and paged, so you can jump to any page, sort and search them.</p>
+      </div>
+      <div class="card">
+        <h3>Explore and filter</h3>
+        <p>Browse databases in a tree. Right-click a cell to filter by it. View results as a table or JSON.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Requirements</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>macOS</h3>
+        <ul>
+          <li>Apple Silicon, macOS 15 or newer</li>
+          <li>Xcode Command Line Tools (<code>xcode-select --install</code>)</li>
+        </ul>
+        <p>Installs to <code>~/Applications</code>. No <code>sudo</code> needed.</p>
+      </div>
+      <div class="card">
+        <h3>Linux</h3>
+        <ul>
+          <li>x86-64 or arm64, with a Vulkan driver and Wayland or X11</li>
+          <li>Tested on Ubuntu 24.04 (arm64, x86-64) and 26.04 (arm64)</li>
+        </ul>
+        <p>Uses <code>sudo</code> for missing <code>apt</code> packages and <code>wgpu-native</code>.
+           On other distributions it lists what to install. Installs to <code>~/.local/bin</code>.</p>
+      </div>
+    </div>
+    <p>The script also installs the Blood toolchain into <code>~/.blood</code>. The first build takes
+       several minutes. Run the command again to update.</p>
+  </section>
+
+  <section>
+    <h2>Build it yourself</h2>
+    <p>On macOS, with the <a href="https://blood-lang.org/">Blood toolchain</a> installed:</p>
+    <pre><code>git clone https://github.com/ClickHouse/bloodhouse-studio.git
+cd bloodhouse-studio
+blood pkg fetch
+scripts/build-studio-desktop-portable.sh
+./apps/studio_desktop/bloodhouse-studio</code></pre>
+    <p>For Linux builds and signed macOS builds, see the
+       <a href="https://github.com/ClickHouse/bloodhouse-studio#build-from-source">README</a>.</p>
+  </section>
+
+  <section>
+    <h2>Uninstall</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>macOS</h3>
+        <pre><code>rm -rf ~/Applications/"Bloodhouse Studio.app" \
+  ~/.cache/bloodhouse-studio</code></pre>
+      </div>
+      <div class="card">
+        <h3>Linux</h3>
+        <pre><code>rm -rf ~/.local/bin/bloodhouse-studio \
+  ~/.local/share/applications/bloodhouse-studio.desktop \
+  ~/.local/share/bloodhouse-studio/OpenSSL-LICENSE.txt \
+  ~/.cache/bloodhouse-studio</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <footer><a href="https://github.com/ClickHouse/bloodhouse-studio">Source on GitHub</a></footer>
+</div>
+<script>
+  document.getElementById("copy").addEventListener("click", async (event) => {
+    await navigator.clipboard.writeText(document.getElementById("cmd").textContent);
+    event.target.textContent = "Copied";
+    setTimeout(() => { event.target.textContent = "Copy"; }, 1500);
+  });
+</script>
+</body>
+</html>
