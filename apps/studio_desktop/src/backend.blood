@@ -527,8 +527,20 @@ priv fn apply_direct_result(
     mut sess: DesktopSession,
     move raw_res: domain.QueryResult,
 ) needs { std.sys.Fs } {
+    let wi: u64 = app.active_ws
+    let ti: u64 = app.workspaces[wi].active_tab_idx
+    apply_direct_result_at(mut app, mut sess, wi, ti, move raw_res)
+}
+
+priv fn apply_direct_result_at(
+    mut app: studio_ui.StudioApp,
+    mut sess: DesktopSession,
+    wi: u64,
+    ti: u64,
+    move raw_res: domain.QueryResult,
+) needs { std.sys.Fs } {
     if !has_large_cell(raw_res) {
-        app.apply_result(move raw_res)
+        app.apply_result_at(wi, ti, move raw_res)
         return
     }
     let id: u64 = sess.library.begin()
@@ -544,8 +556,8 @@ priv fn apply_direct_result(
     match move spilled {
         .Ok(out) => {
             let _set: bool = sess.library.set_data(id, .Spill(writer.finish()))
-            app.apply_result(move out)
-            app.own_result(id)
+            app.apply_result_at(wi, ti, move out)
+            app.own_result_at(wi, ti, id)
         }
         .Err(err) => {
             writer.abort()
@@ -610,13 +622,25 @@ priv fn start_job(
     id
 }
 
+priv fn report_run_error(mut app: studio_ui.StudioApp, act: studio_ui.PendingAction, msg: str) {
+    if act.batch_id != 0u64 {
+        let _ = app.finish_batch(act.batch_id, false, msg)
+        app.error_toast = .Some(msg.clone())
+    } else {
+        app.set_error(msg)
+    }
+}
+
 priv fn run_adhoc_sql(
     mut app: studio_ui.StudioApp,
     act: studio_ui.PendingAction,
     mut sess: DesktopSession,
 ) needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if act.batch_id != 0u64 && !app.batch_exists(act.batch_id) {
+        return
+    }
     if !sess.connected {
-        app.set_error("Connect to a PostgreSQL or ClickHouse database first.")
+        report_run_error(mut app, act, "Connect to a PostgreSQL or ClickHouse database first.")
         app.open_connection()
         return
     }
@@ -624,20 +648,20 @@ priv fn run_adhoc_sql(
         engine.ConnectionRouter.acquire_pin()?
     } catch {
         err => {
-            app.set_error(format_conn_error(err))
+            report_run_error(mut app, act, format_conn_error(err))
             return
         }
     }
     defer engine.ConnectionRouter.release_pin(move pin)
 
     if act.expected_epoch > 0u64 && pin.scope.epoch != act.expected_epoch {
-        app.set_error("Active connection changed. Refresh or re-select your Service.")
+        report_run_error(mut app, act, "Active connection changed. Refresh or re-select your Service.")
         return
     }
 
     let clean_sql: str = trim_trailing_semicolons(act.sql)
     if clean_sql.is_empty() {
-        app.set_error("Enter SQL before running")
+        report_run_error(mut app, act, "Enter SQL before running")
         return
     }
 
@@ -655,7 +679,7 @@ priv fn run_adhoc_sql(
         build_param_map(act.param_pairs)?
     } catch {
         err => {
-            app.set_error("CSPRNG error initializing parameters: $err")
+            report_run_error(mut app, act, "CSPRNG error initializing parameters: $err")
             return
         }
     }
@@ -665,7 +689,7 @@ priv fn run_adhoc_sql(
         (c, b)
     } catch {
         err => {
-            app.set_error("SQL validation failed: $err")
+            report_run_error(mut app, act, "SQL validation failed: $err")
             return
         }
     }
@@ -673,21 +697,49 @@ priv fn run_adhoc_sql(
     let t0: u64 = std.sys.Clock.now()
     if pin.scope.engine == .ClickHouse && sess.active_ch is .Some(ch_cfg) {
         let cfg: engine_ch.Config = ch_cfg.clone()
-        start_query(mut app, mut sess, cfg, compiled, move bound, act, is_ddl_sql(clean_sql))
+        if act.batch_id != 0u64 {
+            let batch_id: u64 = act.batch_id
+            let hidden: bool = act.hidden
+            let page: u64 = act.target_page
+            let id: u64 = start_job(mut sess, cfg, compiled, move bound, act, is_ddl_sql(clean_sql))
+            if hidden {
+                let _registered: bool = app.batch_started(batch_id, id)
+            } else {
+                let _started: bool = app.begin_batch_final(batch_id, id, app.clock_ms, page)
+            }
+        } else {
+            start_query(mut app, mut sess, cfg, compiled, move bound, act, is_ddl_sql(clean_sql))
+        }
         return
     }
 
     try {
         let raw_result: domain.QueryResult = engine.ConnectionRouter.execute_view(pin, compiled, bound.view_of(), act.view_columns.view_of(), act.view)?
-        let t1: u64 = std.sys.Clock.now()
-        app.set_exec_ms(elapsed_ms(t0, t1))
-        apply_direct_result(mut app, mut sess, move raw_result)
-        if is_ddl_sql(clean_sql) {
-            let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
-            let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+        if act.batch_id != 0u64 {
+            let batch_id: u64 = act.batch_id
+            if act.hidden {
+                let _advanced: bool = app.finish_batch(batch_id, true, "")
+            } else if app.batch_target(batch_id) is .Some(target) {
+                let _taken: bool = app.take_batch(target.0, target.1, batch_id)
+                let t1: u64 = std.sys.Clock.now()
+                app.pending_exec_ms = .Some(elapsed_ms(t0, t1))
+                apply_direct_result_at(mut app, mut sess, target.0, target.1, move raw_result)
+            }
+            if is_ddl_sql(clean_sql) {
+                let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
+                let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+            }
+        } else {
+            let t1: u64 = std.sys.Clock.now()
+            app.set_exec_ms(elapsed_ms(t0, t1))
+            apply_direct_result(mut app, mut sess, move raw_result)
+            if is_ddl_sql(clean_sql) {
+                let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
+                let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+            }
         }
     } catch {
-        err => app.set_error(format_engine_error(err))
+        err => report_run_error(mut app, act, format_engine_error(err))
     }
 }
 
@@ -831,7 +883,7 @@ pub fn drain_pending_actions(
 ) -> Option<str> needs { engine.ConnectionRouter, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let clipboard_out: Option<str> = .None
     loop (i: u64 = 0u64) {
-        if i >= 64u64 {
+        if i >= 4096u64 {
             break
         }
         let .Some(raw_json) = app.take_pending_action_json() else {
@@ -963,6 +1015,8 @@ pub fn drain_pending_actions(
             save_query_direct(mut app, act, sess.connected)
         } else if act.kind == "cancel_run" {
             cancel_active_run(mut app, mut sess)
+        } else if act.kind == "stop_result" {
+            sess.stop(act.result_id, .Discard)
         } else if act.kind == "search_result" {
             start_search(mut app, mut sess)
         } else if act.kind == "load_result_json" {
@@ -1021,6 +1075,12 @@ pub fn DesktopSession.running_kills(sess: DesktopSession) -> Vec<KillJob> {
 
 priv fn cancel_active_run(mut app: studio_ui.StudioApp, mut sess: DesktopSession) {
     let (wi, ti): (u64, u64) = active_tab_at(app)
+    if app.workspaces[wi].tabs[ti].batch.is_some() {
+        if app.cancel_batch(wi, ti) is .Some(id) {
+            sess.stop(id, .Discard)
+        }
+        return
+    }
     let (id, rows): (u64, u64) = match app.workspaces[wi].tabs[ti].run {
         .Some(r) => (r.id, r.rows)
         .None => return
@@ -1047,6 +1107,10 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
         }
         .Scanned { id, stats } => app.note_scan(id, stats)
         .Inline { id, result, store } => {
+            if app.is_batch_result(id) {
+                store.cleanup()
+                return
+            }
             // The tab may have closed while the last bytes were arriving.
             if !sess.library.set_data(id, .Spill(store.clone())) {
                 store.cleanup()
@@ -1055,6 +1119,23 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
             app.end_run_inline(id, move result, now)
         }
         .Ended { id, state, detail } => {
+            if app.is_batch_result(id) {
+                let ok: bool = state == .Complete
+                let changed: bool = for q in sess.running {
+                    if q.id == id {
+                        break q.changes_schema && ok
+                    }
+                } else {
+                    false
+                }
+                sess.library.finish(id)
+                sess.forget_running(id)
+                app.finish_hidden_run(id, ok, detail)
+                if changed {
+                    app.pending_actions.push(studio_ui.PendingAction { kind: "load_schema" })
+                }
+                return
+            }
             if app.end_column_list(id, state) {
                 sess.library.finish(id)
                 sess.forget_running(id)

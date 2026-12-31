@@ -1,0 +1,6 @@
+Package {
+    name: "sql_text"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

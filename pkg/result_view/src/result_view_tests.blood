@@ -638,3 +638,11 @@ test "SETTINGS can be wrapped on ClickHouse but FORMAT is reported" {
     assert has_format_clause("SHOW TABLES FORMAT TSV", .ClickHouse)
     assert !has_format_clause("SELECT format('{}', 1), 'format x' FROM t", .ClickHouse)
 }
+
+test "ClickHouse scanner keeps semicolons and keywords inside heredoc strings" {
+    assert is_wrappable_sql_for(r"SELECT $tag$format; ( DELETE $tag$ AS label FROM users", .ClickHouse)
+    assert query_has_limit_for(r"SELECT $h$LIMIT 5$h$ FROM users LIMIT 10", .ClickHouse)
+    assert !query_has_limit_for(r"SELECT $h$LIMIT 5$h$ FROM users", .ClickHouse)
+    // Without a matching closer, $tag$ behaves as an identifier, not a heredoc.
+    assert !is_wrappable_sql_for(r"SELECT $a$b; DELETE FROM x", .ClickHouse)
+}

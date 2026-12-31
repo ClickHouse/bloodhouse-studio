@@ -641,6 +641,8 @@ fn draw(_id: WinId, s: DesktopState, mut v: ui.View<DesktopMsg>) {
     // Global Studio shortcuts matching the WebAssembly host
     v.key(.Enter, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.RunQuery))
     v.key(.Enter, ui.Mods { ctrl: true }, DesktopMsg.Studio(studio_ui.Msg.RunQuery))
+    v.key(.Enter, ui.Mods { cmd: true, shift: true }, DesktopMsg.Studio(studio_ui.Msg.RunQueryAtCursor))
+    v.key(.Enter, ui.Mods { ctrl: true, shift: true }, DesktopMsg.Studio(studio_ui.Msg.RunQueryAtCursor))
     v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.SaveQuery))
     v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true }, DesktopMsg.Studio(studio_ui.Msg.SaveQuery))
     v.key(.Char { ch: 98u32 }, ui.Mods { cmd: true }, DesktopMsg.Studio(studio_ui.Msg.ToggleExplorer))
@@ -754,7 +756,7 @@ fn update(
         DesktopMsg.Studio(inner) => {
             match inner {
                 studio_ui.Msg.InspectCell(ri, ci) => open_inspector_for_cell(mut s, ri, ci)
-                studio_ui.Msg.RunQuery | studio_ui.Msg.RunStarterQuery | studio_ui.Msg.SelectTab(_) | studio_ui.Msg.NewTab | studio_ui.Msg.CloseTab(_) | studio_ui.Msg.Connect | studio_ui.Msg.ConnectService(_) => {
+                studio_ui.Msg.RunQuery | studio_ui.Msg.RunQueryAtCursor | studio_ui.Msg.RunStarterQuery | studio_ui.Msg.SelectTab(_) | studio_ui.Msg.NewTab | studio_ui.Msg.CloseTab(_) | studio_ui.Msg.Connect | studio_ui.Msg.ConnectService(_) => {
                     s.inspector.close()
                     s.app.dispatch(inner)
                 }
@@ -784,6 +786,10 @@ fn update(
                     s.inspector.close()
                     s.app.dispatch(studio_ui.Msg.RunQuery)
                 }
+                .RunAtCursor => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.RunQueryAtCursor)
+                }
                 .SaveQuery => s.app.dispatch(studio_ui.Msg.SaveQuery)
                 .ToggleSidebar => s.app.dispatch(studio_ui.Msg.ToggleExplorer)
                 .NewTab => {
@@ -799,6 +805,10 @@ fn update(
                 .RunQuery => {
                     s.inspector.close()
                     s.app.dispatch(studio_ui.Msg.RunQuery)
+                }
+                .RunAtCursor => {
+                    s.inspector.close()
+                    s.app.dispatch(studio_ui.Msg.RunQueryAtCursor)
                 }
                 .SaveQuery => s.app.dispatch(studio_ui.Msg.SaveQuery)
                 .ToggleSidebar => s.app.dispatch(studio_ui.Msg.ToggleExplorer)
@@ -1061,6 +1071,9 @@ pub fn main() -> u8 {
                                 let arrived: Vec<JobEvent> = []
                                 let _n: u64 = events.drain(mut arrived)
                                 if apply_events(mut state, move arrived) {
+                                    let _clip: Option<str> = drain_pending_actions(mut state.app, mut state.session)
+                                    send_work(mut state.session, queries, searches, kills, control)
+                                    sync_results(mut state.app, mut state.session, state.app.clock_ms)
                                     runner.invalidate(WinId.Main)
                                 }
                                 let wants_resize: bool = state.app.wants_resize_cursor()

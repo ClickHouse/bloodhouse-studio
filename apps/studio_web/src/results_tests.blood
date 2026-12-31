@@ -233,3 +233,94 @@ test "a long value opens in a viewer that moves through it" {
         assert r.web.cell.is_none()
     }
 }
+
+test "multi-statement run executes sequentially, deletes intermediate results, and shows the last result" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT 1; SELECT 2; SELECT 3")
+        assert r.fetches.len() == 1u64
+        let .Some(q0) = r.fetches[0].request else { assert false; return }
+        assert q0.sql == "SELECT 1"
+        assert r.tab().is_running() && r.tab().result.is_none()
+
+        r.answer(1u64, 2u64)
+        assert r.fetches.len() == 2u64
+        let .Some(q1) = r.fetches[1].request else { assert false; return }
+        assert q1.sql == "SELECT 2"
+        assert r.tab().result.is_none()
+        r.app.tick(1_000u64)
+        r.pump()
+        assert !std.sys.Fs.exists("/r/result-1.arrow")?
+
+        r.answer(2u64, 3u64)
+        assert r.fetches.len() == 3u64
+        let .Some(q2) = r.fetches[2].request else { assert false; return }
+        assert q2.sql == "SELECT 3"
+        assert r.tab().result.is_none()
+
+        r.answer(3u64, 4u64)
+        assert r.fetches.len() == 3u64
+        assert !r.tab().is_running()
+        let .Some(res) = r.tab().result else { assert false; return }
+        assert res.row_count == 4u64
+        assert !std.sys.Fs.exists("/r/result-1.arrow")?
+        assert !std.sys.Fs.exists("/r/result-2.arrow")?
+    }
+}
+
+test "multi-statement run stops on the first error and keeps the previous result" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT n FROM t")
+        r.answer(1u64, 5u64)
+        r.app.tick(1_000u64)
+        r.run("SELECT 10; SELECT nope; SELECT 30")
+        assert r.fetches.len() == 2u64
+        let .Some(q0) = r.fetches[1].request else { assert false; return }
+        assert q0.sql == "SELECT 10"
+        r.answer(2u64, 1u64)
+        assert r.fetches.len() == 3u64
+        let .Some(q1) = r.fetches[2].request else { assert false; return }
+        assert q1.sql == "SELECT nope"
+        r.session.finished(3u64, 404u32, "Code: 47. Unknown identifier nope", 1_100u64)
+        r.pump()
+        // No third statement starts.
+        assert r.fetches.len() == 3u64
+        assert r.tab().is_error
+        assert r.tab().status_text.contains("Statement 2 of 3 failed")
+        let .Some(res) = r.tab().result else { assert false; return }
+        assert res.row_count == 5u64
+    }
+}
+
+test "cancelling a multi-statement run stops the active hidden step" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.run("SELECT 1; SELECT 2; SELECT 3")
+        assert r.fetches.len() == 1u64
+        r.app.dispatch(studio_ui.Msg.CancelRun)
+        r.pump()
+        assert r.fetches.len() == 2u64 && r.fetches[1].kind == "abort"
+        assert !r.tab().is_running()
+        assert r.tab().status_text == "Cancelled"
+        let .Some(q) = r.fetches[0].request else { assert false; return }
+        assert q.sql == "SELECT 1"
+        assert r.tab().result.is_none()
+    }
+}
+
+test "multi-statement run fails cleanly when browser result storage is unavailable" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.web.unavailable = true
+        r.app.set_sql("SELECT 1; SELECT 2")
+        r.app.dispatch(studio_ui.Msg.RunQuery)
+        r.pump()
+        assert r.tab().batch.is_none()
+        assert !r.tab().is_running()
+        assert r.tab().is_error
+        assert r.tab().status_text.contains("Statement 1 of 2 failed")
+        assert r.tab().status_text.contains("private file storage")
+        assert r.fetches.is_empty()
+    }
+}

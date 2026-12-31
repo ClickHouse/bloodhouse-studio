@@ -1,0 +1,207 @@
+namespace sql_text
+
+/// A byte range in the original SQL, ending at its last non-trivia byte.
+@derive(Copy)
+pub struct RawStatement {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128u8
+}
+
+pub fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128u8
+}
+
+pub fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn prev_is_word(sql: str, i: u64) -> bool {
+    if i == 0u64 {
+        return false
+    }
+    let b: u8 = sql.byte(i - 1u64)
+    is_word_byte(b) || b == '$'
+}
+
+/// `i` points just after the opening quote. Returns the index after the closing
+/// quote, or `sql.len()` when the quote is unterminated.
+pub fn skip_quoted(sql: str, start: u64, quote: u8, backslash: bool) -> u64 {
+    let n: u64 = sql.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if backslash && c == '\\' {
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                return n
+            }
+        } else if c == quote {
+            if i + 1u64 < n && sql.byte(i + 1u64) == quote {
+                i += 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+pub fn quoted_closed(sql: str, start: u64, quote: u8, backslash: bool) -> bool {
+    let n: u64 = sql.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = sql.byte(i)
+        if backslash && c == '\\' {
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                return false
+            }
+        } else if c == quote {
+            if i + 1u64 < n && sql.byte(i + 1u64) == quote {
+                i += 2u64
+            } else {
+                return true
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// `i` points at the first `-`, `#` or `/` of a line comment.
+pub fn skip_line_comment(sql: str, start: u64) -> u64 {
+    let n: u64 = sql.len()
+    let i: u64 = start
+    while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+        i += 1u64
+    }
+    i
+}
+
+/// `i` points at the `/` of `/*`. PostgreSQL-style nested block comments.
+pub fn skip_block_comment(sql: str, start: u64) -> u64 {
+    let n: u64 = sql.len()
+    let i: u64 = start + 2u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        if i + 1u64 < n && sql.byte(i) == '/' && sql.byte(i + 1u64) == '*' {
+            i += 2u64
+            depth += 1u64
+        } else if i + 1u64 < n && sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+            i += 2u64
+            depth -= 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    i
+}
+
+pub fn block_comment_closed(sql: str, start: u64) -> bool {
+    let n: u64 = sql.len()
+    let i: u64 = start + 2u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        if i + 1u64 < n && sql.byte(i) == '/' && sql.byte(i + 1u64) == '*' {
+            i += 2u64
+            depth += 1u64
+        } else if i + 1u64 < n && sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+            i += 2u64
+            depth -= 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    depth == 0u64
+}
+
+pub fn bytes_equal_at(s: str, a: u64, b: u64, len: u64) -> bool {
+    if a + len > s.len() || b + len > s.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < len {
+        if s.byte(a + k) != s.byte(b + k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Returns the length of a PostgreSQL dollar delimiter at `i`: `$$` or `$tag$`.
+/// `tag` starts with a letter/underscore and continues with word bytes (no `$`).
+pub fn postgres_dollar_delim_len(sql: str, i: u64) -> u64 {
+    let n: u64 = sql.len()
+    if i >= n || sql.byte(i) != '$' {
+        return 0u64
+    }
+    let j: u64 = i + 1u64
+    if j >= n {
+        return 0u64
+    }
+    if sql.byte(j) == '$' {
+        return 2u64
+    }
+    if !is_ident_start_byte(sql.byte(j)) {
+        return 0u64
+    }
+    j += 1u64
+    while j < n && is_word_byte(sql.byte(j)) {
+        j += 1u64
+    }
+    if j < n && sql.byte(j) == '$' {
+        return j - i + 1u64
+    }
+    0u64
+}
+
+/// Returns the length of a ClickHouse heredoc delimiter at `i`: `$tag$` where
+/// the tag is one or more ASCII letters, digits or underscores.
+pub fn clickhouse_heredoc_delim_len(sql: str, i: u64) -> u64 {
+    let n: u64 = sql.len()
+    if i >= n || sql.byte(i) != '$' {
+        return 0u64
+    }
+    let j: u64 = i + 1u64
+    let tag_start: u64 = j
+    while j < n {
+        let b: u8 = sql.byte(j)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    if j == tag_start || j >= n || sql.byte(j) != '$' {
+        return 0u64
+    }
+    j - i + 1u64
+}
+
+/// Finds the end of a delimiter-quoted region starting at `from`. Returns
+/// `Some(end_after_delimiter)` or `.None` when no closing delimiter exists.
+pub fn find_delimiter_close(sql: str, from: u64, delim_start: u64, delim_len: u64) -> Option<u64> {
+    let n: u64 = sql.len()
+    let j: u64 = from
+    while j < n {
+        if sql.byte(j) == '$' && bytes_equal_at(sql, j, delim_start, delim_len) {
+            return .Some(j + delim_len)
+        }
+        j += 1u64
+    }
+    .None
+}

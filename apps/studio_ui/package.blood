@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     deps: [
+        Dep { name: "sql_text", source: .Path { path: "../../pkg/sql_text" } }
         Dep { name: "domain", source: .Path { path: "../../pkg/domain" } }
         Dep { name: "result_view", source: .Path { path: "../../pkg/result_view" } }
         Dep { name: "sql_intel", source: .Path { path: "../../pkg/sql_intel" } }

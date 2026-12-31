@@ -1,0 +1,70 @@
+namespace sql_text
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Dialect {
+    Postgres
+    ClickHouse
+}
+
+/// One executable SQL statement, with byte offsets into the original editor text.
+@derive(Eq, Show, std.Json)
+pub struct Statement {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+/// Splits SQL into executable statements for the dialect. Semicolons inside
+/// quoted content or comments never split. Empty and comment-only chunks are
+/// skipped. A trailing semicolon is not part of the statement text.
+pub fn split(dialect: Dialect, sql: str) -> Vec<Statement> {
+    let raws: Vec<RawStatement> = match dialect {
+        .Postgres => scan_postgres(sql)
+        .ClickHouse => scan_clickhouse(sql)
+    }
+    let out: Vec<Statement> = Vec.with_capacity(raws.len())
+    for r in raws {
+        let a: u64 = r.start
+        while a < r.end && is_space_byte(sql.byte(a)) {
+            a += 1u64
+        }
+        if a < r.end {
+            out.push(Statement {
+                start: a
+                end: r.end
+                text: sql[a..r.end].clone()
+            })
+        }
+    }
+    out
+}
+
+/// The statement containing `caret`, or the nearest one for a caret in trivia:
+/// the preceding statement when there is one, otherwise the first statement.
+pub fn statement_at(dialect: Dialect, sql: str, raw_caret: u64) -> Option<Statement> {
+    let stmts: Vec<Statement> = split(dialect, sql)
+    if stmts.is_empty() {
+        return .None
+    }
+    let caret: u64 = if raw_caret > sql.len() { sql.len() } else { raw_caret }
+    let chosen: Option<u64> = .None
+    let preceding: Option<u64> = .None
+    for i in 0u64..stmts.len() {
+        let s: Statement = stmts[i].clone()
+        if caret >= s.start && caret <= s.end {
+            chosen = .Some(i)
+            break
+        }
+        if s.end <= caret {
+            preceding = .Some(i)
+        }
+    }
+    let idx: u64 = match chosen {
+        .Some(i) => i
+        .None => match preceding {
+            .Some(i) => i
+            .None => 0u64
+        }
+    }
+    .Some(stmts[idx].clone())
+}

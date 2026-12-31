@@ -58,6 +58,27 @@ pub enum ResultTab {
     Endpoints
 }
 
+@derive(Copy, Eq, Show)
+pub enum RunMode {
+    All
+    AtCursor
+}
+
+/// A sequential run of several statements in one tab. Only the last statement
+/// is adopted as the tab's visible result.
+pub struct RunBatch {
+    pub id: u64
+    pub total: u64
+    pub started_ms: u64
+    /// Zero-based index of the next step to queue.
+    pub next_index: u64
+    /// One-based index of the statement currently running.
+    pub active_index: u64
+    /// Hidden result ID currently running, if any.
+    pub active_id: Option<u64> = .None
+    pub steps: Vec<PendingAction>
+}
+
 @derive(Copy, Eq)
 pub enum ExplorerTab {
     Tables
@@ -134,6 +155,7 @@ pub enum Msg {
     CloseTab(u64)
     SelectQuery(u64)
     RunQuery
+    RunQueryAtCursor
     CancelRun
     ReloadResult
     SaveQuery
@@ -224,6 +246,11 @@ pub struct PendingAction {
     pub target_page: u64 = 0
     pub row: u64 = 0
     pub col: u64 = 0
+    pub batch_id: u64 = 0
+    pub batch_index: u64 = 0
+    pub batch_total: u64 = 0
+    pub hidden: bool = false
+    pub result_id: u64 = 0
 }
 
 pub struct QueryTab {
@@ -259,6 +286,7 @@ pub struct QueryTab {
     pub store_id: Option<u64> = .None
     pub paged: Option<PagedInfo> = .None
     pub run: Option<RunState> = .None
+    pub batch: Option<RunBatch> = .None
     pub mark: TabMark = .None
 }
 
@@ -381,6 +409,7 @@ pub struct StudioApp {
     pub pending_exec_ms: Option<u64>
     pub pending_actions: Vec<PendingAction>
     pub param_cursor: u64
+    pub next_batch_seq: u64 = 1u64
     pub completion_open: bool
     /// Completion opens again once the columns it needs arrive.
     pub completion_waits: bool = false
@@ -812,24 +841,51 @@ priv fn is_sql_ident_cont(b: u8) -> bool {
     is_sql_ident_start(b) || (b >= '0' && b <= '9')
 }
 
-/// Extracts distinct `:param` names from SQL, ignoring `::type` casts, quoted literals, and `:_auth_*`.
-pub fn extract_sql_params(sql: str) -> Vec<str> {
+/// Extracts distinct `:param` names from SQL for the engine's dialect,
+/// ignoring `::type` casts, quoted content, comments, and `:_auth_*`.
+pub fn extract_sql_params(engine: domain.EngineKind, sql: str) -> Vec<str> {
     let out: Vec<str> = []
     let n: u64 = sql.len()
     let i: u64 = 0u64
-    let in_single: bool = false
     while i < n {
         let b: u8 = sql.byte(i)
-        if b == '\'' {
-            in_single = !in_single
-            i += 1u64
-            continue
-        }
-        if in_single {
-            i += 1u64
-            continue
-        }
-        if b == ':' {
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i = sql_text.skip_line_comment(sql, i + 2u64)
+        } else if engine == .ClickHouse && b == '#' {
+            i = sql_text.skip_line_comment(sql, i + 1u64)
+        } else if engine == .ClickHouse && b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '/' {
+            i = sql_text.skip_line_comment(sql, i + 2u64)
+        } else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            i = sql_text.skip_block_comment(sql, i)
+        } else if engine == .Postgres && (b == 'E' || b == 'e') && i + 1u64 < n
+            && sql.byte(i + 1u64) == '\'' && !sql_text.prev_is_word(sql, i) {
+            i = sql_text.skip_quoted(sql, i + 2u64, '\'', true)
+        } else if engine == .Postgres && (b == 'U' || b == 'u') && i + 2u64 < n
+            && sql.byte(i + 1u64) == '&' && (sql.byte(i + 2u64) == '\'' || sql.byte(i + 2u64) == '"')
+            && !sql_text.prev_is_word(sql, i) {
+            let q: u8 = sql.byte(i + 2u64)
+            i = sql_text.skip_quoted(sql, i + 3u64, q, false)
+        } else if engine == .Postgres && (b == 'B' || b == 'b' || b == 'X' || b == 'x' || b == 'N' || b == 'n')
+            && i + 1u64 < n && sql.byte(i + 1u64) == '\'' && !sql_text.prev_is_word(sql, i) {
+            i = sql_text.skip_quoted(sql, i + 2u64, '\'', false)
+        } else if engine == .Postgres && b == '$' && !sql_text.prev_is_word(sql, i)
+            && sql_text.postgres_dollar_delim_len(sql, i) > 0u64 {
+            let dlen: u64 = sql_text.postgres_dollar_delim_len(sql, i)
+            i = match sql_text.find_delimiter_close(sql, i + dlen, i, dlen) {
+                .Some(end) => end
+                .None => n
+            }
+        } else if engine == .ClickHouse && b == '$' && !sql_text.prev_is_word(sql, i)
+            && sql_text.clickhouse_heredoc_delim_len(sql, i) > 0u64
+            && sql_text.find_delimiter_close(sql, i + sql_text.clickhouse_heredoc_delim_len(sql, i), i, sql_text.clickhouse_heredoc_delim_len(sql, i)) is .Some(_) {
+            let dlen: u64 = sql_text.clickhouse_heredoc_delim_len(sql, i)
+            i = match sql_text.find_delimiter_close(sql, i + dlen, i, dlen) {
+                .Some(end) => end
+                .None => n
+            }
+        } else if b == '\'' || b == '"' || (engine == .ClickHouse && b == '`') {
+            i = sql_text.skip_quoted(sql, i + 1u64, b, engine == .ClickHouse)
+        } else if b == ':' {
             if i + 1u64 < n && sql.byte(i + 1u64) == ':' {
                 i += 2u64
                 continue
@@ -843,21 +899,17 @@ pub fn extract_sql_params(sql: str) -> Vec<str> {
                 let pname: str = sql[start..end].clone()
                 if !pname.starts_with("_auth_") {
                     let seen: bool = for ex in out {
-                        if ex == pname {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if !seen {
-                        out.push(move pname)
-                    }
+                        if ex == pname { break true } else { false }
+                    } else { false }
+                    if !seen { out.push(pname.clone()) }
                 }
                 i = end
                 continue
             }
+            i += 1u64
+        } else {
+            i += 1u64
         }
-        i += 1u64
     }
     out
 }
@@ -883,7 +935,7 @@ priv fn sync_tab_params(mut app: StudioApp) {
     } else {
         ""
     }
-    let names: Vec<str> = extract_sql_params(sql)
+    let names: Vec<str> = extract_sql_params(app.workspaces[wi].engine, sql)
     let next: Vec<ParamDraft> = []
     for name in names {
         let value: str = default_param_value(name)
@@ -921,8 +973,8 @@ priv fn sync_tab_params(mut app: StudioApp) {
     app.workspaces[wi].tabs[ti].focused_param = new_focused
 }
 
-priv fn build_params_from_specs(sql: str, specs: [domain.ParamSpec]) -> Vec<ParamDraft> {
-    let names: Vec<str> = extract_sql_params(sql)
+priv fn build_params_from_specs(engine: domain.EngineKind, sql: str, specs: [domain.ParamSpec]) -> Vec<ParamDraft> {
+    let names: Vec<str> = extract_sql_params(engine, sql)
     let next: Vec<ParamDraft> = []
     for name in names {
         let value: str = default_param_value(name)
@@ -1216,21 +1268,93 @@ priv fn set_tab_error(mut app: StudioApp, message: str) {
 }
 
 priv fn queue_run(mut app: StudioApp) {
+    queue_run_mode_page(mut app, .All, 0u64)
+}
+
+pub fn StudioApp.run_at_cursor(mut app: StudioApp) {
+    queue_run_mode_page(mut app, .AtCursor, 0u64)
+}
+
+priv fn queue_run_mode(mut app: StudioApp, mode: RunMode) {
+    queue_run_mode_page(mut app, mode, 0u64)
+}
+
+priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
     let ws_engine: domain.EngineKind = app.workspaces[wi].engine
     let ws_conn_id: str = app.workspaces[wi].connection_id.clone()
-    if tab.sql.trim().is_empty() {
+    let dialect: sql_text.Dialect = match ws_engine {
+        .ClickHouse => .ClickHouse
+        .Postgres => .Postgres
+    }
+    if tab.is_running() {
+        return
+    }
+    let statements: Vec<str> = []
+    if mode == .AtCursor {
+        match sql_text.statement_at(dialect, tab.sql, tab.caret) {
+            .Some(s) => statements.push(s.text.clone())
+            .None => ()
+        }
+    } else {
+        for s in sql_text.split(dialect, tab.sql) {
+            statements.push(s.text.clone())
+        }
+    }
+    if statements.is_empty() {
         set_tab_error(mut app, "Enter SQL before running")
         return
     }
-    let saved: bool = runs_saved_query(tab)
+    let saved: bool = runs_saved_query(tab) && statements.len() == 1u64
     let pairs: Vec<ParamDraft> = tab.params.clone()
     let primary_name: str = if pairs.is_empty() { "" } else { pairs[0].name.clone() }
     let primary_value: str = if pairs.is_empty() { "" } else { pairs[0].value.clone() }
     let qname: str = active_query_slug(tab)
-    app.workspaces[wi].tabs[ti].status_text = if saved {
+    let view: result_view.GridView = result_view.GridView {
+        sort: tab.view_sorts.clone()
+        filters: tab.view_filters.clone()
+        expressions: tab.view_expressions.clone()
+    }
+    let view_columns: Vec<domain.ColumnMeta> = match tab.result {
+        .Some(r) => r.columns.clone()
+        .None => []
+    }
+    let total: u64 = statements.len()
+    let batch_id: u64 = if total > 1u64 {
+        let id: u64 = app.next_batch_seq
+        app.next_batch_seq += 1u64
+        id
+    } else {
+        0u64
+    }
+    let steps: Vec<PendingAction> = Vec.with_capacity(total)
+    let empty_columns: Vec<domain.ColumnMeta> = []
+    for i in 0u64..total {
+        let hidden: bool = i + 1u64 < total
+        steps.push(PendingAction {
+            kind: if saved { "run" } else { "run_sql" }
+            engine: engine_slug(ws_engine)
+            name: qname.clone()
+            sql: if saved { "" } else { statements[i].clone() }
+            expected_epoch: app.connection_epoch
+            connection_id: ws_conn_id.clone()
+            param_name: primary_name.clone()
+            param_value: primary_value.clone()
+            param_pairs: pairs.clone()
+            view: if hidden { result_view.GridView {} } else { view.clone() }
+            view_columns: if hidden { empty_columns.clone() } else { view_columns.clone() }
+            target_page: if hidden { 0u64 } else { target_page }
+            batch_id
+            batch_index: i + 1u64
+            batch_total: total
+            hidden
+        })
+    }
+    app.workspaces[wi].tabs[ti].status_text = if total > 1u64 {
+        "Running statement 1 of $total..."
+    } else if saved {
         "Running /q/${engine_slug(ws_engine)}/$qname..."
     } else {
         "Running query on ${engine_display_name(ws_engine)}..."
@@ -1242,28 +1366,18 @@ priv fn queue_run(mut app: StudioApp) {
     app.cell_menu = .None
     app.column_menu = .None
     app.expression_editor = .None
-    let view: result_view.GridView = result_view.GridView {
-        sort: tab.view_sorts.clone()
-        filters: tab.view_filters.clone()
-        expressions: tab.view_expressions.clone()
+    if total > 1u64 {
+        app.workspaces[wi].tabs[ti].batch = .Some(RunBatch {
+            id: batch_id
+            total
+            started_ms: app.clock_ms
+            next_index: 1u64
+            active_index: 1u64
+            active_id: .None
+            steps: steps.clone()
+        })
     }
-    let view_columns: Vec<domain.ColumnMeta> = match tab.result {
-        .Some(r) => r.columns.clone()
-        .None => []
-    }
-    app.pending_actions.push(PendingAction {
-        kind: if saved { "run" } else { "run_sql" }
-        engine: engine_slug(ws_engine)
-        name: qname
-        sql: if saved { "" } else { tab.sql.clone() }
-        expected_epoch: app.connection_epoch
-        connection_id: ws_conn_id
-        param_name: primary_name
-        param_value: primary_value
-        param_pairs: move pairs
-        view: move view
-        view_columns: move view_columns
-    })
+    app.pending_actions.push(steps[0].clone())
 }
 
 priv fn queue_save(mut app: StudioApp) {
@@ -1278,7 +1392,7 @@ priv fn queue_save(mut app: StudioApp) {
     let save_name: str = active_query_slug(tab)
     let display_title: str = if tab.title.trim().is_empty() { save_name.clone() } else { tab.title.clone() }
     remember_query_title(mut app, wi, save_name, display_title)
-    let detected: Vec<str> = extract_sql_params(tab.sql)
+    let detected: Vec<str> = extract_sql_params(ws_engine, tab.sql)
     let pairs: Vec<ParamDraft> = tab.params.clone()
     let primary_name: str = if pairs.is_empty() { "" } else { pairs[0].name.clone() }
     let primary_value: str = if pairs.is_empty() { "" } else { pairs[0].value.clone() }
@@ -1465,7 +1579,7 @@ pub fn StudioApp.accept_completion_index(mut app: StudioApp, index: u64) -> bool
     app.workspaces[wi].tabs[ti].caret = start + new_text.len()
     app.workspaces[wi].tabs[ti].dirty = true
     app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
-    app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+    app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter runs all, Cmd/Ctrl+Shift+Enter runs statement"
     app.workspaces[wi].tabs[ti].is_error = false
     app.dismiss_completion()
     invalidate_view_for_sql_edit(mut app)
@@ -1540,7 +1654,7 @@ pub fn StudioApp.insert_text(mut app: StudioApp, text: str) {
             app.workspaces[wi].tabs[ti].caret = p + text.len()
             app.workspaces[wi].tabs[ti].dirty = true
             app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
-            app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+            app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter runs all, Cmd/Ctrl+Shift+Enter runs statement"
             app.workspaces[wi].tabs[ti].is_error = false
             sync_tab_params(mut app)
         }
@@ -1632,7 +1746,11 @@ pub fn StudioApp.handle_key(mut app: StudioApp, key_code: u32, mods: u32) {
     }
     if key_code == KEY_RUN_SHORTCUT || (key_code == KEY_ENTER && (mods & 9u32) != 0u32) {
         app.dismiss_completion()
-        queue_run(mut app)
+        if (mods & 2u32) != 0u32 {
+            queue_run_mode(mut app, .AtCursor)
+        } else {
+            queue_run(mut app)
+        }
         return
     }
     if key_code == KEY_SAVE_SHORTCUT {
@@ -2743,7 +2861,7 @@ pub fn StudioApp.set_sql_with_caret(mut app: StudioApp, sql: str, caret: u64) {
         app.workspaces[wi].tabs[ti].caret = clamped
         app.workspaces[wi].tabs[ti].dirty = true
         app.workspaces[wi].tabs[ti].signature_badge = "Modified • Unsaved"
-        app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+        app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter runs all, Cmd/Ctrl+Shift+Enter runs statement"
         app.workspaces[wi].tabs[ti].is_error = false
         app.cell_menu = .None
         app.column_menu = .None
@@ -2854,6 +2972,11 @@ priv fn close_tab_in_active(mut app: StudioApp, idx: u64) {
     }
     app.dismiss_completion()
     clear_view_overlays(mut app)
+    if app.workspaces[wi].tabs[idx].batch.is_some() {
+        if app.cancel_batch(wi, idx) is .Some(active_id) {
+            app.pending_actions.push(PendingAction { kind: "stop_result", result_id: active_id })
+        }
+    }
     if count == 1u64 {
         let seq: u64 = app.workspaces[wi].next_tab_seq
         app.workspaces[wi].next_tab_seq = seq + 1u64
@@ -2907,7 +3030,7 @@ priv fn open_saved_query_tab(mut app: StudioApp, qidx: u64) {
                 .Some(sig) => "${sig.alg} • v$ver ✓"
                 .None => "v$ver"
             }
-            let params: Vec<ParamDraft> = build_params_from_specs(q.sql, q.params.view_of())
+            let params: Vec<ParamDraft> = build_params_from_specs(app.workspaces[wi].engine, q.sql, q.params.view_of())
             let new_idx: u64 = app.workspaces[wi].tabs.len()
             let sql_len: u64 = q.sql.len()
             app.workspaces[wi].tabs.push(QueryTab {
@@ -5663,6 +5786,10 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.dismiss_completion()
                 queue_run(mut s)
             }
+            .RunQueryAtCursor => {
+                s.dismiss_completion()
+                queue_run_mode(mut s, .AtCursor)
+            }
             .CancelRun => {
                 if s.workspaces[wi].tabs[ti].is_running() {
                     s.pending_actions.push(PendingAction { kind: "cancel_run" })
@@ -5671,10 +5798,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .ReloadResult => {
                 s.dismiss_completion()
                 let page: u64 = s.workspaces[wi].tabs[ti].row_page
-                queue_run(mut s)
-                if !s.pending_actions.is_empty() {
-                    s.pending_actions[s.pending_actions.len() - 1u64].target_page = page
-                }
+                queue_run_mode_page(mut s, .All, page)
             }
             .SaveQuery => {
                 s.dismiss_completion()

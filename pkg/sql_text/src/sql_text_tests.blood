@@ -1,0 +1,87 @@
+namespace sql_text
+
+priv fn texts(dialect: Dialect, sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in split(dialect, sql) {
+        out.push(s.text.clone())
+    }
+    out
+}
+
+test "postgres split ignores semicolons in strings, identifiers, comments, and dollar quotes" {
+    assert texts(.Postgres, "SELECT 1; SELECT 2;") == ["SELECT 1", "SELECT 2"]
+    assert texts(.Postgres, "SELECT ';'; SELECT \";\"; SELECT 2") == ["SELECT ';'", "SELECT \";\"", "SELECT 2"]
+    assert texts(.Postgres, "SELECT 'it''s; ok'; SELECT 2") == ["SELECT 'it''s; ok'", "SELECT 2"]
+    assert texts(.Postgres, r"SELECT E'it\'s; ok'; SELECT 2") == [r"SELECT E'it\'s; ok'", "SELECT 2"]
+    assert texts(.Postgres, r"SELECT $$a; b$$; SELECT 2") == [r"SELECT $$a; b$$", "SELECT 2"]
+    assert texts(.Postgres, r"SELECT $tag$a; 'b' $q$; c$q$; $tag$; SELECT 2") == [r"SELECT $tag$a; 'b' $q$; c$q$; $tag$", "SELECT 2"]
+    assert texts(.Postgres, "SELECT 1 -- a; comment\n; SELECT 2") == ["SELECT 1", "SELECT 2"]
+    assert texts(.Postgres, "SELECT /* a; /* nested; */ still; */ 1; SELECT 2") == ["SELECT /* a; /* nested; */ still; */ 1", "SELECT 2"]
+    assert texts(.Postgres, "SELECT 1 -- trailing;") == ["SELECT 1"]
+    assert texts(.Postgres, "; ; -- only comment\n /* x */ ;") == []
+    assert texts(.Postgres, "SELECT U&'d\\0061;ta', U&\"col;\" ; SELECT 2") == ["SELECT U&'d\\0061;ta', U&\"col;\"", "SELECT 2"]
+}
+
+test "clickhouse split ignores semicolons in quotes, identifiers, heredocs, and comments" {
+    assert texts(.ClickHouse, "SELECT 1; SELECT 2;") == ["SELECT 1", "SELECT 2"]
+    assert texts(.ClickHouse, "SELECT ';'; SELECT `a;b`; SELECT \"c;d\"; SELECT 2")
+        == ["SELECT ';'", "SELECT `a;b`", "SELECT \"c;d\"", "SELECT 2"]
+    assert texts(.ClickHouse, r"SELECT 'it\'s; ok', 'it''s; ok'; SELECT 2")
+        == [r"SELECT 'it\'s; ok', 'it''s; ok'", "SELECT 2"]
+    assert texts(.ClickHouse, r"SELECT $heredoc$a; 'b'$heredoc$; SELECT 2")
+        == [r"SELECT $heredoc$a; 'b'$heredoc$", "SELECT 2"]
+    assert texts(.ClickHouse, "SELECT 1 # a; comment\n; SELECT 2") == ["SELECT 1", "SELECT 2"]
+    assert texts(.ClickHouse, "SELECT 1 // a; comment\n; SELECT 2") == ["SELECT 1", "SELECT 2"]
+    assert texts(.ClickHouse, "SELECT /* a; /* nested; */ still; */ 1; SELECT 2")
+        == ["SELECT /* a; /* nested; */ still; */ 1", "SELECT 2"]
+    assert texts(.ClickHouse, "SELECT 1; -- trailing; comment") == ["SELECT 1"]
+    assert texts(.ClickHouse, r"SELECT $a$query$b$; SELECT 2") == [r"SELECT $a$query$b$", "SELECT 2"]
+}
+
+test "unterminated quotes and comments keep the remainder as one statement" {
+    assert texts(.Postgres, "SELECT 'a; b") == ["SELECT 'a; b"]
+    assert texts(.Postgres, r"SELECT $$a; b") == [r"SELECT $$a; b"]
+    assert texts(.Postgres, "SELECT 1 /* a; b") == ["SELECT 1 /* a; b"]
+    assert texts(.ClickHouse, "SELECT 'a; b") == ["SELECT 'a; b"]
+    assert texts(.ClickHouse, "SELECT `a; b") == ["SELECT `a; b"]
+    assert texts(.ClickHouse, r"SELECT $heredoc$a") == [r"SELECT $heredoc$a"]
+    assert texts(.ClickHouse, r"SELECT $heredoc$a; b") == [r"SELECT $heredoc$a", "b"]
+}
+
+test "statement_at picks the statement containing the caret and handles trivia boundaries" {
+    let sql: str = "SELECT 1;\n-- comment\nSELECT 'a;b'; SELECT 3"
+    let .Some(s0) = statement_at(.Postgres, sql, 3u64) else { assert false; return }
+    assert s0.text == "SELECT 1"
+    let .Some(s1) = statement_at(.Postgres, sql, 30u64) else { assert false; return }
+    assert s1.text == "SELECT 'a;b'"
+    let .Some(s2) = statement_at(.Postgres, sql, sql.len()) else { assert false; return }
+    assert s2.text == "SELECT 3"
+    // Whitespace and comment between statements belong to the preceding statement.
+    let .Some(gap) = statement_at(.Postgres, sql, 12u64) else { assert false; return }
+    assert gap.text == "SELECT 1"
+    // Before the first statement picks the first one.
+    let .Some(first) = statement_at(.Postgres, "  SELECT 1; SELECT 2", 1u64) else { assert false; return }
+    assert first.text == "SELECT 1"
+    assert statement_at(.Postgres, " ; -- empty", 2u64).is_none()
+}
+
+test "statement spans slice the exact statement text" {
+    let sql: str = "  SELECT 1 /* trailing */ ;  SELECT 'é;'  "
+    let stmts: Vec<Statement> = split(.Postgres, sql)
+    assert stmts.len() == 2u64
+    assert sql[stmts[0].start..stmts[0].end] == stmts[0].text
+    assert stmts[0].text == "SELECT 1"
+    assert sql[stmts[1].start..stmts[1].end] == stmts[1].text
+    assert stmts[1].text == "SELECT 'é;'"
+}
+
+test "clickhouse heredoc requires a closing delimiter; otherwise dollar is an identifier byte" {
+    assert texts(.ClickHouse, r"SELECT $a$b; SELECT 2") == [r"SELECT $a$b", "SELECT 2"]
+    assert texts(.ClickHouse, r"SELECT $1; SELECT 2") == [r"SELECT $1", "SELECT 2"]
+    assert texts(.ClickHouse, r"SELECT $tag$a;b$tag$; SELECT 2") == [r"SELECT $tag$a;b$tag$", "SELECT 2"]
+}
+
+test "postgres identifiers containing dollars do not open dollar quotes" {
+    assert texts(.Postgres, r"SELECT foo$$bar$$; SELECT 2") == [r"SELECT foo$$bar$$", "SELECT 2"]
+    assert texts(.Postgres, r"SELECT foo$tag$bar; SELECT 2") == [r"SELECT foo$tag$bar", "SELECT 2"]
+}

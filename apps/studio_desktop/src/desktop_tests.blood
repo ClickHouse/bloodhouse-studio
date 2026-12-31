@@ -1047,3 +1047,93 @@ test "Native results offer Table and JSON but no API view" {
     }
     assert json == 1u64 && api == 0u64
 }
+
+priv fn one_cell_result(n: i64) -> domain.QueryResult {
+    domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "n", data_type: "Int64", nullable: false }]
+        rows: [[domain.CellValue.Int64(n)]]
+        row_count: 1u64
+    }
+}
+
+test "cmd shift enter asks the editor for run at cursor while cmd enter runs all" {
+    let ed: CodeEditor = CodeEditor.new("SELECT 1; SELECT 2", .Sql)
+    assert ed.handle_input(mk_key_ev(.Enter, ui.Mods { cmd: true }), false) == EditorOutcome.RunQuery
+    assert ed.handle_input(mk_key_ev(.Enter, ui.Mods { cmd: true, shift: true }), false) == EditorOutcome.RunAtCursor
+    assert ed.handle_input(mk_key_ev(.Enter, ui.Mods { ctrl: true, shift: true }), false) == EditorOutcome.RunAtCursor
+}
+
+test "desktop direct execution runs multiple statements in order and shows only the last result" {
+    let store: engine.MemoryStore = make_test_store(.Postgres)
+    let check: engine.MemoryStore = store.share()
+    defer engine.MemoryStore.release(move check)
+    store.set_canned_result("SELECT 1", one_cell_result(1i64))
+    store.set_canned_result("SELECT 2", one_cell_result(2i64))
+    store.set_canned_result("SELECT 3", one_cell_result(3i64))
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-multi-direct")
+    sess.connected = true
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("multi-direct", .Postgres) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.pending_actions = []
+                        app.connection_open = false
+                        app.set_sql("SELECT 1; SELECT 2; SELECT 3")
+                        app.dispatch(studio_ui.Msg.RunQuery)
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        let tab: studio_ui.QueryTab = app.active_tab_view()
+                        assert !tab.is_error && tab.batch.is_none() && !tab.is_running()
+                        let .Some(res) = tab.result else { assert false; return }
+                        assert res.row_count == 1u64
+                        assert res.rows[0][0] == domain.CellValue.Int64(3i64)
+                        let execs: Vec<engine.ExecutedRecord> = check.executions()
+                        assert execs.len() == 3u64
+                        assert execs[0].sql == "SELECT 1"
+                        assert execs[1].sql == "SELECT 2"
+                        assert execs[2].sql == "SELECT 3"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "desktop hidden ClickHouse batch step advances to the final visible run" {
+    let store: engine.MemoryStore = make_test_store(.ClickHouse)
+    let sess: DesktopSession = DesktopSession.new("/mem/spill-multi-ch", "t", "/out")
+    sess.connected = true
+    sess.active_ch = .Some(engine_ch.Config { base_url: "http://127.0.0.1:8123", database: "default", user: "default" })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        provide { std.sys.MemFs } {
+            provide { http.Client.Reactor(http.ClientReactorConfig {}) } {
+                provide { engine.QueryEngine.Memory(move store) } {
+                    provide { engine.ConnectionRouter.FromQueryEngine("multi-ch", .ClickHouse) } {
+                        let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+                        app.tracks_runs = true
+                        app.pending_actions = []
+                        app.connection_open = false
+                        app.set_sql("SELECT 1; SELECT 2")
+                        app.dispatch(studio_ui.Msg.RunQuery)
+                        let _clip: Option<str> = drain_pending_actions(mut app, mut sess)
+                        assert app.is_batch_result(1u64)
+                        assert app.live_results() == [1u64]
+                        let _jobs: Vec<JobRequest> = move std.mem.replace(mut sess.outbox, [])
+                        apply_job_event(mut app, mut sess, JobEvent.Ended { id: 1u64, state: .Complete, detail: "" }, 0u64)
+                        assert app.is_batch_result(1u64) == false
+                        assert app.active_tab_view().batch.is_some()
+                        assert app.pending_actions.len() == 1u64
+                        let _clip2: Option<str> = drain_pending_actions(mut app, mut sess)
+                        assert app.active_tab_view().batch.is_none()
+                        assert app.active_tab_view().is_running()
+                        assert app.find_run(2u64) == .Some((0u64, 0u64))
+                        assert app.live_results() == [2u64]
+                        let jobs: Vec<JobRequest> = move std.mem.replace(mut sess.outbox, [])
+                        assert jobs.len() == 1u64
+                    }
+                }
+            }
+        }
+    }
+}

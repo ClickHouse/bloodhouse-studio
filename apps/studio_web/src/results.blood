@@ -93,8 +93,15 @@ priv fn changes_schema(sql: str) -> bool {
 }
 
 priv fn start_run(mut app: studio_ui.StudioApp, mut w: WebResults, act: studio_ui.PendingAction) {
+    if act.batch_id != 0u64 && !app.batch_exists(act.batch_id) {
+        return
+    }
     if w.unavailable {
-        app.set_error(UNAVAILABLE_TEXT)
+        if act.batch_id != 0u64 {
+            let _ = app.finish_batch(act.batch_id, false, UNAVAILABLE_TEXT)
+        } else {
+            app.set_error(UNAVAILABLE_TEXT)
+        }
         return
     }
     let saved: bool = act.kind == "run"
@@ -128,11 +135,23 @@ priv fn start_run(mut app: studio_ui.StudioApp, mut w: WebResults, act: studio_u
         w.schema_changes.push(id)
     }
     w.send(result_session.Command { kind: "start", id, request: .Some(move req) })
-    app.begin_run(id, app.clock_ms, act.target_page)
+    if act.hidden {
+        let _registered: bool = app.batch_started(act.batch_id, id)
+    } else if act.batch_id != 0u64 {
+        let _started: bool = app.begin_batch_final(act.batch_id, id, app.clock_ms, act.target_page)
+    } else {
+        app.begin_run(id, app.clock_ms, act.target_page)
+    }
 }
 
 priv fn cancel_run(mut app: studio_ui.StudioApp, mut w: WebResults) {
     let (wi, ti): (u64, u64) = active_tab_at(app)
+    if app.workspaces[wi].tabs[ti].batch.is_some() {
+        if app.cancel_batch(wi, ti) is .Some(id) {
+            w.send(result_session.Command { kind: "stop", id })
+        }
+        return
+    }
     let (id, rows): (u64, u64) = match app.workspaces[wi].tabs[ti].run {
         .Some(r) => (r.id, r.rows)
         .None => return
@@ -197,6 +216,8 @@ pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
             start_run(mut app, mut w, act)
         } else if act.kind == "cancel_run" {
             cancel_run(mut app, mut w)
+        } else if act.kind == "stop_result" {
+            w.send(result_session.Command { kind: "stop", id: act.result_id })
         } else if act.kind == "search_result" {
             start_search(mut app, mut w)
         } else if act.kind == "inspect_cell" {
@@ -288,6 +309,19 @@ priv fn end_state(name: str) -> studio_ui.ResultState {
 pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move ev: result_session.Event) {
     let now: u64 = app.clock_ms
     let (wi, ti): (u64, u64) = active_tab_at(app)
+    if app.is_batch_result(ev.id) {
+        if ev.kind == "ended" {
+            let state: studio_ui.ResultState = end_state(ev.state)
+            let ok: bool = state == .Complete
+            let others: Vec<u64> = [i for i in w.schema_changes if i != ev.id]
+            if others.len() != w.schema_changes.len() && state == .Complete {
+                app.pending_actions.push(studio_ui.PendingAction { kind: "load_schema" })
+            }
+            w.schema_changes = move others
+            app.finish_hidden_run(ev.id, ok, ev.detail)
+        }
+        return
+    }
     if ev.kind == "described" {
         app.note_run_columns(ev.id, ev.columns)
     } else if ev.kind == "scanned" {
