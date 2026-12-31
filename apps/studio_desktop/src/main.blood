@@ -996,7 +996,7 @@ pub fn main() -> u8 {
                 }
                 let kid: str = pqc.derive_key_id(.Level3, raw_kp.public_key.bytes.view_of())
                 let keys: pqc.SharedDsaKeys = pqc.SharedDsaKeys.from_keypair(raw_kp.with_key_id(kid))
-                let profiles: engine_router.ConfiguredProfiles = engine_router.ConfiguredProfiles {}
+                let profiles: engine_router.ConfiguredProfiles = engine_router.ConfiguredProfiles { public_datasets: true }
                 let manager: engine_router.RuntimeConnectionManager = engine_router.RuntimeConnectionManager.from_memory(
                     move keys,
                     empty_placeholder_store(),

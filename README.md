@@ -20,6 +20,16 @@ for architecture decisions and current project status.
 — native SQL for macOS, direct PostgreSQL and ClickHouse connections, expression filters,
 and ClickHouse-yellow neon.
 
+## Charts and the public datasets
+
+The **Chart** tab draws any result that has a number column. Above the chart it shows how much
+ClickHouse read and how long it took. A chart uses at most the first 2,000 rows.
+
+To try it on more than a billion rows, choose **Trillion Rows (public)** in the service menu and run
+one of the four queries that open. They run on the public, read-only server at
+[trillionrows.com](https://trillionrows.com/). Studio Desktop always lists this service. The server
+lists it only when started with `--allow-runtime-dsn`.
+
 ## Install Studio Desktop (macOS and Linux)
 
 On an Apple Silicon Mac (macOS 15+, Xcode Command Line Tools) or Linux (x86-64 or arm64):

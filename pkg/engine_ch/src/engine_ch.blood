@@ -801,10 +801,33 @@ priv fn post_sql(
     }
 
     if resp.status < 200u16 || resp.status >= 300u16 {
-        fail engine.Error.QueryFailed("ClickHouse HTTP error (status ${resp.status})")
+        // The code says what went wrong without repeating the server's message, which can hold secrets.
+        let code: str = match resp.header("X-ClickHouse-Exception-Code") {
+            .Some(c) if is_error_code(c) => ", code $c"
+            _ => ""
+        }
+        fail engine.Error.QueryFailed("ClickHouse HTTP error (status ${resp.status}$code)")
     }
     resp.body
 }
+
+priv fn is_error_code(text: str) -> bool {
+    if text.is_empty() || text.len() > 5u64 { return false }
+    for i in 0u64..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn has_error_code(msg: str, codes: [str]) -> bool {
+    for c in codes {
+        if msg.ends_with(", code $c)") { return true }
+    }
+    false
+}
+
+/// UNKNOWN_TABLE and UNKNOWN_DATABASE.
+priv const MISSING_CODES: [str; 2] = ["60", "81"]
 
 priv fn cell_as_text(cell: domain.CellValue, field_name: str) -> str fails { engine.Error } {
     match cell {
@@ -1128,7 +1151,14 @@ pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine nee
     }
 
     fn list_queries() -> Vec<domain.SavedQuery> fails { engine.Error } {
-        let body: Vec<u8> = post_sql(config, LIST_QUERIES_SQL, JSON_COMPACT_FORMAT, [])?
+        let body: Vec<u8> = post_sql(config, LIST_QUERIES_SQL, JSON_COMPACT_FORMAT, []) catch {
+            engine.Error.QueryFailed(msg) => {
+                // Users who cannot create the table have no saved queries.
+                if has_error_code(msg, MISSING_CODES) { return [] }
+                fail engine.Error.QueryFailed(msg.clone())
+            }
+            err => fail err
+        }
         let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
         let latest: Vec<domain.SavedQuery> = []
         for row in res.rows {

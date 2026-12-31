@@ -32,6 +32,8 @@ pub struct KillJob {
 pub enum JobEvent {
     Described { id: u64, columns: Vec<domain.ColumnMeta>, schema: arrow.Schema }
     Batch { id: u64, entry: result_store.BatchEntry }
+    /// What the database read, sent with the first rows.
+    Scanned { id: u64, stats: studio_ui.ScanStats }
     /// A small result that arrived in one piece.
     Inline { id: u64, result: domain.QueryResult, store: result_store.SpillStore }
     Ended { id: u64, state: studio_ui.ResultState, detail: str }
@@ -214,7 +216,7 @@ priv fn stream_arrow(
             return .Failed("Could not reach ClickHouse: ${err.describe()}")
         }
     }
-    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
     if status < 200u16 || status >= 300u16 {
         let text: str = read_error_body(move body)
         if stop() is .Some(kind) {
@@ -232,6 +234,9 @@ priv fn stream_arrow(
             kill_query(KillJob { query_id: job.query_id.clone(), cfg: job.cfg.clone() })
             return if io_is_disk_full(err) { .DiskFull } else { .Failed(format_store_error(err)) }
         }
+    }
+    if headers.get("X-ClickHouse-Summary") is .Some(raw) {
+        if studio_ui.parse_scan_stats(raw) is .Some(stats) { emit(JobEvent.Scanned { id: job.id, stats }) }
     }
     let framer: result_store.ArrowFramer = result_store.ArrowFramer.new()
     let end: StreamEnd = loop {

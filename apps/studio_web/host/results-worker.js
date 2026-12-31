@@ -134,6 +134,7 @@ async function runQuery(id, body) {
       finish(reply.status, await reply.text());
       return;
     }
+    withBytes(enc.encode(reply.headers.get("X-ClickHouse-Summary") || ""), (p, n) => ex.results_scanned(session, id, p, n));
     const reader = reply.body.getReader();
     let since = performance.now();
     while (true) {
