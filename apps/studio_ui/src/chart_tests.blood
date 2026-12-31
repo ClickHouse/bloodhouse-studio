@@ -150,6 +150,14 @@ test "a chart waits for its own rows instead of drawing a page of the table" {
     let (ids, rows): (Vec<u64>, Vec<Vec<domain.CellValue>>) = page_of(0u64, CHART_MAX_ROWS)
     app.set_page(0u64, 0u64, ids.clone(), move rows)
     assert app.active_tab_view().chart_wait().is_none()
+    // Search matches are other rows, even when the first one is the same.
+    app.set_search(0u64, 0u64, .Some(SearchState { hits: [i * 2u64 for i in 0u64..1_900u64], scanned: 5_000u64, done: true }))
+    assert app.active_tab_view().chart_wait() == .Some("Loading rows…")
+    app.set_search(0u64, 0u64, .None)
+    // Rows added after the loaded ones do not take the chart away.
+    let (few, some): (Vec<u64>, Vec<Vec<domain.CellValue>>) = page_of(0u64, 500u64)
+    app.set_page(0u64, 0u64, move few, move some)
+    assert app.active_tab_view().chart_wait().is_none()
     // A read that failed is not still loading.
     app.fail_page(0u64, 0u64, move ids, "disk error")
     assert app.active_tab_view().chart_wait() == .Some("The rows for this chart could not be read.")

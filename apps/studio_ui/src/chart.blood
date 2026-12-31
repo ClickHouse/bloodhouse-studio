@@ -490,9 +490,10 @@ pub fn QueryTab.chart_wait(tab: QueryTab) -> Option<str> {
         let unread: bool = !wanted.is_empty() && (match tab.result { .Some(r) => r.rows.is_empty(), .None => true })
         return if unread { .Some("The rows for this chart could not be read.") } else { .None }
     }
-    // More than a table page was loaded for a chart. It stays while rows are added to it.
-    if p.window.len() > GRID_PAGE_SIZE && !wanted.is_empty() && p.window[0] == wanted[0] { return .None }
-    .Some("Loading rows…")
+    // More than a table page was loaded for a chart. It stays while rows are only added after it, but a
+    // search picks other rows.
+    let grew: bool = p.window.len() > GRID_PAGE_SIZE && p.window.len() < wanted.len() && wanted[0u64..p.window.len()] == p.window[0u64..p.window.len()]
+    if grew { .None } else { .Some("Loading rows…") }
 }
 
 priv fn draw_chart<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, visual: RunVisual, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
