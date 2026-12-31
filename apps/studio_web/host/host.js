@@ -25,6 +25,7 @@ const KEY_PAGE_DOWN = 18;
 
 const MAX_QUADS = 8192;
 const MAX_RUNS = 8192;
+const MAX_STROKES = 8192;
 const MAX_TEXT = 262144;
 const ACTION_CAP = 1024 * 1024;
 const CONNECTION_TIMEOUT_MS = 10000;
@@ -204,6 +205,42 @@ function rasterizeTextLayer(offscreen, ctx, memBuf, runsPtr, runCount, runStride
     } else {
       ctx.fillText(text, drawX, drawY);
     }
+    ctx.restore();
+    drawn++;
+  }
+  return drawn;
+}
+
+// Draws icon lines and curves onto a text layer that rasterizeTextLayer has just cleared.
+function drawStrokes(ctx, memBuf, ptr, count, stride, wantOverlay, clipAt) {
+  if (count === 0) return 0;
+  const dv = new DataView(memBuf, ptr, count * stride);
+  let drawn = 0;
+  ctx.lineCap = "round";
+  for (let i = 0; i < count; i++) {
+    const b = i * stride;
+    const f = (at) => dv.getFloat32(b + at, true);
+    const half = (at) => f16ToF32(dv.getUint16(b + at, true));
+    const overlay = (dv.getUint32(b + 56, true) & 4) !== 0;
+    // Only lines (0) and quadratic curves (1) are used; arcs (2) store different values.
+    if (overlay !== wantOverlay || dv.getUint32(b + 60, true) > 1) continue;
+    const alpha = half(46);
+    if (alpha <= 0.001) continue;
+    const [r, g, bl] = [40, 42, 44].map((at) => Math.round(linToSrgb(half(at) / alpha) * 255));
+    const clipIndex = dv.getUint32(b + 48, true);
+    const clip = clipIndex === 0xffffffff ? null : clipAt(clipIndex);
+    ctx.save();
+    if (clip) {
+      ctx.beginPath();
+      ctx.rect(clip[0], clip[1], clip[2], clip[3]);
+      ctx.clip();
+    }
+    ctx.strokeStyle = `rgba(${r},${g},${bl},${Math.min(1, alpha).toFixed(3)})`;
+    ctx.lineWidth = f(24) * 2;
+    ctx.beginPath();
+    ctx.moveTo(f(0), f(4));
+    ctx.quadraticCurveTo(f(8), f(12), f(16), f(20));
+    ctx.stroke();
     ctx.restore();
     drawn++;
   }
@@ -586,6 +623,8 @@ async function boot() {
   const headerPtr = alloc(headerWords * 4);
   const quadsPtr = alloc(MAX_QUADS * quadStride);
   const runsPtr = alloc(MAX_RUNS * runStride);
+  const strokeStride = ex.studio_stroke_stride() >>> 0;
+  const strokesPtr = alloc(MAX_STROKES * strokeStride);
   const textPtr = alloc(MAX_TEXT);
   const clipStride = ex.studio_clip_stride() >>> 0;
   const clipsPtr = alloc(MAX_CLIPS * clipStride);
@@ -885,9 +924,24 @@ async function boot() {
 
   async function refreshSchema() {
     try {
-      const r = await timedFetch("/api/v1/schema", { headers: authHeaders() });
+      const r = await timedFetch("/api/v1/tables", { headers: authHeaders() });
       if (r.ok) writeBytes(ex.studio_ingest_schema, await r.text());
     } catch {}
+  }
+
+  async function loadColumns({ database, name, expected_epoch }) {
+    let reply;
+    try {
+      const query = new URLSearchParams({ schema: database, table: name });
+      const r = await timedFetch(`/api/v1/columns?${query}`, { headers: authHeaders() });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      reply = await r.text();
+    } catch (err) {
+      reply = JSON.stringify({ epoch: expected_epoch, schema: database, table: name, columns: [], error: err.message || "no connection" });
+    }
+    writeBytes(ex.studio_ingest_columns, reply);
+    render(EV_TICK, 0, 0, 0);
+    drainActions();
   }
 
   function copyClipboardSync(text) {
@@ -1177,12 +1231,15 @@ async function boot() {
             await refreshServices();
           } else if (act.kind === "load_schema") {
             await refreshSchema();
+          } else if (act.kind === "load_columns") {
+            // Not awaited, so other work does not wait for it.
+            loadColumns(act);
           } else if (act.kind === "open_connection_dialog") {
             syncDialog();
           } else if (act.kind === "load_all") {
             const [qRes, sRes] = await Promise.all([
               fetch("/api/v1/queries", { headers: authHeaders() }),
-              fetch("/api/v1/schema", { headers: authHeaders() }),
+              fetch("/api/v1/tables", { headers: authHeaders() }),
             ]);
             if (qRes.ok) writeBytes(ex.studio_ingest_queries, await qRes.text());
             if (sRes.ok) writeBytes(ex.studio_ingest_schema, await sRes.text());
@@ -1378,6 +1435,8 @@ async function boot() {
     const copiedR = rCount > 0 ? (ex.studio_copy_runs(handle, runsPtr, rCount) >>> 0) : 0;
     const copiedT = tBytes > 0 ? (ex.studio_copy_text(handle, textPtr, tBytes) >>> 0) : 0;
 
+    const sCount = Math.min(hdr[7], MAX_STROKES);
+    const copiedS = sCount > 0 ? (ex.studio_copy_strokes(handle, strokesPtr, sCount) >>> 0) : 0;
     const cCount = Math.min(hdr[9], MAX_CLIPS);
     const copiedC = cCount > 0 ? (ex.studio_copy_clips(handle, clipsPtr, cCount) >>> 0) : 0;
     const clipAt = (i) => (i < copiedC ? new Float32Array(ex.memory.buffer, clipsPtr + i * clipStride, 4) : null);
@@ -1385,8 +1444,10 @@ async function boot() {
     const quads = copiedQ > 0
       ? unpackBloodQuads(ex.memory.buffer, quadsPtr, copiedQ, quadStride, clipAt)
       : { base: new Float32Array(0), baseCount: 0, overlay: new Float32Array(0), overlayCount: 0 };
-    const baseTextCount = rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), false, clipAt);
-    const overlayTextCount = rasterizeTextLayer(overlayTextCanvas, overlayTextCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), true, clipAt);
+    const baseTextCount = rasterizeTextLayer(textCanvas, textCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), false, clipAt) +
+      drawStrokes(textCtx, ex.memory.buffer, strokesPtr, copiedS, strokeStride, false, clipAt);
+    const overlayTextCount = rasterizeTextLayer(overlayTextCanvas, overlayTextCtx, ex.memory.buffer, runsPtr, copiedR, runStride, textPtr, copiedT, vw, vh, dpr(), true, clipAt) +
+      drawStrokes(overlayTextCtx, ex.memory.buffer, strokesPtr, copiedS, strokeStride, true, clipAt);
     renderer.draw({
       baseData: quads.base,
       baseCount: quads.baseCount,
@@ -2027,8 +2088,9 @@ async function boot() {
     const y = e.clientY - rect.top;
     if (e.pointerType === "touch") {
       touchDrag = { id: e.pointerId, startX: x, startY: y, lastX: x, lastY: y, scrolled: false };
-      try { canvas.setPointerCapture(e.pointerId); } catch {}
     }
+    // Keeps a drag, such as the results scrollbar, going when the pointer leaves the canvas.
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
     const mods = e.shiftKey ? 2 : 0;
     render(EV_MOVE, mods, pt16(x), pt16(y));
     render(EV_DOWN, mods, pt16(x), pt16(y));

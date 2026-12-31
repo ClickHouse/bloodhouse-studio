@@ -330,6 +330,8 @@ pub fn StudioApp.find_run(app: StudioApp, id: u64) -> Option<(u64, u64)> {
 pub fn StudioApp.live_results(app: StudioApp) -> Vec<u64> {
     let out: Vec<u64> = []
     for ws in app.workspaces {
+        if ws.columns.ready is .Some(id) { out.push(id) }
+        if ws.columns.loading is .Some(id) { out.push(id) }
         for tab in ws.tabs {
             if tab.store_id is .Some(id) {
                 out.push(id)
@@ -355,11 +357,12 @@ priv fn adopt_run(mut app: StudioApp, wi: u64, ti: u64, now: u64) {
     run.adopted = true
     app.workspaces[wi].tabs[ti].store_id = .Some(run.id)
     app.workspaces[wi].tabs[ti].paged = .Some(PagedInfo { total_rows: run.rows, bytes: run.bytes, state: .Streaming })
+    reset_grid_for(mut app, wi, ti, run.columns)
     app.workspaces[wi].tabs[ti].result = .Some(domain.QueryResult { columns: run.columns.clone(), rows: [], row_count: run.rows })
+    fit_columns(mut app, wi, ti)
     app.workspaces[wi].tabs[ti].result_search = ""
     app.workspaces[wi].tabs[ti].result_json = ""
     app.workspaces[wi].tabs[ti].json_revision += 1u64
-    app.workspaces[wi].tabs[ti].col_offset = if run.target_page > 0u64 { app.workspaces[wi].tabs[ti].col_offset } else { 0u64 }
     app.workspaces[wi].tabs[ti].row_page = run.target_page
     app.workspaces[wi].tabs[ti].exec_ms = .None
     app.workspaces[wi].tabs[ti].run = .Some(move run)
@@ -517,6 +520,7 @@ pub fn StudioApp.set_page(mut app: StudioApp, wi: u64, ti: u64, move window: Vec
     if move std.mem.replace(mut app.workspaces[wi].tabs[ti].result, .None) is .Some(r) {
         r.rows = move rows
         app.workspaces[wi].tabs[ti].result = .Some(move r)
+        fit_columns(mut app, wi, ti)
     }
     if move std.mem.replace(mut app.workspaces[wi].tabs[ti].paged, .None) is .Some(p) {
         p.window = move window
@@ -674,7 +678,7 @@ priv fn draw_loading_bar<M>(s: StudioApp, tab: QueryTab, visual: RunVisual, widt
 }
 
 /// Placeholder rows with the same height and column widths as real ones.
-priv fn draw_skeleton_rows<M>(s: StudioApp, label: str, cols: u64, col_w: f32, row_num_w: f32, label_st: ui.StyleId, mut v: ui.View<M>) {
+priv fn draw_skeleton_rows<M>(s: StudioApp, label: str, cols: Vec<f32>, row_num_w: f32, label_st: ui.StyleId, mut v: ui.View<M>) {
     let pulse: f32 = if s.reduced_motion {
         0.5
     } else {
@@ -691,8 +695,9 @@ priv fn draw_skeleton_rows<M>(s: StudioApp, label: str, cols: u64, col_w: f32, r
         for ri in 0u64..9u64 {
             v.row("sk_row_$ri", ui.Box { w: .Fill, h: .Fixed { pt: 25.0 }, gap: 0.0, align: .Center }) { mut v =>
                 v.spacer("sk_num_$ri", .Fixed { pt: row_num_w + 8.0 }, .Fixed { pt: 9.0 })
-                for ci in 0u64..cols {
-                    let w: f32 = std.num.max((col_w - 16.0) * widths[(ri * 2u64 + ci) % 5u64], 12.0)
+                for ci in 0u64..cols.len() {
+                    let col_w: f32 = cols[ci]
+                    let w: f32 = std.num.min(std.num.max((col_w - 16.0) * widths[(ri * 2u64 + ci) % 5u64], 12.0), col_w)
                     v.row("sk_${ri}_${ci}", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 9.0 }, style: bone }) { mut _v => }
                     v.spacer("sk_g_${ri}_${ci}", .Fixed { pt: std.num.max(col_w - w, 0.0) }, .Fixed { pt: 9.0 })
                 }

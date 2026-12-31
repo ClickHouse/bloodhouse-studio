@@ -1091,9 +1091,11 @@ priv fn send_work(
 ) {
     let stops: Vec<StopRequest> = sess.stops.clone()
     let seq: u64 = sess.search_seq
+    let columns_seq: u64 = sess.columns_seq
     std.sync.Shared.with_mutex(control) { mut c =>
         c.stops = stops.clone()
         c.search_seq = seq
+        c.columns_seq = columns_seq
     }
     for req in move std.mem.replace(mut sess.outbox, []) {
         match move req {

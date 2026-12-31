@@ -168,7 +168,7 @@ test "paging works while streaming and one page past the end waits for rows" {
     let waiting: QueryTab = app.active_tab_view()
     assert waiting.row_page == 2u64 && waiting.page_rows().is_empty()
     let scene: ui.Scene<Msg> = frame(app)
-    assert scene.rect_of(results_key().child("grid_rows").child("skeleton")).is_some()
+    assert scene.rect_of(results_key().child("grid_wrap").child("grid_rows").child("skeleton")).is_some()
 
     app.note_run_progress(1u64, 200u64, 900u64, 200u64)
     let ready: Vec<u64> = app.active_tab_view().page_rows()
@@ -196,7 +196,7 @@ test "a released tab still shows its last page and reloads to the same page" {
     let tab: QueryTab = app.active_tab_view()
     assert tab.row_page == 1u64 && tab.result_search.is_empty()
     let scene: ui.Scene<Msg> = frame(app)
-    let grid: ui.Id = results_key().child("grid_rows")
+    let grid: ui.Id = results_key().child("grid_wrap").child("grid_rows").child("grid_body").child("grid_clip")
     assert scene.rect_of(grid.child("gr_0")).is_some() && scene.rect_of(grid.child("gr_49")).is_some()
     assert scene.rect_of(results_key().child("res_notice").child("res_notice_btn")).is_some()
     assert scene.rect_of(results_key().child("res_footer").child("row_pager")).is_none()

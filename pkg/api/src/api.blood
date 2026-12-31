@@ -6,6 +6,8 @@ priv const ROUTE_SAVE_QUERY: u32 = 3u32
 priv const ROUTE_EXPLAIN_QUERY: u32 = 4u32
 priv const ROUTE_SCHEMA: u32 = 5u32
 priv const ROUTE_SCHEMA_ENGINE: u32 = 6u32
+priv const ROUTE_TABLES: u32 = 42u32
+priv const ROUTE_COLUMNS: u32 = 43u32
 priv const ROUTE_OPENAPI: u32 = 7u32
 pub const ROUTE_STREAM_QUERY: u32 = 40u32
 pub const ROUTE_CANCEL_QUERY: u32 = 41u32
@@ -279,6 +281,15 @@ pub struct QueryListResponse {
 pub struct SchemaResponse {
     pub engine: str
     pub tables: Vec<domain.TableMeta>
+}
+
+/// Columns of one table. `epoch` tells the caller which connection answered.
+@derive(Eq, Show, std.Json)
+pub struct ColumnsResponse {
+    pub epoch: u64
+    pub schema: str
+    pub table: str
+    pub columns: Vec<domain.ColumnMeta>
 }
 
 @derive(Eq, Show, std.Json)
@@ -1668,6 +1679,49 @@ priv fn handle_schema(engine_param: Option<str>) -> http.Response needs { engine
     }
 }
 
+/// Every table without its columns. Studio asks for those one table at a time.
+priv fn handle_tables() -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        let tables: Vec<domain.TableMeta> = try {
+            engine.ConnectionRouter.list_tables(pin)?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+        http.Response.json(200u16, SchemaResponse { engine: engine_slug(pin.scope.engine), tables })
+    } catch {
+        e => error_response(e)
+    }
+}
+
+priv fn handle_columns(req: http.Request) -> http.Response needs { engine.ConnectionRouter } {
+    try {
+        let pairs: Vec<(str, str)> = http.parse_query_pairs(std.text.from_utf8_lossy(req.query())) catch {
+            _ => fail Error.BadRequest("invalid query string")
+        }
+        let schema: str = ""
+        let table: str = ""
+        for p in pairs {
+            if p.0 == "schema" { schema = p.1.clone() }
+            if p.0 == "table" { table = p.1.clone() }
+        }
+        if table.is_empty() {
+            fail Error.BadRequest("missing table")
+        }
+        let pin: engine.ConnectionPin = acquire_pin_mapped()?
+        defer engine.ConnectionRouter.release_pin(move pin)
+        let columns: Vec<domain.ColumnMeta> = try {
+            engine.ConnectionRouter.table_columns(pin, schema, table)?
+        } catch {
+            e => fail map_engine_error(e)
+        }
+        http.Response.json(200u16, ColumnsResponse { epoch: pin.scope.epoch, schema, table, columns })
+    } catch {
+        e => error_response(e)
+    }
+}
+
 priv fn handle_auth_token(
     req: http.Request,
     security: SecurityConfig,
@@ -1837,6 +1891,8 @@ pub layer Gateway(
         b.add_with_plan(.Post, "/api/v1/queries/cancel", ROUTE_CANCEL_QUERY, .Worker {})?
         b.add_with_plan(.Get, "/api/v1/schema", ROUTE_SCHEMA, .Worker {})?
         b.add_with_plan(.Get, "/api/v1/schema/{engine}", ROUTE_SCHEMA_ENGINE, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/tables", ROUTE_TABLES, .Worker {})?
+        b.add_with_plan(.Get, "/api/v1/columns", ROUTE_COLUMNS, .Worker {})?
         b.add_with_plan(.Get, "/api/v1/openapi.json", ROUTE_OPENAPI, .Worker {})?
         b.add_with_plan(.Post, "/api/v1/auth/token", ROUTE_AUTH_TOKEN, .Worker {})?
         b.add_with_plan(.Get, "/q/{engine}/{name}", ROUTE_EXEC_GET, .Worker {})?
@@ -1894,6 +1950,8 @@ pub layer Gateway(
             ROUTE_STREAM_QUERY | ROUTE_CANCEL_QUERY => http.Response.json(501u16, ErrorBody { code: "not_supported", message: "this server cannot stream results" })
             ROUTE_SCHEMA => handle_schema(.None)
             ROUTE_SCHEMA_ENGINE => handle_schema(req.param(0))
+            ROUTE_TABLES => handle_tables()
+            ROUTE_COLUMNS => handle_columns(req)
             ROUTE_OPENAPI => {
                 try {
                     let pin: engine.ConnectionPin = acquire_pin_mapped()?

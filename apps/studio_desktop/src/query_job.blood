@@ -17,6 +17,8 @@ pub struct QueryJob {
 
 pub struct SearchJob {
     pub id: u64
+    /// Searches the stored column list for the sidebar instead of a query's result.
+    pub columns: bool = false
     pub seq: u64
     pub needle: str
     pub file: result_store.PagedFile

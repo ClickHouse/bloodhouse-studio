@@ -242,6 +242,9 @@ priv fn emit_relations_aliases(
     }
 }
 
+/// Suggestions narrow as the user types, so a longer list would only cost time.
+priv const MAX_TABLE_ITEMS: u64 = 500u64
+
 priv fn emit_tables_in_database(
     mut items: Vec<CompletionItem>,
     mut seen: Vec<str>,
@@ -251,22 +254,25 @@ priv fn emit_tables_in_database(
     start: u64,
     end: u64,
 ) {
-    for tbl in catalog.tables {
-        if !database.is_empty() && !eq_ignore_ascii_case(tbl.database, database) {
-            continue
+    // Names starting with the prefix go first, so the limit drops the weaker matches.
+    for pass in 0u64..2u64 {
+        for tbl in catalog.tables {
+            if items.len() >= MAX_TABLE_ITEMS { return }
+            let tier: u32 = match_tier(tbl.name, prefix)
+            if tier > 2u32 || (tier == 2u32) != (pass == 1u64) { continue }
+            if !database.is_empty() && !eq_ignore_ascii_case(tbl.database, database) { continue }
+            push_item(
+                mut items,
+                mut seen,
+                tbl.name,
+                .Table,
+                if tbl.database.is_empty() { "Table" } else { tbl.database.clone() },
+                quote_identifier(tbl.name),
+                prefix,
+                start,
+                end,
+            )
         }
-        let detail: str = if tbl.database.is_empty() { "Table" } else { tbl.database.clone() }
-        push_item(
-            mut items,
-            mut seen,
-            tbl.name,
-            .Table,
-            detail,
-            quote_identifier(tbl.name),
-            prefix,
-            start,
-            end,
-        )
     }
 }
 
@@ -291,10 +297,12 @@ priv fn emit_databases(
             end,
         )
     }
+    let last: str = ""
     for tbl in catalog.tables {
-        if tbl.database.is_empty() {
+        if tbl.database.is_empty() || tbl.database == last {
             continue
         }
+        last = tbl.database.clone()
         push_item(
             mut items,
             mut seen,

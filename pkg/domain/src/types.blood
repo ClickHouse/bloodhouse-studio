@@ -81,6 +81,15 @@ pub struct TableMeta {
     pub schema: str
     pub name: str
     pub columns: Vec<ColumnMeta>
+    /// Storage engine such as MergeTree, or View. Empty when the Engine has no such notion.
+    pub table_engine: str = ""
+    /// Set when `columns` was left out and has to be asked for separately.
+    pub partial: bool = false
+}
+
+/// Whether the table belongs to the database server itself instead of the user.
+pub fn TableMeta.is_system(t: TableMeta) -> bool {
+    t.schema == "pg_catalog" || t.schema == "information_schema" || t.schema == "INFORMATION_SCHEMA" || t.schema == "system"
 }
 
 @derive(Eq, Show, std.Json)

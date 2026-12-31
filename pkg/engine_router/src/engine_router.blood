@@ -1101,6 +1101,62 @@ priv fn dispatch_introspect(
     }
 }
 
+priv fn dispatch_list_tables(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+) -> Result<Vec<domain.TableMeta>, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.list_tables()
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.list_tables()
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.list_tables()
+            }
+        }
+    }
+}
+
+priv fn dispatch_table_columns(
+    live: LiveBackend,
+    keys: pqc.SharedDsaKeys,
+    schema: str,
+    table: str,
+) -> Result<Vec<domain.ColumnMeta>, engine.Error> needs { http.Call, pqc.PqcCrypto, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match live {
+        .Postgres(pg) => {
+            let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(keys.share())
+            provide { sql.pg.Pooled(pg.pool) } {
+                provide { engine_pg.PostgresWithNotify(move kr) } {
+                    try engine.QueryEngine.table_columns(schema, table)
+                }
+            }
+        }
+        .ClickHouse(ch) => {
+            let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(keys.share())
+            provide { engine_ch.ClickHouse(ch.config.clone(), move kr) } {
+                try engine.QueryEngine.table_columns(schema, table)
+            }
+        }
+        .Memory(mem) => {
+            provide { engine.QueryEngine.Memory(mem.store.share()) } {
+                try engine.QueryEngine.table_columns(schema, table)
+            }
+        }
+    }
+}
+
 priv fn dispatch_explain(
     live: LiveBackend,
     keys: pqc.SharedDsaKeys,
@@ -1303,6 +1359,24 @@ pub layer DynamicRouter(
         defer release_backend(move backend)
         let res: Result<Vec<domain.TableMeta>, engine.Error> = Shared.with(backend) { live =>
             dispatch_introspect(live, manager.keys)
+        }
+        res?
+    }
+
+    fn list_tables(pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<Vec<domain.TableMeta>, engine.Error> = Shared.with(backend) { live =>
+            dispatch_list_tables(live, manager.keys)
+        }
+        res?
+    }
+
+    fn table_columns(pin: engine.ConnectionPin, schema: str, table: str) -> Vec<domain.ColumnMeta> fails { engine.Error } {
+        let backend: Shared<LiveBackend> = resolve_pinned_backend(manager, pin)?
+        defer release_backend(move backend)
+        let res: Result<Vec<domain.ColumnMeta>, engine.Error> = Shared.with(backend) { live =>
+            dispatch_table_columns(live, manager.keys, schema, table)
         }
         res?
     }

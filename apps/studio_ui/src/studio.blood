@@ -3,7 +3,7 @@ namespace studio_ui
 priv const MOBILE_BREAKPOINT_PT: f32 = 640.0
 priv const COMPACT_DESKTOP_MAX_PT: f32 = 850.0
 priv const COMPACT_SIDEBAR_W: f32 = 170.0
-priv const DESKTOP_SIDEBAR_W: f32 = 225.0
+priv const DESKTOP_SIDEBAR_W: f32 = 240.0
 priv const TOP_TAB_BAR_H: f32 = 36.0
 priv const TOOLBAR_H: f32 = 44.0
 priv const PARAM_BAR_H: f32 = 32.0
@@ -106,7 +106,7 @@ pub enum Msg {
     ClearResultSearch
     SetMobileTab(MobileTab)
     RefreshSchema
-    SelectDb(i64)
+    ToggleDatabase(u64)
     ToggleTable(u64)
     InsertColumn(u64, u64)
     PreviewTable(u64)
@@ -128,8 +128,12 @@ pub enum Msg {
     CopyResult
     BlurInput
     SetResultTab(ResultTab)
-    PrevCols
-    NextCols
+    /// Distance, and the height of the tree on screen.
+    ScrollTree(f32, f32)
+    ScrollGridBy(f32)
+    GrabGridBar(f32)
+    DragGridBar(f32)
+    ReleaseGridBar
     PrevPage
     NextPage
     InspectCell(u64, u64)
@@ -220,7 +224,9 @@ pub struct QueryTab {
     pub result_search: str
     pub result_tab: ResultTab
     pub exec_ms: Option<u64>
-    pub col_offset: u64
+    /// How far the columns are scrolled sideways, in points.
+    pub grid_x: f32 = 0.0
+    pub col_widths: Vec<f32> = []
     pub row_page: u64
     pub status_text: str
     pub is_error: bool
@@ -266,9 +272,16 @@ pub struct ConnectionWorkspace {
     pub target_summary: str
     pub tables: Vec<domain.TableMeta>
     pub catalog: sql_intel.CatalogSnapshot
-    pub selected_db: Option<str>
     pub expanded_dbs: Vec<str>
     pub expanded_tables: Vec<str>
+    pub columns: ColumnList = ColumnList {}
+    /// Tables whose columns were asked for and have not arrived.
+    pub columns_asked: Vec<str> = []
+    /// Position of each table, by schema and name.
+    pub table_index: Map<str, u64> = Map.new()
+    pub tree_y: f32 = 0.0
+    /// Height of the tree on screen, known once it was scrolled.
+    pub tree_h: f32 = 0.0
     pub resource_search: str
     pub queries: Vec<domain.SavedQuery>
     pub query_titles: Vec<QueryTitle>
@@ -337,12 +350,16 @@ pub struct StudioApp {
     pub pending_actions: Vec<PendingAction>
     pub param_cursor: u64
     pub completion_open: bool
+    /// Completion opens again once the columns it needs arrive.
+    pub completion_waits: bool = false
     pub completion_items: Vec<sql_intel.CompletionItem>
     pub completion_selected: u64
     pub completion_start: u64
     pub completion_end: u64
     pub cell_menu: Option<CellMenuState> = .None
     pub column_menu: Option<ColumnMenuState> = .None
+    /// Where inside the scrollbar thumb the pointer holds it, while it is dragged.
+    pub grid_grab: Option<f32> = .None
     pub expression_editor: Option<ExpressionEditorState> = .None
     pub error_toast: Option<str> = .None
     /// Set by hosts that run queries in the background and report progress.
@@ -382,7 +399,6 @@ priv fn make_starter_tab(engine: domain.EngineKind, id: u64) -> QueryTab {
         result_search: ""
         result_tab: .Table
         exec_ms: .None
-        col_offset: 0u64
         row_page: 0u64
         status_text: "Ready"
         is_error: false
@@ -407,7 +423,6 @@ priv fn make_blank_tab(id: u64) -> QueryTab {
         result_search: ""
         result_tab: .Table
         exec_ms: .None
-        col_offset: 0u64
         row_page: 0u64
         status_text: "New query tab"
         is_error: false
@@ -421,6 +436,14 @@ priv fn catalog_default_database(engine: domain.EngineKind) -> str {
     }
 }
 
+priv fn catalog_columns(columns: Vec<domain.ColumnMeta>) -> Vec<sql_intel.CatalogColumn> {
+    let out: Vec<sql_intel.CatalogColumn> = Vec.with_capacity(columns.len())
+    for c in columns {
+        out.push(sql_intel.CatalogColumn { name: c.name.clone(), data_type: c.data_type.clone(), nullable: c.nullable })
+    }
+    out
+}
+
 priv fn build_catalog(
     engine: domain.EngineKind,
     tables: [domain.TableMeta],
@@ -429,18 +452,12 @@ priv fn build_catalog(
 ) -> sql_intel.CatalogSnapshot {
     let ctables: Vec<sql_intel.CatalogTable> = []
     for t in tables {
-        let cols: Vec<sql_intel.CatalogColumn> = []
-        for c in t.columns {
-            cols.push(sql_intel.CatalogColumn {
-                name: c.name.clone()
-                data_type: c.data_type.clone()
-                nullable: c.nullable
-            })
-        }
+        // Completion suggests the user's own tables only.
+        if t.is_system() { continue }
         ctables.push(sql_intel.CatalogTable {
             database: t.schema.clone()
             name: t.name.clone()
-            columns: move cols
+            columns: catalog_columns(t.columns)
         })
     }
     sql_intel.CatalogSnapshot {
@@ -469,7 +486,6 @@ priv fn make_workspace(
         target_summary: target_summary.clone()
         tables: []
         catalog: build_catalog(engine, [], 0u64, 0u64)
-        selected_db: .None
         expanded_dbs: []
         expanded_tables: []
         resource_search: ""
@@ -596,9 +612,10 @@ pub fn StudioApp.active_workspace_view(app: StudioApp) -> ConnectionWorkspace {
 }
 
 pub fn StudioApp.active_tab_view(app: StudioApp) -> QueryTab {
-    let ws: ConnectionWorkspace = app.active_workspace_view()
-    let ti: u64 = if ws.active_tab_idx < ws.tabs.len() { ws.active_tab_idx } else { 0u64 }
-    ws.tabs[ti].clone()
+    // Copies one tab instead of the whole workspace, which can hold very many tables.
+    let wi: u64 = if app.active_ws < app.workspaces.len() { app.active_ws } else { 0u64 }
+    let ti: u64 = if app.workspaces[wi].active_tab_idx < app.workspaces[wi].tabs.len() { app.workspaces[wi].active_tab_idx } else { 0u64 }
+    app.workspaces[wi].tabs[ti].clone()
 }
 
 pub fn engine_slug(kind: domain.EngineKind) -> str {
@@ -655,6 +672,8 @@ priv fn toggle_table_key_in_active(mut app: StudioApp, key: str) {
 priv fn distinct_databases(tables: [domain.TableMeta]) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0u64..tables.len() {
+        // Tables arrive grouped by database.
+        if !out.is_empty() && out[out.len() - 1u64] == tables[i].schema { continue }
         let db: str = tables[i].schema.clone()
         let seen: bool = for ex in out {
             if ex == db {
@@ -985,12 +1004,6 @@ pub fn truncate_text(raw: str, max_chars: u64) -> str {
     clean
 }
 
-priv fn truncate_for_width(raw: str, width_pt: f32, char_pt: f32) -> str {
-    let usable: f32 = if width_pt > 20.0 { width_pt - 16.0 } else { 20.0 }
-    let chars: u64 = (usable / char_pt).to_u64()
-    truncate_text(raw, if chars < 4u64 { 4u64 } else { chars })
-}
-
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
@@ -1067,27 +1080,6 @@ pub fn matching_row_indices(res: domain.QueryResult, filter: str) -> Vec<u64> {
         }
     }
     out
-}
-
-priv fn grid_metrics(app: StudioApp, total_cols: u64) -> (u64, f32, f32) {
-    let mobile: bool = app.is_mobile()
-    let compact: bool = app.is_compact_desktop()
-    let row_num_w: f32 = if mobile || compact { 34.0 } else { 42.0 }
-    let min_col_w: f32 = if mobile { 104.0 } else if compact { 108.0 } else { 136.0 }
-    let sb_w: f32 = app.sidebar_width()
-    let avail_w: f32 = if app.viewport_w - sb_w > 180.0 { app.viewport_w - sb_w } else { 180.0 }
-    let data_w: f32 = if avail_w - row_num_w > min_col_w { avail_w - row_num_w } else { min_col_w }
-    let max_vis_raw: u64 = (data_w / min_col_w).to_u64()
-    let max_vis: u64 = if max_vis_raw < 1u64 { 1u64 } else { max_vis_raw }
-    let vis_cols: u64 = if total_cols == 0u64 {
-        0u64
-    } else if total_cols < max_vis {
-        total_cols
-    } else {
-        max_vis
-    }
-    let col_w: f32 = if vis_cols > 0u64 { data_w / vis_cols.to_f32() } else { min_col_w }
-    (vis_cols, col_w, row_num_w)
 }
 
 pub fn result_tsv(res: domain.QueryResult) -> str {
@@ -1272,6 +1264,7 @@ priv fn completion_dialect(engine: domain.EngineKind) -> sql_intel.Dialect {
 }
 
 pub fn StudioApp.dismiss_completion(mut app: StudioApp) {
+    app.completion_waits = false
     if !app.completion_open && app.completion_items.is_empty() {
         return
     }
@@ -1351,6 +1344,7 @@ pub fn StudioApp.update_completion_for_typing(mut app: StudioApp) {
         ctx,
     )
     apply_completion_list(mut app, list)
+    request_mentioned_columns(mut app, wi, ctx)
 }
 
 pub fn StudioApp.invoke_completion(mut app: StudioApp) -> bool {
@@ -1380,6 +1374,7 @@ pub fn StudioApp.invoke_completion(mut app: StudioApp) -> bool {
         ctx,
     )
     apply_completion_list(mut app, list)
+    request_mentioned_columns(mut app, wi, ctx)
     app.completion_open
 }
 
@@ -2026,21 +2021,29 @@ pub fn StudioApp.apply_schema_json(mut app: StudioApp, raw: str) -> bool {
     let epoch: u64 = app.connection_epoch
     let engine: domain.EngineKind = app.workspaces[wi].engine
     let catalog: sql_intel.CatalogSnapshot = build_catalog(engine, decoded.view_of(), next_version, epoch)
+    let first_load: bool = app.workspaces[wi].tables.is_empty()
     app.workspaces[wi].tables = move decoded
     app.workspaces[wi].catalog = catalog
     app.dismiss_completion()
-    if app.workspaces[wi].selected_db is .Some(sel_db) {
-        let dbs: Vec<str> = distinct_databases(app.workspaces[wi].tables.view_of())
-        let still_exists: bool = for d in dbs {
-            if d == sel_db {
-                break true
-            }
-        } else {
-            false
+    index_tables(mut app, wi)
+    app.workspaces[wi].columns_asked = []
+    let any_partial: bool = for t in app.workspaces[wi].tables {
+        if t.partial { break true }
+    } else {
+        false
+    }
+    if any_partial {
+        app.workspaces[wi].columns.plain = false
+        app.pending_actions.push(PendingAction { kind: "load_column_list" })
+        // Open tables show their columns again without another click.
+        for ti in open_tables(app.workspaces[wi]) { let _asked: bool = request_columns(mut app, wi, ti) }
+    }
+    if first_load {
+        let own: Vec<str> = []
+        for t in app.workspaces[wi].tables {
+            if own.len() < 2u64 && !t.is_system() && !own.contains(t.schema) { own.push(t.schema.clone()) }
         }
-        if !still_exists {
-            app.workspaces[wi].selected_db = .None
-        }
+        if own.len() == 1u64 { app.workspaces[wi].expanded_dbs = move own }
     }
     true
 }
@@ -2109,13 +2112,14 @@ pub fn StudioApp.apply_result_at(mut app: StudioApp, wi: u64, ti: u64, move deco
     let cols: u64 = decoded.columns.len()
     let ms: Option<u64> = app.pending_exec_ms
     app.pending_exec_ms = .None
+    reset_grid_for(mut app, wi, ti, decoded.columns)
     app.workspaces[wi].tabs[ti].result = .Some(move decoded)
+    fit_columns(mut app, wi, ti)
     app.workspaces[wi].tabs[ti].store_id = .None
     app.workspaces[wi].tabs[ti].paged = .None
     app.workspaces[wi].tabs[ti].result_search = ""
     app.refresh_json_view_at(wi, ti)
     app.workspaces[wi].tabs[ti].exec_ms = ms
-    app.workspaces[wi].tabs[ti].col_offset = 0u64
     app.workspaces[wi].tabs[ti].row_page = 0u64
     app.workspaces[wi].tabs[ti].status_text = match ms {
         .Some(elapsed) => "$rows rows • $cols cols • ${elapsed} ms"
@@ -2626,6 +2630,7 @@ pub fn StudioApp.set_resource_search(mut app: StudioApp, filter: str) {
     app.dismiss_completion()
     app.focus = .ResourceSearch
     app.workspaces[wi].resource_search = filter.clone()
+    app.workspaces[wi].tree_y = 0.0
 }
 
 pub fn StudioApp.set_query_name(mut app: StudioApp, name: str) {
@@ -2775,7 +2780,6 @@ priv fn open_saved_query_tab(mut app: StudioApp, qidx: u64) {
                 result_search: ""
                 result_tab: .Table
                 exec_ms: .None
-                col_offset: 0u64
                 row_page: 0u64
                 status_text: "Opened ${q.name} (v$ver)"
                 is_error: false
@@ -2857,14 +2861,10 @@ priv struct ConsoleStyles {
     btn_ghost: ui.StyleId
     btn_mini: ui.StyleId
     btn_pager: ui.StyleId
-    db_pill_active: ui.StyleId
-    db_pill_idle: ui.StyleId
     nav_active: ui.StyleId
     nav_idle: ui.StyleId
     row_active: ui.StyleId
     row_idle: ui.StyleId
-    tbl_row: ui.StyleId
-    tbl_row_expanded: ui.StyleId
     col_row: ui.StyleId
     col_name: ui.StyleId
     col_type: ui.StyleId
@@ -3367,25 +3367,6 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
             pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
             font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.5, explicit_face: true },
         })
-        db_pill_active: v.style(ui.Style {
-            bg: .Some(ch_tint),
-            border: .Some(ch_border),
-            border_w: 1.0,
-            radius: 10.0,
-            color: .Some(ch_yellow),
-            pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.0, explicit_face: true },
-        })
-        db_pill_idle: v.style(ui.Style {
-            bg: .Some(bg_input),
-            hover_bg: .Some(bg_hover),
-            border: .Some(hairline),
-            border_w: 1.0,
-            radius: 10.0,
-            color: .Some(text_secondary),
-            pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 10.0, explicit_face: true },
-        })
         nav_active: v.style(ui.Style {
             bg: .Some(ch_tint),
             border: .Some(ch_border),
@@ -3417,18 +3398,6 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
             radius: 4.0,
             pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
             color: .Some(text_primary),
-        })
-        tbl_row: v.style(ui.Style {
-            bg: .Some(bg_sidebar),
-            hover_bg: .Some(bg_hover),
-            radius: 4.0,
-            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
-        })
-        tbl_row_expanded: v.style(ui.Style {
-            bg: .Some(bg_elevated),
-            hover_bg: .Some(bg_hover),
-            radius: 4.0,
-            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0 },
         })
         col_row: v.style(ui.Style {
             bg: .Some(bg_sidebar),
@@ -3698,85 +3667,15 @@ priv fn draw_explorer_content<M, H: NativeHost<M>>(
             }
         }
 
-        if s.explorer_tab == .Tables {
-            let dbs: Vec<str> = distinct_databases(ws.tables.view_of())
-            if dbs.len() > 1u64 {
-                v.row("db_pills", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    let all_st: ui.StyleId = if ws.selected_db.is_none() { st.db_pill_active } else { st.db_pill_idle }
-                    v.button_box("db_all", "All", .Hug, .Hug, all_st, host.wrap_msg(Msg.SelectDb(-1i64)))
-                    let max_pills: u64 = if compact { 2u64 } else if dbs.len() > 3u64 { 3u64 } else { dbs.len() }
-                    let lim: u64 = if dbs.len() < max_pills { dbs.len() } else { max_pills }
-                    for di in 0u64..lim {
-                        let dbname: str = dbs[di].clone()
-                        let is_sel: bool = ws.selected_db == .Some(dbname.clone())
-                        let pst: ui.StyleId = if is_sel { st.db_pill_active } else { st.db_pill_idle }
-                        v.button_box("db_p_$di", truncate_text(dbname, 8u64), .Hug, .Hug, pst, host.wrap_msg(Msg.SelectDb(di.to_i64())))
-                    }
-                }
-            }
+        if s.explorer_tab == .Tables && !ws.tables.is_empty() {
+            draw_tree(s, ws, st, mut v, compact, host)
+            return
         }
-
         v.scroll("exp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
             if s.explorer_tab == .Tables {
-                if ws.tables.is_empty() {
-                    v.col("tbl_empty_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.empty_box }) { mut v =>
-                        v.text("tbl_e_title", "No tables loaded", st.body_semi)
-                        v.button_box("btn_starter", "Inspect system tables", .Fill, .Hug, st.btn_mini, host.wrap_msg(Msg.RunStarterQuery))
-                    }
-                } else {
-                    let matched_tbls: Vec<u64> = []
-                    for ti in 0u64..ws.tables.len() {
-                        let tbl: domain.TableMeta = ws.tables[ti].clone()
-                        let matches_db: bool = match ws.selected_db {
-                            .Some(sel) => tbl.schema == sel
-                            .None => true
-                        }
-                        if matches_db && table_matches_search(tbl, ws.resource_search) {
-                            matched_tbls.push(ti)
-                        }
-                    }
-                    let hdr_lbl: str = if ws.resource_search.trim().is_empty() {
-                        "Tables (${matched_tbls.len()})"
-                    } else {
-                        "Tables (${matched_tbls.len()}/${ws.tables.len()})"
-                    }
-                    v.text("tbl_sec_lbl", hdr_lbl, st.section_lbl)
-
-                    if matched_tbls.is_empty() {
-                        v.text("tbl_no_match", "No matching tables", st.dim)
-                    } else {
-                        for mi in 0u64..matched_tbls.len() {
-                            let ti: u64 = matched_tbls[mi]
-                            let tbl: domain.TableMeta = ws.tables[ti].clone()
-                            let key: str = table_key(tbl)
-                            let expanded: bool = is_table_expanded_in(ws, key)
-                            let row_st: ui.StyleId = if expanded { st.tbl_row_expanded } else { st.tbl_row }
-                            let tname_max: u64 = if compact { 12u64 } else { 17u64 }
-                            v.row("tbl_$ti", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
-                                v.on_click(host.wrap_msg(Msg.ToggleTable(ti)))
-                                v.text("tbl_n_$ti", truncate_text(tbl.name, tname_max), st.body_semi)
-                                v.text("tbl_b_$ti", "${tbl.columns.len()}", st.meta_badge)
-                            }
-                            if expanded {
-                                v.col("tcols_$ti", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 8.0 } }) { mut v =>
-                                    v.row("tact_$ti", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 6.0, top: 2.0, right: 4.0, bottom: 4.0 } }) { mut v =>
-                                        v.text("tsch_$ti", truncate_text(tbl.schema, if compact { 9u64 } else { 14u64 }), st.dim)
-                                        v.button_box("tprev_$ti", "Preview", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.PreviewTable(ti)))
-                                    }
-                                    let cname_max: u64 = if compact { 10u64 } else { 14u64 }
-                                    let ctype_max: u64 = if compact { 8u64 } else { 12u64 }
-                                    for ci in 0u64..tbl.columns.len() {
-                                        let col: domain.ColumnMeta = tbl.columns[ci].clone()
-                                        v.row("tcol_${ti}_${ci}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: st.col_row }) { mut v =>
-                                            v.on_click(host.wrap_msg(Msg.InsertColumn(ti, ci)))
-                                            v.text("tcn_${ti}_${ci}", truncate_text(col.name, cname_max), st.col_name)
-                                            v.text("tct_${ti}_${ci}", truncate_text(col.data_type, ctype_max), st.col_type)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                v.col("tbl_empty_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st.empty_box }) { mut v =>
+                    v.text("tbl_e_title", "No tables loaded", st.body_semi)
+                    v.button_box("btn_starter", "Inspect system tables", .Fill, .Hug, st.btn_mini, host.wrap_msg(Msg.RunStarterQuery))
                 }
             } else {
                 let matched_qs: Vec<u64> = []
@@ -4267,45 +4166,106 @@ priv fn draw_view_bar<M, H: NativeHost<M>>(
     }
 }
 
-/// One grid row. `ri` is its position in the loaded rows and `row_num` the number shown.
-priv fn draw_grid_row<M, H: NativeHost<M>>(
+priv fn draw_grid_cell<M, H: NativeHost<M>>(
     res: domain.QueryResult,
     ri: u64,
-    row_num: u64,
-    col_start: u64,
-    col_end: u64,
-    col_w: f32,
-    row_num_w: f32,
-    row_st: ui.StyleId,
+    ci: u64,
+    g: GridLayout,
     st: ConsoleStyles,
     mut v: ui.View<M>,
     host: H,
 ) {
     let alt: bool = ri % 2u64 == 1u64
-    let rnum_st: ui.StyleId = if alt { st.cell_num_b } else { st.cell_num_a }
-    v.row("gr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start, style: row_st }) { mut v =>
-        v.text_box("gi_$ri", "$row_num", .Fixed { pt: row_num_w }, .Hug, rnum_st)
-        for ci in col_start..col_end {
-            if ci < res.rows[ri].len() {
-                let cst: ui.StyleId = cell_style_for(res.rows[ri][ci], alt, st)
-                let txt: str = truncate_for_width(cell_to_display(res.rows[ri][ci]), col_w, 7.0)
-                if res.rows[ri][ci] is .Blob(_) {
-                    v.button_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst, host.wrap_msg(Msg.InspectCell(ri, ci)))
-                } else {
-                    v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Hug, cst)
-                }
-            } else {
-                let null_st: ui.StyleId = if alt { st.cell_null_b } else { st.cell_null_a }
-                v.text_box("gc_${ri}_${ci}", "NULL", .Fixed { pt: col_w }, .Hug, null_st)
+    let col_w: f32 = g.widths[ci]
+    let scrolls: bool = g.scrolls()
+    if ci < res.rows[ri].len() {
+        let cst: ui.StyleId = cell_style_for(res.rows[ri][ci], alt, st)
+        let txt: str = truncate_for_width(cell_to_display(res.rows[ri][ci]), col_w, GRID_CHAR_W)
+        if res.rows[ri][ci] is .Blob(_) {
+            v.button_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Fixed { pt: GRID_ROW_H }, cst, host.wrap_msg(Msg.InspectCell(ri, ci)))
+        } else {
+            v.text_box("gc_${ri}_${ci}", txt, .Fixed { pt: col_w }, .Fixed { pt: GRID_ROW_H }, cst)
+        }
+    } else {
+        let null_st: ui.StyleId = if alt { st.cell_null_b } else { st.cell_null_a }
+        v.text_box("gc_${ri}_${ci}", "NULL", .Fixed { pt: col_w }, .Fixed { pt: GRID_ROW_H }, null_st)
+    }
+    v.on_input { move ev =>
+        let px: i32 = (ev.rect.x + ev.x).to_i32()
+        let py: i32 = (ev.rect.y + ev.y).to_i32()
+        let shifted: bool = ev.mods.shift
+        match ev.kind {
+            .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py)))
+            .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py))) } else { ui.Reply.Pass }
+            _ => grid_wheel_reply(ev, scrolls, host)
+        }
+    }
+}
+
+priv fn draw_grid_header<M, H: NativeHost<M>>(
+    tab: QueryTab,
+    res: domain.QueryResult,
+    ci: u64,
+    g: GridLayout,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    host: H,
+) {
+    let col_w: f32 = g.widths[ci]
+    let scrolls: bool = g.scrolls()
+    let sort_mark: str = sort_header_mark(tab.view_sorts.view_of(), ci)
+    let name_w: f32 = if sort_mark.is_empty() { col_w } else { col_w - GRID_SORT_MARK_W }
+    let cname: str = "${truncate_for_width(res.columns[ci].name, name_w, GRID_NAME_CHAR_W)}${sort_mark}"
+    let ctype: str = truncate_for_width(res.columns[ci].data_type, col_w, GRID_TYPE_CHAR_W)
+    v.col("gh_$ci", ui.Box { w: .Fixed { pt: col_w }, h: .Fill, gap: 1.0, justify: .Center, style: st.grid_hdr_cell }) { mut v =>
+        v.on_click(host.wrap_msg(Msg.SortColumn(ci)))
+        v.text("ghn_$ci", cname, st.grid_hdr_name)
+        v.text("ght_$ci", ctype, st.grid_hdr_type)
+    }
+    v.on_input { move ev =>
+        let px: i32 = (ev.rect.x + ev.x).to_i32()
+        let py: i32 = (ev.rect.y + ev.y).to_i32()
+        let shifted: bool = ev.mods.shift
+        match ev.kind {
+            .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py)))
+            .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py))) } else { ui.Reply.Pass }
+            _ => grid_wheel_reply(ev, scrolls, host)
+        }
+    }
+}
+
+/// The loaded rows at `rows`, with their numbers in a column that stays put when scrolling sideways.
+priv fn draw_grid_rows<M, H: NativeHost<M>>(
+    res: domain.QueryResult,
+    rows: Vec<u64>,
+    numbers: Vec<u64>,
+    g: GridLayout,
+    row_st: ui.StyleId,
+    st: ConsoleStyles,
+    mut v: ui.View<M>,
+    host: H,
+) {
+    let clip: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.row("grid_body", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+        v.col("grid_nums", ui.Box { w: .Fixed { pt: g.row_num_w }, h: .Hug, gap: 0.0, style: row_st }) { mut v =>
+            for i in 0u64..rows.len() {
+                let num_st: ui.StyleId = if rows[i] % 2u64 == 1u64 { st.cell_num_b } else { st.cell_num_a }
+                v.text_box("gi_${rows[i]}", "${numbers[i]}", .Fixed { pt: g.row_num_w }, .Fixed { pt: GRID_ROW_H }, num_st)
             }
-            v.on_input { move ev =>
-                let px: i32 = (ev.rect.x + ev.x).to_i32()
-                let py: i32 = (ev.rect.y + ev.y).to_i32()
-                let shifted: bool = ev.mods.shift
-                match ev.kind {
-                    .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py)))
-                    .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenCellMenu(ri, ci, px, py))) } else { ui.Reply.Pass }
-                    _ => ui.Reply.Pass
+        }
+        v.col("grid_clip", ui.Box { w: .Fixed { pt: g.view_w }, h: .Hug, gap: 0.0, style: clip }) { mut v =>
+            for ri in rows {
+                v.row("gr_$ri", ui.Box { w: .Fill, h: .Fixed { pt: GRID_ROW_H }, gap: 0.0, align: .Start, style: row_st }) { mut v =>
+                    for ci in g.first..g.end {
+                        if ci == g.first {
+                            // Aligned to its right edge, so the scrolled part hangs out on the left.
+                            v.row("gl_$ri", ui.Box { w: .Fixed { pt: g.widths[ci] - g.hidden }, h: .Fill, justify: .End }) { mut v =>
+                                draw_grid_cell(res, ri, ci, g, st, mut v, host)
+                            }
+                        } else {
+                            draw_grid_cell(res, ri, ci, g, st, mut v, host)
+                        }
+                    }
                 }
             }
         }
@@ -4327,10 +4287,6 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     let qname: str = active_query_slug(tab)
     let st_stat: ui.StyleId = if tab.is_error { st.status_err } else { st.status_ok }
 
-    let total_cols: u64 = match tab.result {
-        .Some(r) => r.columns.len()
-        .None => 0u64
-    }
     let total_rows: u64 = match tab.result {
         .Some(r) => r.rows.len()
         .None => 0u64
@@ -4351,19 +4307,8 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         .None => RunVisual {}
     }
 
-    let metrics: (u64, f32, f32) = grid_metrics(s, total_cols)
-    let vis_cols: u64 = metrics.0
-    let col_w: f32 = metrics.1
-    let row_num_w: f32 = metrics.2
-
-    let col_start: u64 = if total_cols <= vis_cols || vis_cols == 0u64 {
-        0u64
-    } else if tab.col_offset > total_cols - vis_cols {
-        total_cols - vis_cols
-    } else {
-        tab.col_offset
-    }
-    let col_end: u64 = if col_start + vis_cols < total_cols { col_start + vis_cols } else { total_cols }
+    let grid: GridLayout = s.grid_layout(tab)
+    let row_num_w: f32 = grid.row_num_w
 
     let total_pages: u64 = if filtered_rows == 0u64 { 1u64 } else { (filtered_rows + GRID_PAGE_SIZE - 1u64) / GRID_PAGE_SIZE }
     let released: bool = match tab.paged {
@@ -4498,7 +4443,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     if tab.result_tab == .Table && visual.skeleton {
         v.col("sk_wrap", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
             let sk_cols: u64 = std.num.max(((s.viewport_w - s.sidebar_width() - row_num_w) / 150.0).to_u64(), 2u64)
-            draw_skeleton_rows(s, "", sk_cols, 150.0, row_num_w, st.mono_dim, mut v)
+            draw_skeleton_rows(s, "", Vec.filled<f32>(sk_cols, 150.0), row_num_w, st.mono_dim, mut v)
         }
     } else if tab.result_tab == .Table {
         // Old rows dim while their replacement loads, and new rows fade in.
@@ -4511,62 +4456,64 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         }
         match tab.result {
             .Some(res) => {
-                // Header row (# + full-width columns with fine grid lines)
-                v.row("grid_hdr_row", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 0.0, align: .Start }) { mut v =>
-                    v.text_box("gh_num", "#", .Fixed { pt: row_num_w }, .Fill, st.grid_hdr_num)
-                    for ci in col_start..col_end {
-                        let col: domain.ColumnMeta = res.columns[ci].clone()
-                        let sort_mark: str = sort_header_mark(tab.view_sorts.view_of(), ci)
-                        let cname: str = "${truncate_for_width(col.name, col_w, 7.2)}${sort_mark}"
-                        let ctype: str = truncate_for_width(col.data_type, col_w, 6.2)
-                        v.col("gh_$ci", ui.Box { w: .Fixed { pt: col_w }, h: .Fill, gap: 1.0, justify: .Center, style: st.grid_hdr_cell }) { mut v =>
-                            v.on_click(host.wrap_msg(Msg.SortColumn(ci)))
-                            v.text("ghn_$ci", cname, st.grid_hdr_name)
-                            v.text("ght_$ci", ctype, st.grid_hdr_type)
-                        }
-                        v.on_input { move ev =>
-                            let px: i32 = (ev.rect.x + ev.x).to_i32()
-                            let py: i32 = (ev.rect.y + ev.y).to_i32()
-                            let shifted: bool = ev.mods.shift
-                            match ev.kind {
-                                .Down { button: .Right, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py)))
-                                .Down { button: .Left, .. } => if shifted { ui.Reply.Send(host.wrap_msg(Msg.OpenColumnMenu(ci, px, py))) } else { ui.Reply.Pass }
-                                _ => ui.Reply.Pass
+                v.col("grid_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    let hdr_clip: ui.StyleId = v.style(ui.Style { clip_children: true })
+                    v.row("grid_hdr_row", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 0.0, align: .Start }) { mut v =>
+                        v.text_box("gh_num", "#", .Fixed { pt: row_num_w }, .Fill, st.grid_hdr_num)
+                        v.row("grid_hdr_clip", ui.Box { w: .Fixed { pt: grid.view_w }, h: .Fill, gap: 0.0, align: .Start, style: hdr_clip }) { mut v =>
+                            for ci in grid.first..grid.end {
+                                if ci == grid.first {
+                                    v.row("ghl", ui.Box { w: .Fixed { pt: grid.widths[ci] - grid.hidden }, h: .Fill, justify: .End }) { mut v =>
+                                        draw_grid_header(tab, res, ci, grid, st, mut v, host)
+                                    }
+                                } else {
+                                    draw_grid_header(tab, res, ci, grid, st, mut v, host)
+                                }
                             }
                         }
                     }
-                }
-                // Data rows (filtered & paginated, full-width cells, fine grid lines, row numbers)
-                v.scroll("grid_rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st.results_bg }) { mut v =>
-                    if tab.page_is_late(s.clock_ms) {
-                        draw_skeleton_rows(s, "Loading rows", col_end - col_start, col_w, row_num_w, st.dim, mut v)
-                    } else if paged && row_start >= filtered_rows && tab.expects_more_rows() {
-                        let waiting: str = if has_filter { "Searching…" } else { "Waiting for more rows" }
-                        draw_skeleton_rows(s, waiting, col_end - col_start, col_w, row_num_w, st.dim, mut v)
-                    } else if paged && filtered_rows > 0u64 {
-                        let ids: Vec<u64> = match tab.paged {
-                            .Some(p) => p.window.clone()
-                            .None => []
-                        }
-                        for ri in 0u64..std.num.min(res.rows.len(), ids.len()) {
-                            draw_grid_row(res, ri, ids[ri] + 1u64, col_start, col_end, col_w, row_num_w, row_st, st, mut v, host)
-                        }
-                    } else if (if paged { filtered_rows == 0u64 && !has_filter } else { total_rows == 0u64 }) {
-                        v.col("grid_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
-                            v.text("grid_empty_txt", "Query executed successfully — 0 rows returned.", st.muted)
-                        }
-                    } else if filtered_rows == 0u64 {
-                        v.row("grid_no_match", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
-                            v.text("grid_nm_txt", "No rows match \"${truncate_text(tab.result_search, 32u64)}\"", st.muted)
-                            v.button_box("grid_nm_clr", "Clear filter", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.ClearResultSearch))
-                        }
-                    } else {
-                        for idx in row_start..row_end {
-                            let ri: u64 = if has_filter { filtered_indices[idx] } else { idx }
-                            draw_grid_row(res, ri, ri + 1u64, col_start, col_end, col_w, row_num_w, row_st, st, mut v, host)
+                    v.scroll("grid_rows", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: st.results_bg }) { mut v =>
+                        if tab.page_is_late(s.clock_ms) {
+                            draw_skeleton_rows(s, "Loading rows", grid.shown_widths(), row_num_w, st.dim, mut v)
+                        } else if paged && row_start >= filtered_rows && tab.expects_more_rows() {
+                            let waiting: str = if has_filter { "Searching…" } else { "Waiting for more rows" }
+                            draw_skeleton_rows(s, waiting, grid.shown_widths(), row_num_w, st.dim, mut v)
+                        } else if paged && filtered_rows > 0u64 {
+                            let rows: Vec<u64> = []
+                            let numbers: Vec<u64> = []
+                            if tab.paged is .Some(p) {
+                                for ri in 0u64..std.num.min(res.rows.len(), p.window.len()) {
+                                    rows.push(ri)
+                                    numbers.push(p.window[ri] + 1u64)
+                                }
+                            }
+                            draw_grid_rows(res, rows, numbers, grid, row_st, st, mut v, host)
+                        } else if (if paged { filtered_rows == 0u64 && !has_filter } else { total_rows == 0u64 }) {
+                            v.col("grid_empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.text("grid_empty_txt", "Query executed successfully — 0 rows returned.", st.muted)
+                            }
+                        } else if filtered_rows == 0u64 {
+                            v.row("grid_no_match", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.text("grid_nm_txt", "No rows match \"${truncate_text(tab.result_search, 32u64)}\"", st.muted)
+                                v.button_box("grid_nm_clr", "Clear filter", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.ClearResultSearch))
+                            }
+                        } else {
+                            let rows: Vec<u64> = []
+                            let numbers: Vec<u64> = []
+                            for idx in row_start..row_end {
+                                let ri: u64 = if has_filter { filtered_indices[idx] } else { idx }
+                                rows.push(ri)
+                                numbers.push(ri + 1u64)
+                            }
+                            draw_grid_rows(res, rows, numbers, grid, row_st, st, mut v, host)
                         }
                     }
+                    if grid.scrolls() {
+                        draw_grid_bar(s, grid, st.results_bg, mut v, host)
+                    }
                 }
+                let scrolls: bool = grid.scrolls()
+                v.on_input { move ev => grid_wheel_reply(ev, scrolls, host) }
             }
             .None => {
                 v.col("res_empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 14.0 }, style: st.results_bg }) { mut v =>
@@ -4600,7 +4547,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     // Keep the command bar directly below the empty results pane.
     if tab.result is .None && tab.result_tab == .Table { return }
     if visual.skeleton { return }
-    // Results Footer Bar (34px): footer counts left, page controls center, column pager & PQC right
+    // Results Footer Bar (34px): footer counts left, page controls center, PQC right
     v.spacer_styled("res_ftr_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
     v.row("res_footer", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_footer }) { mut v =>
         let count_txt: str = match tab.result {
@@ -4628,13 +4575,6 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         v.row("ftr_right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             if !mobile && !compact && !has_view && tab.result_tab == .Table && tab.result is .Some(_) {
                 v.text("ftr_cell_hint", "Right-click or Shift+click a cell to filter", st.dim)
-            }
-            if tab.result_tab == .Table && total_cols > vis_cols && vis_cols > 0u64 {
-                v.row("col_pager", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    v.button_box("btn_cprev", "◀", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.PrevCols))
-                    v.text("col_pg_lbl", "Cols ${col_start + 1u64}–${col_end}/${total_cols}", st.mono_dim)
-                    v.button_box("btn_cnext", "▶", .Hug, .Hug, st.btn_pager, host.wrap_msg(Msg.NextCols))
-                }
             }
             if !mobile && !compact {
                 v.text("pqc_pill", tab.signature_badge, st.pqc_pill)
@@ -5608,6 +5548,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             }
             .ClearResourceSearch => {
                 s.workspaces[wi].resource_search = ""
+                s.workspaces[wi].tree_y = 0.0
                 if s.focus == .ResourceSearch {
                     s.focus = .None
                 }
@@ -5634,21 +5575,12 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.dismiss_completion()
                 s.pending_actions.push(PendingAction { kind: "load_schema" })
             }
-            .SelectDb(idx) => {
-                if idx < 0i64 {
-                    s.workspaces[wi].selected_db = .None
-                } else {
-                    let dbs: Vec<str> = distinct_databases(s.workspaces[wi].tables.view_of())
-                    let ui_idx: u64 = idx.to_u64()
-                    if ui_idx < dbs.len() {
-                        s.workspaces[wi].selected_db = .Some(dbs[ui_idx].clone())
-                    }
-                }
-            }
+            .ToggleDatabase(index) => toggle_database(mut s, wi, index)
             .ToggleTable(tidx) => {
                 if tidx < s.workspaces[wi].tables.len() {
                     let key: str = table_key(s.workspaces[wi].tables[tidx].clone())
                     toggle_table_key_in_active(mut s, key)
+                    if is_table_expanded_in(s.workspaces[wi], key) { let _asked: bool = request_columns(mut s, wi, tidx) }
                 }
             }
             .InsertColumn(tidx, cidx) => {
@@ -5693,7 +5625,6 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                         result_search: ""
                         result_tab: .Table
                         exec_ms: .None
-                        col_offset: 0u64
                         row_page: 0u64
                         status_text: "Running preview for ${tbl.schema}.${tbl.name}..."
                         is_error: false
@@ -5853,26 +5784,11 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.workspaces[wi].tabs[ti].result_tab = rtab
                 s.refresh_json_view()
             }
-            .PrevCols => {
-                if s.workspaces[wi].tabs[ti].result is .Some(r) {
-                    let metrics: (u64, f32, f32) = grid_metrics(s, r.columns.len())
-                    let step: u64 = if metrics.0 > 0u64 { metrics.0 } else { 1u64 }
-                    let cur: u64 = s.workspaces[wi].tabs[ti].col_offset
-                    s.workspaces[wi].tabs[ti].col_offset = if cur > step { cur - step } else { 0u64 }
-                }
-            }
-            .NextCols => {
-                if s.workspaces[wi].tabs[ti].result is .Some(r) {
-                    let total_cols: u64 = r.columns.len()
-                    let metrics: (u64, f32, f32) = grid_metrics(s, total_cols)
-                    let vis: u64 = metrics.0
-                    if total_cols > vis && vis > 0u64 {
-                        let max_off: u64 = total_cols - vis
-                        let next: u64 = s.workspaces[wi].tabs[ti].col_offset + vis
-                        s.workspaces[wi].tabs[ti].col_offset = if next > max_off { max_off } else { next }
-                    }
-                }
-            }
+            .ScrollTree(dy, height) => scroll_tree(mut s, wi, dy, height)
+            .ScrollGridBy(dx) => scroll_grid_by(mut s, wi, ti, dx)
+            .GrabGridBar(x) => grab_grid_bar(mut s, wi, ti, x)
+            .DragGridBar(x) => drag_grid_bar(mut s, wi, ti, x)
+            .ReleaseGridBar => s.grid_grab = .None
             .PrevPage => {
                 let cur: u64 = s.workspaces[wi].tabs[ti].row_page
                 let released: bool = match s.workspaces[wi].tabs[ti].paged {

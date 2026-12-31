@@ -24,6 +24,9 @@ pub service QueryEngine {
     fn engine_kind() -> domain.EngineKind
     fn bootstrap() fails { Error }
     fn introspect_schema() -> Vec<domain.TableMeta> fails { Error }
+    /// Every table without its columns, which stays small however wide the tables are.
+    fn list_tables() -> Vec<domain.TableMeta> fails { Error } { [] }
+    fn table_columns(_schema: str, _table: str) -> Vec<domain.ColumnMeta> fails { Error } { [] }
     fn explain(sql: str, params: [domain.ParamSpec]) fails { Error }
     fn save_query(input: SaveQueryInput) -> domain.SavedQuery fails { Error }
     fn get_query(name: str, version: Option<u64>) -> domain.SavedQuery fails { Error }
@@ -102,6 +105,21 @@ pub fn MemoryStore.executions(s: MemoryStore) -> Vec<ExecutedRecord> {
     s.inner.with_mutex { mut st => st.executions.clone() }
 }
 
+pub fn without_columns(tables: Vec<domain.TableMeta>) -> Vec<domain.TableMeta> {
+    let out: Vec<domain.TableMeta> = Vec.with_capacity(tables.len())
+    for t in tables {
+        out.push(domain.TableMeta { schema: t.schema.clone(), name: t.name.clone(), columns: [], table_engine: t.table_engine.clone(), partial: true })
+    }
+    out
+}
+
+pub fn columns_of(tables: Vec<domain.TableMeta>, schema: str, table: str) -> Vec<domain.ColumnMeta> {
+    for t in tables {
+        if t.name == table && t.schema == schema { return t.columns.clone() }
+    }
+    []
+}
+
 pub layer QueryEngine.Memory(move store: MemoryStore): QueryEngine {
     defer MemoryStore.release(move store)
 
@@ -117,6 +135,14 @@ pub layer QueryEngine.Memory(move store: MemoryStore): QueryEngine {
 
     fn introspect_schema() -> Vec<domain.TableMeta> fails { Error } {
         store.inner.with_mutex { mut st => st.tables.clone() }
+    }
+
+    fn list_tables() -> Vec<domain.TableMeta> fails { Error } {
+        store.inner.with_mutex { mut st => without_columns(st.tables) }
+    }
+
+    fn table_columns(schema: str, table: str) -> Vec<domain.ColumnMeta> fails { Error } {
+        store.inner.with_mutex { mut st => columns_of(st.tables, schema, table) }
     }
 
     fn explain(sql: str, params: [domain.ParamSpec]) fails { Error } {

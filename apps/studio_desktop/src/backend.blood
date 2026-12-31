@@ -28,6 +28,9 @@ pub struct DesktopSession {
     pub kills: Vec<KillJob> = []
     pub stops: Vec<StopRequest> = []
     pub search_seq: u64 = 0u64
+    pub columns_seq: u64 = 0u64
+    /// Matches of the current column search already shown.
+    priv column_hits_read: u64 = 0u64
     /// Cell open in the inspector.
     pub cell_store: result_store.SpillStore
     pub export_dir: str
@@ -236,11 +239,126 @@ priv fn refresh_schema(mut app: studio_ui.StudioApp, connected: bool) needs { en
     }
     defer engine.ConnectionRouter.release_pin(move pin)
     try {
-        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
         let _ok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
     } catch {
         err => app.set_error("Schema load failed: ${format_engine_error(err)}")
     }
+}
+
+priv fn load_columns(mut app: studio_ui.StudioApp, act: studio_ui.PendingAction) needs { engine.ConnectionRouter } {
+    let reply: studio_ui.ColumnsReply = studio_ui.ColumnsReply { epoch: act.expected_epoch, schema: act.database.clone(), table: act.name.clone() }
+    let pin: engine.ConnectionPin = try {
+        engine.ConnectionRouter.acquire_pin()?
+    } catch {
+        err => {
+            reply.error = format_conn_error(err)
+            app.apply_columns(reply)
+            return
+        }
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+    reply.epoch = pin.scope.epoch
+    try {
+        reply.columns = engine.ConnectionRouter.table_columns(pin, act.database, act.name)?
+    } catch {
+        err => reply.error = format_engine_error(err)
+    }
+    app.apply_columns(reply)
+}
+
+/// Stores the names of all columns on disk, where the sidebar can search them.
+priv fn load_column_list(mut app: studio_ui.StudioApp, mut sess: DesktopSession) needs { engine.ConnectionRouter, std.sys.Fs } {
+    let wi: u64 = app.active_ws
+    let kind: domain.EngineKind = app.workspaces[wi].engine
+    let compiled: domain.CompiledSql = domain.CompiledSql { sql: studio_ui.column_list_sql(kind, app.workspaces[wi].columns.plain), ordered_params: [] }
+    if kind == .ClickHouse {
+        let .Some(cfg) = sess.active_ch.clone() else {
+            app.workspaces[wi].columns.failed = true
+            return
+        }
+        let id: u64 = start_job(mut sess, cfg, compiled, [], studio_ui.PendingAction { kind: "run_sql" }, false)
+        app.begin_column_list(id)
+        return
+    }
+    // PostgreSQL answers in one piece, which is stored in the same format.
+    let id: u64 = sess.library.begin()
+    app.begin_column_list(id)
+    let stored: Result<(), str> = store_postgres_columns(mut sess, id, compiled)
+    sess.library.finish(id)
+    let _ended: bool = app.end_column_list(id, if stored.is_ok() { .Complete } else { .Cancelled })
+    if stored is .Err(why) { app.flash("Column search is not available: $why") }
+}
+
+priv fn store_postgres_columns(mut sess: DesktopSession, id: u64, compiled: domain.CompiledSql) -> Result<(), str> needs { engine.ConnectionRouter, std.sys.Fs } {
+    let pin: engine.ConnectionPin = engine.ConnectionRouter.acquire_pin() catch {
+        err => return .Err(format_conn_error(err))
+    }
+    defer engine.ConnectionRouter.release_pin(move pin)
+    let res: domain.QueryResult = engine.ConnectionRouter.execute_compiled(pin, compiled, []) catch {
+        err => return .Err(format_engine_error(err))
+    }
+    let names: Vec<str> = [c.name.clone() for c in res.columns]
+    let raw: Vec<u8> = result_store.encode_rows(names, res.rows) catch {
+        err => return .Err(arrow_error_text(err))
+    }
+    let framer: result_store.ArrowFramer = result_store.ArrowFramer.new()
+    framer.push(raw.view_of())
+    let out: result_store.BatchCursor = result_store.BatchCursor { path: sess.library.path_for(id), cap_bytes: sess.library.max_result_bytes }
+    while true {
+        let next: Option<result_store.ArrowMessage> = framer.peek() catch {
+            err => return .Err(arrow_error_text(err))
+        }
+        let .Some(msg) = next else { break }
+        match msg.kind {
+            .Schema => {
+                let schema: arrow.Schema = result_store.decode_schema(framer.message(msg)) catch {
+                    err => return .Err(arrow_error_text(err))
+                }
+                let _set: bool = sess.library.set_data(id, .Paged(result_store.PagedFile.new(out.path, res.columns.clone(), move schema)))
+            }
+            .Batch { rows } => {
+                let entry: result_store.BatchEntry = out.append(framer.message(msg), rows) catch {
+                    err => return .Err(format_store_error(err))
+                }
+                let _added: bool = sess.library.add_batch(id, entry)
+            }
+            .End => ()
+        }
+        framer.advance(msg)
+    }
+    .Ok(())
+}
+
+/// Starts or cancels the sidebar's column search when its text changed.
+priv fn sync_column_search(mut app: studio_ui.StudioApp, mut sess: DesktopSession) {
+    let .Some((id, needle)) = app.next_column_search() else { return }
+    sess.columns_seq += 1u64
+    sess.column_hits_read = 0u64
+    if needle.is_empty() { return }
+    if sess.library.index_of(id) is .Some(i) {
+        if sess.library.records[i].data is .Paged(f) {
+            sess.outbox.push(.Search(SearchJob { id, columns: true, seq: sess.columns_seq, needle, file: f.snapshot() }))
+            return
+        }
+    }
+    app.finish_column_search(id)
+}
+
+priv fn show_column_hits(mut app: studio_ui.StudioApp, mut sess: DesktopSession, id: u64, hits: Vec<u64>, done: bool) needs { std.sys.Fs } {
+    let upto: u64 = std.num.min(hits.len(), studio_ui.COLUMN_HITS_MAX)
+    if upto > sess.column_hits_read {
+        // The matches are rows of the stored list. Reading them says which tables they are.
+        let rows: Option<Vec<Vec<domain.CellValue>>> = sess.library.rows_at(id, hits.view_of()[sess.column_hits_read..upto]) catch {
+            err => {
+                app.flash(format_read_error(err))
+                .None
+            }
+        }
+        sess.column_hits_read = upto
+        if move rows is .Some(r) { app.add_column_hits(id, r) }
+    }
+    if done { app.finish_column_search(id) }
 }
 
 priv fn refresh_all(mut app: studio_ui.StudioApp, connected: bool) needs { engine.ConnectionRouter } {
@@ -258,7 +376,7 @@ priv fn refresh_all(mut app: studio_ui.StudioApp, connected: bool) needs { engin
     defer engine.ConnectionRouter.release_pin(move pin)
 
     try {
-        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+        let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
         let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
     } catch {
         err => app.set_error("Schema load failed: ${format_engine_error(err)}")
@@ -464,6 +582,19 @@ priv fn start_query(
     act: studio_ui.PendingAction,
     changes_schema: bool,
 ) {
+    let id: u64 = start_job(mut sess, cfg, compiled, move bound, act, changes_schema)
+    app.begin_run(id, app.clock_ms, act.target_page)
+}
+
+/// Queues a query whose rows go to disk, and returns the ID they are stored under.
+priv fn start_job(
+    mut sess: DesktopSession,
+    cfg: engine_ch.Config,
+    compiled: domain.CompiledSql,
+    move bound: Vec<(str, str)>,
+    act: studio_ui.PendingAction,
+    changes_schema: bool,
+) -> u64 {
     let id: u64 = sess.library.begin()
     let query_id: str = "${sess.query_prefix}-$id"
     sess.running.push(RunningQuery { id, kill: KillJob { query_id: query_id.clone(), cfg: cfg.clone() }, changes_schema })
@@ -480,7 +611,7 @@ priv fn start_query(
         cap_bytes: sess.library.max_result_bytes
         max_spill_bytes: sess.max_spill_bytes
     }))
-    app.begin_run(id, app.clock_ms, act.target_page)
+    id
 }
 
 priv fn run_adhoc_sql(
@@ -556,7 +687,7 @@ priv fn run_adhoc_sql(
         app.set_exec_ms(elapsed_ms(t0, t1))
         apply_direct_result(mut app, mut sess, move raw_result)
         if is_ddl_sql(clean_sql) {
-            let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.introspect_schema(pin)?
+            let tables: Vec<domain.TableMeta> = engine.ConnectionRouter.list_tables(pin)?
             let _sok: bool = app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
         }
     } catch {
@@ -722,6 +853,10 @@ pub fn drain_pending_actions(
             refresh_services(mut app)
         } else if act.kind == "load_schema" {
             refresh_schema(mut app, sess.connected)
+        } else if act.kind == "load_columns" {
+            load_columns(mut app, act)
+        } else if act.kind == "load_column_list" {
+            load_column_list(mut app, mut sess)
         } else if act.kind == "open_connection_dialog" {
             ()
         } else if act.kind == "load_all" {
@@ -925,6 +1060,11 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
             app.end_run_inline(id, move result, now)
         }
         .Ended { id, state, detail } => {
+            if app.end_column_list(id, state) {
+                sess.library.finish(id)
+                sess.forget_running(id)
+                return
+            }
             note_progress(mut app, sess, id, now)
             app.end_run(id, state, detail, now)
             sess.library.finish(id)
@@ -950,6 +1090,10 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
             }
         }
         .SearchProgress { id, seq, hits, scanned, done } => {
+            if app.column_list_owner(id).is_some() {
+                if seq == sess.columns_seq { show_column_hits(mut app, mut sess, id, hits, done) }
+                return
+            }
             if seq != sess.search_seq {
                 return
             }
@@ -1003,6 +1147,7 @@ pub fn sync_results(mut app: studio_ui.StudioApp, mut sess: DesktopSession, now:
         sess.counted_ms = now
     }
 
+    sync_column_search(mut app, mut sess)
     let live: Vec<u64> = app.live_results()
     for id in sess.library.retain_only(live.view_of()) {
         sess.stop(id, .Discard)
@@ -1012,6 +1157,7 @@ pub fn sync_results(mut app: studio_ui.StudioApp, mut sess: DesktopSession, now:
     }
     for id in sess.library.free_space(app.visible_result()) {
         app.mark_released(id)
+        app.drop_column_list(id)
     }
     if sess.library.over_total() {
         stop_largest(mut sess)

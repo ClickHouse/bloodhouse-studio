@@ -1,0 +1,413 @@
+namespace studio_ui
+
+/// Tables of one database that match the search, by position in the workspace's table list.
+pub struct TreeDatabase {
+    pub name: str
+    pub index: u64
+    pub open: bool
+    pub tables: Vec<u64>
+    pub views: Vec<u64>
+}
+
+priv fn is_view(tbl: domain.TableMeta) -> bool {
+    tbl.table_engine.ends_with("View")
+}
+
+/// Databases with matching tables. A search opens all of them so that matches are visible.
+pub fn ConnectionWorkspace.tree(ws: ConnectionWorkspace) -> Vec<TreeDatabase> {
+    let needle: str = ws.needle()
+    let searching: bool = !needle.is_empty()
+    let by_column: bool = searching && ws.columns.needle == needle && !ws.columns.hits.is_empty()
+    let all: Vec<TreeDatabase> = []
+    for name in distinct_databases(ws.tables.view_of()) {
+        all.push(TreeDatabase { name: name.clone(), index: all.len(), open: searching || ws.expanded_dbs.contains(name), tables: [], views: [] })
+    }
+    let at: u64 = 0u64
+    for ti in 0u64..ws.tables.len() {
+        if ws.tables[ti].schema.is_empty() { continue }
+        if all[at].name != ws.tables[ti].schema {
+            for di in 0u64..all.len() {
+                if all[di].name == ws.tables[ti].schema { at = di }
+            }
+        }
+        // A closed database only has to show that it is there.
+        if !all[at].open && !(all[at].tables.is_empty() && all[at].views.is_empty()) { continue }
+        if searching && !table_matches_search(ws.tables[ti], needle) && !(by_column && has_sorted(ws.columns.hits, ti)) { continue }
+        if is_view(ws.tables[ti]) { all[at].views.push(ti) } else { all[at].tables.push(ti) }
+    }
+    let out: Vec<TreeDatabase> = []
+    for db in move all {
+        if !db.tables.is_empty() || !db.views.is_empty() { out.push(move db) }
+    }
+    out
+}
+
+/// Positions of the tables whose columns are showing, in order.
+priv fn open_tables(ws: ConnectionWorkspace) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ws.expanded_tables.is_empty() { return out }
+    for ti in 0u64..ws.tables.len() {
+        for key in ws.expanded_tables {
+            let split: u64 = ws.tables[ti].schema.len()
+            if key.len() == split + 1u64 + ws.tables[ti].name.len() && key.ends_with(ws.tables[ti].name) && key.starts_with(ws.tables[ti].schema) {
+                out.push(ti)
+                break
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum TreeRowKind {
+    Heading
+    Note
+    /// By position in the visible databases.
+    Database(u64)
+    Tables(u64)
+    Views(u64)
+    Table(u64)
+    About(u64)
+    Loading(u64)
+    Column(u64, u64)
+    Gap(u64)
+}
+
+@derive(Copy)
+pub struct TreeRow {
+    pub kind: TreeRowKind
+    pub y: f32
+    pub h: f32
+}
+
+/// The rows between two heights of the tree. Everything outside is measured but not built, so the cost
+/// follows the screen instead of the number of tables and columns.
+pub struct TreeWindow {
+    pub rows: Vec<TreeRow>
+    pub total: f32
+    priv lo: f32
+    priv hi: f32
+}
+
+priv const TREE_DB_H: f32 = 30.0
+priv const TREE_TABLE_H: f32 = 30.0
+priv const TREE_LABEL_H: f32 = 24.0
+priv const TREE_COLUMN_H: f32 = 21.0
+
+priv fn TreeWindow.add(mut w: TreeWindow, kind: TreeRowKind, h: f32) {
+    if w.total + h > w.lo && w.total < w.hi { w.rows.push(TreeRow { kind, y: w.total, h }) }
+    w.total += h
+}
+
+/// Which of `count` rows of height `h` starting at the current height are inside the window.
+priv fn TreeWindow.visible_run(w: TreeWindow, count: u64, h: f32) -> (u64, u64) {
+    if w.total >= w.hi || w.total + count.to_f32() * h <= w.lo { return (0u64, 0u64) }
+    let from: u64 = if w.lo > w.total { ((w.lo - w.total) / h).to_u64() } else { 0u64 }
+    let to: u64 = std.num.min(((w.hi - w.total) / h).to_u64() + 1u64, count)
+    (std.num.min(from, to), to)
+}
+
+priv fn TreeWindow.add_tables(mut w: TreeWindow, ws: ConnectionWorkspace, ids: Vec<u64>, open: Vec<u64>) {
+    let next: u64 = 0u64
+    let from: u64 = 0u64
+    while from < ids.len() {
+        // Closed tables up to the next open one all have the same height.
+        while next < open.len() && open[next] < ids[from] { next += 1u64 }
+        let until: u64 = ids.len()
+        if next < open.len() {
+            let lo: u64 = from
+            let hi: u64 = ids.len()
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2u64
+                if ids[mid] < open[next] { lo = mid + 1u64 } else { hi = mid }
+            }
+            until = lo
+        }
+        let (a, b): (u64, u64) = w.visible_run(until - from, TREE_TABLE_H)
+        for i in a..b {
+            w.rows.push(TreeRow { kind: .Table(ids[from + i]), y: w.total + i.to_f32() * TREE_TABLE_H, h: TREE_TABLE_H })
+        }
+        w.total += (until - from).to_f32() * TREE_TABLE_H
+        from = until
+        if from < ids.len() && next < open.len() {
+            if ids[from] == open[next] {
+                w.add(.Table(ids[from]), TREE_TABLE_H)
+                w.add_columns(ws, ids[from])
+                from += 1u64
+            }
+            next += 1u64
+        }
+    }
+}
+
+priv fn TreeWindow.add_columns(mut w: TreeWindow, ws: ConnectionWorkspace, ti: u64) {
+    w.add(.About(ti), TREE_LABEL_H)
+    let count: u64 = ws.tables[ti].columns.len()
+    if count == 0u64 && ws.tables[ti].partial { w.add(.Loading(ti), TREE_COLUMN_H) }
+    let (a, b): (u64, u64) = w.visible_run(count, TREE_COLUMN_H)
+    for ci in a..b {
+        w.rows.push(TreeRow { kind: .Column(ti, ci), y: w.total + ci.to_f32() * TREE_COLUMN_H, h: TREE_COLUMN_H })
+    }
+    w.total += count.to_f32() * TREE_COLUMN_H
+    w.add(.Gap(ti), 8.0)
+}
+
+pub fn tree_window(ws: ConnectionWorkspace, dbs: Vec<TreeDatabase>, lo: f32, hi: f32) -> TreeWindow {
+    let w: TreeWindow = TreeWindow { rows: [], total: 0.0, lo, hi }
+    let open: Vec<u64> = open_tables(ws)
+    w.add(.Heading, 22.0)
+    if !ws.column_search_note().is_empty() || dbs.is_empty() { w.add(.Note, TREE_LABEL_H) }
+    for di in 0u64..dbs.len() {
+        w.add(.Database(di), TREE_DB_H)
+        if !dbs[di].open { continue }
+        if !dbs[di].tables.is_empty() {
+            w.add(.Tables(di), TREE_LABEL_H)
+            w.add_tables(ws, dbs[di].tables, open)
+        }
+        if !dbs[di].views.is_empty() {
+            w.add(.Views(di), TREE_LABEL_H)
+            w.add_tables(ws, dbs[di].views, open)
+        }
+    }
+    w
+}
+
+priv fn scroll_tree(mut app: StudioApp, wi: u64, dy: f32, height: f32) {
+    let total: f32 = tree_window(app.workspaces[wi], app.workspaces[wi].tree(), 0.0, 0.0).total
+    app.workspaces[wi].tree_h = height
+    app.workspaces[wi].tree_y = std.num.clamp(app.workspaces[wi].tree_y + dy, 0.0, std.num.max(total - height, 0.0))
+}
+
+priv fn toggle_database(mut app: StudioApp, wi: u64, index: u64) {
+    let names: Vec<str> = distinct_databases(app.workspaces[wi].tables.view_of())
+    if index >= names.len() { return }
+    let next: Vec<str> = []
+    for item in app.workspaces[wi].expanded_dbs {
+        if item != names[index] { next.push(item.clone()) }
+    }
+    if next.len() == app.workspaces[wi].expanded_dbs.len() { next.push(names[index].clone()) }
+    app.workspaces[wi].expanded_dbs = move next
+}
+
+/// Up to three letters for a table engine, such as MT for MergeTree. How the data is replicated is
+/// left out, so SharedMergeTree is MT too.
+pub fn table_engine_badge(name: str) -> str {
+    let from: u64 = 0u64
+    for word in ["Shared", "Replicated"] {
+        if name.starts_with(word) && name.len() > word.len() { from = word.len() }
+    }
+    let caps: str = ""
+    for i in from..name.len() {
+        let b: u8 = name.byte(i)
+        if caps.len() < 3u64 && ((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+            caps.push(name[i..i + 1u64])
+        }
+    }
+    caps
+}
+
+/// Column type as the tree shows it. Enum members are dropped, since they rarely fit.
+pub fn short_type(name: str) -> str {
+    let out: str = name.replace("LowCardinality(", "LC(")
+    for word in ["Enum8(", "Enum16("] {
+        if out.starts_with(word) { return word[0u64..word.len() - 1u64].clone() }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct TreeStyles {
+    row: ui.StyleId
+    chevron: ui.StyleId
+    name: ui.StyleId
+    label: ui.StyleId
+    column: ui.StyleId
+    column_type: ui.StyleId
+    badge: ui.StyleId
+    badge_text: ui.StyleId
+}
+
+priv const TREE_ICON: f32 = 14.0
+priv const TREE_CHEVRON: f32 = 10.0
+priv const TREE_BADGE: f32 = 24.0
+
+priv fn tree_ink() -> ui.Color { ui.Color.srgb(176u8, 176u8, 168u8, 1.0) }
+
+priv fn tree_styles<M>(always_chevron: bool, mut v: ui.View<M>) -> TreeStyles {
+    let text: ui.Color = ui.Color.srgb(238u8, 238u8, 232u8, 1.0)
+    let dim: ui.Color = ui.Color.srgb(150u8, 150u8, 142u8, 1.0)
+    TreeStyles {
+        row: v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 0.0))
+            hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
+            radius: 4.0
+        })
+        chevron: v.style(ui.Style {
+            // The arrow belongs to the row under the pointer. Touch screens have no pointer.
+            inherit_hover: true
+            opacity: if always_chevron { 1.0 } else { 0.0 }
+            hover_opacity: .Some(1.0)
+        })
+        name: v.style(ui.Style { color: .Some(text), font: ui.Font { face: ui.FACE_MEDIUM, size_pt: 13.0, explicit_face: true } })
+        label: v.style(ui.Style { color: .Some(dim), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true } })
+        column: v.style(ui.Style { color: .Some(text), font: ui.Font { face: ui.FACE_MONO, size_pt: 11.5, explicit_face: true } })
+        column_type: v.style(ui.Style { color: .Some(dim), font: ui.Font { face: ui.FACE_MONO, size_pt: 11.0, explicit_face: true } })
+        badge: v.style(ui.Style { bg: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0)), radius: TREE_BADGE * 0.5 })
+        badge_text: v.style(ui.Style {
+            color: .Some(ui.Color.srgb(206u8, 206u8, 198u8, 1.0))
+            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 9.0, align: .Center, explicit_face: true }
+        })
+    }
+}
+
+/// The engine letters centered in a circle.
+priv fn draw_badge<M>(label: str, ts: TreeStyles, mut v: ui.View<M>) {
+    v.row("badge", ui.Box { w: .Fixed { pt: TREE_BADGE }, h: .Fixed { pt: TREE_BADGE }, align: .Center, style: ts.badge }) { mut v =>
+        v.text_box("txt", label, .Fill, .Hug, ts.badge_text)
+    }
+}
+
+priv fn icon_stroke() -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: 1.2, ink: tree_ink(), caps: ui.CAP_ROUND }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// Half an ellipse from (x0, y) to (x1, y), bulging by about three quarters of `bend`.
+priv fn half_ellipse(mut c: ui.canvas.Ctx, x0: f32, x1: f32, y: f32, bend: f32) {
+    c.cubic_bezier(pt(x0, y), pt(x0, y + bend), pt(x1, y + bend), pt(x1, y), icon_stroke())
+}
+
+priv fn draw_chevron<M>(open: bool, ts: TreeStyles, mut v: ui.View<M>) {
+    v.canvas_static_styled("chev", ui.Size { w: TREE_CHEVRON, h: TREE_CHEVRON }, ts.chevron) { mut c =>
+        if open {
+            c.line(pt(2.0, 3.5), pt(5.0, 6.5), icon_stroke())
+            c.line(pt(5.0, 6.5), pt(8.0, 3.5), icon_stroke())
+        } else {
+            c.line(pt(3.5, 2.0), pt(6.5, 5.0), icon_stroke())
+            c.line(pt(6.5, 5.0), pt(3.5, 8.0), icon_stroke())
+        }
+    }
+}
+
+priv fn draw_database_icon<M>(mut v: ui.View<M>) {
+    v.canvas_static("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }) { mut c =>
+        half_ellipse(mut c, 2.0, 12.0, 3.2, -2.6)
+        for y in [3.2f32, 7.0, 10.8] { half_ellipse(mut c, 2.0, 12.0, y, 2.6) }
+        c.line(pt(2.0, 3.2), pt(2.0, 10.8), icon_stroke())
+        c.line(pt(12.0, 3.2), pt(12.0, 10.8), icon_stroke())
+    }
+}
+
+priv fn draw_table_icon<M>(mut v: ui.View<M>) {
+    v.canvas_static("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }) { mut c =>
+        let st: ui.canvas.StrokeStyle = icon_stroke()
+        c.line(pt(3.0, 1.5), pt(11.0, 1.5), st)
+        c.quad_bezier(pt(11.0, 1.5), pt(12.5, 1.5), pt(12.5, 3.0), st)
+        c.line(pt(12.5, 3.0), pt(12.5, 11.0), st)
+        c.quad_bezier(pt(12.5, 11.0), pt(12.5, 12.5), pt(11.0, 12.5), st)
+        c.line(pt(11.0, 12.5), pt(3.0, 12.5), st)
+        c.quad_bezier(pt(3.0, 12.5), pt(1.5, 12.5), pt(1.5, 11.0), st)
+        c.line(pt(1.5, 11.0), pt(1.5, 3.0), st)
+        c.quad_bezier(pt(1.5, 3.0), pt(1.5, 1.5), pt(3.0, 1.5), st)
+        c.line(pt(1.5, 5.2), pt(12.5, 5.2), st)
+        c.line(pt(1.5, 8.85), pt(12.5, 8.85), st)
+        c.line(pt(5.5, 5.2), pt(5.5, 12.5), st)
+    }
+}
+
+/// An eye, so that views stand apart from tables.
+priv fn draw_view_icon<M>(mut v: ui.View<M>) {
+    v.canvas_static("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }) { mut c =>
+        c.quad_bezier(pt(1.0, 7.0), pt(7.0, -0.5), pt(13.0, 7.0), icon_stroke())
+        c.quad_bezier(pt(1.0, 7.0), pt(7.0, 14.5), pt(13.0, 7.0), icon_stroke())
+        half_ellipse(mut c, 5.2, 8.8, 7.0, 2.4)
+        half_ellipse(mut c, 5.2, 8.8, 7.0, -2.4)
+    }
+}
+
+priv fn draw_tree_table<M, H: NativeHost<M>>(ws: ConnectionWorkspace, ti: u64, h: f32, ts: TreeStyles, mut v: ui.View<M>, compact: bool, host: H) {
+    let engine: str = table_engine_badge(ws.tables[ti].table_engine)
+    v.row("tbl_$ti", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: ts.row }) { mut v =>
+        v.on_click(host.wrap_msg(Msg.ToggleTable(ti)))
+        draw_chevron(is_table_expanded_in(ws, table_key(ws.tables[ti])), ts, mut v)
+        if is_view(ws.tables[ti]) { draw_view_icon(mut v) } else { draw_table_icon(mut v) }
+        v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.text("txt", truncate_text(ws.tables[ti].name, if compact { 9u64 } else { 17u64 }), ts.name)
+        }
+        if !engine.is_empty() { draw_badge(engine, ts, mut v) }
+    }
+}
+
+priv fn draw_tree_label<M>(key: str, text: str, h: f32, left: f32, ts: TreeStyles, mut v: ui.View<M>) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("lbl", text, ts.label)
+    }
+}
+
+priv fn draw_tree_row<M, H: NativeHost<M>>(ws: ConnectionWorkspace, dbs: Vec<TreeDatabase>, row: TreeRow, st: ConsoleStyles, ts: TreeStyles, mut v: ui.View<M>, compact: bool, host: H) {
+    let h: f32 = row.h
+    match row.kind {
+        .Heading => draw_tree_label("tree_lbl", if ws.engine == .Postgres { "Schemas" } else { "Databases" }, h, 0.0, ts, mut v)
+        .Note => {
+            let note: str = ws.column_search_note()
+            draw_tree_label("tree_note", if note.is_empty() { "No matching tables" } else { note }, h, 0.0, ts, mut v)
+        }
+        .Database(di) => {
+            v.row("db_${dbs[di].index}", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 6.0, align: .Center, pad: ui.Insets { left: 2.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: ts.row }) { mut v =>
+                v.on_click(host.wrap_msg(Msg.ToggleDatabase(dbs[di].index)))
+                draw_chevron(dbs[di].open, ts, mut v)
+                draw_database_icon(mut v)
+                v.text("txt", truncate_text(dbs[di].name, if compact { 13u64 } else { 22u64 }), ts.name)
+            }
+        }
+        .Tables(di) => draw_tree_label("grp_t_$di", "TABLES (${group_digits(dbs[di].tables.len())})", h, 14.0, ts, mut v)
+        .Views(di) => draw_tree_label("grp_v_$di", "VIEWS (${group_digits(dbs[di].views.len())})", h, 14.0, ts, mut v)
+        .Table(ti) => draw_tree_table(ws, ti, h, ts, mut v, compact, host)
+        .About(ti) => {
+            v.row("tact_$ti", ui.Box { w: .Fill, h: .Fixed { pt: h }, justify: .SpaceBetween, align: .Center, pad: ui.Insets { left: 28.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                let about: str = if ws.tables[ti].table_engine.is_empty() { "${ws.tables[ti].columns.len()} columns" } else { ws.tables[ti].table_engine.clone() }
+                v.text("about", truncate_text(about, if compact { 11u64 } else { 20u64 }), ts.label)
+                v.button_box("tprev", "Preview", .Hug, .Hug, st.btn_mini, host.wrap_msg(Msg.PreviewTable(ti)))
+            }
+        }
+        .Loading(ti) => draw_tree_label("tload_$ti", "Loading columns…", h, 28.0, ts, mut v)
+        .Column(ti, ci) => {
+            v.row("tcol_${ti}_$ci", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 4.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 28.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: st.col_row }) { mut v =>
+                v.on_click(host.wrap_msg(Msg.InsertColumn(ti, ci)))
+                v.text("cn", truncate_text(ws.tables[ti].columns[ci].name, if compact { 8u64 } else { 14u64 }), ts.column)
+                v.text("ct", truncate_text(short_type(ws.tables[ti].columns[ci].data_type), if compact { 6u64 } else { 10u64 }), ts.column_type)
+            }
+        }
+        .Gap(ti) => v.spacer("tgap_$ti", .Fill, .Fixed { pt: h })
+    }
+}
+
+priv fn draw_tree<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWorkspace, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, host: H) {
+    let dbs: Vec<TreeDatabase> = ws.tree()
+    let ts: TreeStyles = tree_styles(s.is_mobile(), mut v)
+    let total: f32 = tree_window(ws, dbs, 0.0, 0.0).total
+    let top: f32 = std.num.clamp(ws.tree_y, 0.0, std.num.max(total - ws.tree_h, 0.0))
+    let w: TreeWindow = tree_window(ws, dbs, top, top + s.viewport_h)
+    let clip: ui.StyleId = v.style(ui.Style { clip_children: true })
+    v.col("tree", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: clip }) { mut v =>
+        for i in 0u64..w.rows.len() {
+            let row: TreeRow = w.rows[i]
+            if row.y < top {
+                // Aligned to its bottom edge, so the scrolled part hangs out above.
+                v.col("tree_cut", ui.Box { w: .Fill, h: .Fixed { pt: row.y + row.h - top }, justify: .End }) { mut v =>
+                    draw_tree_row(ws, dbs, row, st, ts, mut v, compact, host)
+                }
+            } else {
+                draw_tree_row(ws, dbs, row, st, ts, mut v, compact, host)
+            }
+        }
+    }
+    v.on_input { move ev =>
+        let height: f32 = ev.rect.h
+        match ev.kind {
+            .Wheel { dx: _, dy, precise: _ } => ui.Reply.Send(host.wrap_msg(Msg.ScrollTree(dy, height)))
+            _ => ui.Reply.Pass
+        }
+    }
+}

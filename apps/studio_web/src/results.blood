@@ -14,6 +14,7 @@ pub struct WebResults {
     /// The page last asked for, so each is requested once.
     priv asked: Option<(u64, Vec<u64>)> = .None
     priv search_seq: u64 = 0u64
+    priv columns_seq: u64 = 0u64
     priv json_seq: u64 = 0u64
     /// Running statements that change tables.
     priv schema_changes: Vec<u64> = []
@@ -171,6 +172,23 @@ priv fn request_text(app: studio_ui.StudioApp, mut w: WebResults, format: str, m
     w.send(result_session.Command { kind: "text", id, seq: w.json_seq, format: format.clone(), rows: move rows, limit: total })
 }
 
+/// Downloads the names of all columns into a stored result, where the sidebar can search them.
+priv fn start_column_list(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    let wi: u64 = app.active_ws
+    if w.unavailable {
+        app.workspaces[wi].columns.failed = true
+        return
+    }
+    let id: u64 = w.next_id
+    w.next_id += 1u64
+    w.send(result_session.Command { kind: "start", id, request: .Some(result_session.QueryRequest {
+        sql: studio_ui.column_list_sql(app.workspaces[wi].engine, app.workspaces[wi].columns.plain)
+        expected_epoch: if app.connection_epoch > 0u64 { .Some(app.connection_epoch) } else { .None }
+        connection_id: if app.connection_id.is_empty() { .None } else { .Some(app.connection_id.clone()) }
+    }) })
+    app.begin_column_list(id)
+}
+
 /// Handles the actions that concern results. Everything else stays for the page's own code.
 pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
     let left: Vec<studio_ui.PendingAction> = []
@@ -183,6 +201,8 @@ pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
             start_search(mut app, mut w)
         } else if act.kind == "inspect_cell" {
             open_cell(app, mut w, act.row, act.col)
+        } else if act.kind == "load_column_list" {
+            start_column_list(mut app, mut w)
         } else if act.kind == "load_result_json" {
             request_text(app, mut w, "json", JSON_MAX_ROWS)
         } else {
@@ -202,6 +222,10 @@ pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
 
 /// Tells the worker which results are still needed and asks for the visible page. Runs after every update.
 pub fn sync_results(mut app: studio_ui.StudioApp, mut w: WebResults) {
+    if app.next_column_search() is .Some(search) {
+        w.columns_seq += 1u64
+        w.send(result_session.Command { kind: "search", id: search.0, seq: w.columns_seq, needle: search.1.clone() })
+    }
     let live: Vec<u64> = app.live_results()
     let visible: Option<u64> = app.visible_result()
     if live != w.live_sent || visible != w.visible_sent {
@@ -268,6 +292,8 @@ pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move 
         app.note_run_columns(ev.id, ev.columns)
     } else if ev.kind == "progress" {
         app.note_run_progress(ev.id, ev.rows, ev.bytes, now)
+    } else if ev.kind == "ended" && app.end_column_list(ev.id, end_state(ev.state)) {
+        ()
     } else if ev.kind == "ended" {
         let state: studio_ui.ResultState = end_state(ev.state)
         app.end_run(ev.id, state, ev.detail, now)
@@ -284,6 +310,18 @@ pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move 
                 start_search(mut app, mut w)
             }
         }
+    } else if ev.kind == "page" && app.column_list_owner(ev.id).is_some() {
+        app.add_column_hits(ev.id, ev.cells)
+    } else if ev.kind == "search" && app.column_list_owner(ev.id).is_some() {
+        if ev.seq == w.columns_seq {
+            // The matches are rows of the stored list. Reading them says which tables they are.
+            let rows: Vec<u64> = []
+            for i in 0u64..ev.hits.len() {
+                if ev.offset + i < studio_ui.COLUMN_HITS_MAX { rows.push(ev.hits[i]) }
+            }
+            if !rows.is_empty() { w.send(result_session.Command { kind: "page", id: ev.id, rows: move rows }) }
+            if ev.done { app.finish_column_search(ev.id) }
+        }
     } else if ev.kind == "page" {
         if tab_waiting_for(app, ev.id, ev.window) is .Some(at) {
             app.set_page(at.0, at.1, ev.window.clone(), ev.cells.clone())
@@ -299,6 +337,7 @@ pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move 
     } else if ev.kind == "released" {
         for id in ev.ids {
             app.mark_released(id)
+            app.drop_column_list(id)
         }
         if w.cell is .Some(c) {
             if ev.ids.contains(c.id) {
@@ -338,6 +377,13 @@ pub fn results_lost(mut app: studio_ui.StudioApp, mut w: WebResults) {
     for id in app.live_results() {
         app.end_run(id, .Cancelled, "", app.clock_ms)
         app.mark_released(id)
+    }
+    for wi in 0u64..app.workspaces.len() {
+        let had: bool = app.workspaces[wi].columns.ready.is_some() || app.workspaces[wi].columns.loading.is_some()
+        app.workspaces[wi].columns = studio_ui.ColumnList {}
+        if had && wi == app.active_ws {
+            app.pending_actions.push(studio_ui.PendingAction { kind: "load_column_list" })
+        }
     }
     app.results_bytes = 0u64
     w.outbox = []

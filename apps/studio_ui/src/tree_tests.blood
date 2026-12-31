@@ -1,0 +1,190 @@
+namespace studio_ui
+
+priv fn tree_app() -> StudioApp {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let col: domain.ColumnMeta = domain.ColumnMeta { name: "id", data_type: "UInt32", nullable: false }
+    let tables: Vec<domain.TableMeta> = [
+        domain.TableMeta { schema: "default", name: "trips", columns: [col.clone()], table_engine: "MergeTree" },
+        domain.TableMeta { schema: "default", name: "daily", columns: [col.clone()], table_engine: "MaterializedView" },
+        domain.TableMeta { schema: "billing", name: "invoices", columns: [col.clone()], table_engine: "SharedReplacingMergeTree" },
+    ]
+    assert app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(tables))
+    app
+}
+
+priv fn tree_key(app: StudioApp) -> (ui.Scene<Msg>, ui.Id) {
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let sc: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    let at: ui.Id = ui.Id.none()
+    for i in 0u64..sc.slab.v.decl.len() {
+        if sc.slab.v.decl.id[i].child("tree_lbl") != ui.Id.none() && sc.rect_of(sc.slab.v.decl.id[i].child("tree_lbl")).is_some() {
+            at = sc.slab.v.decl.id[i]
+        }
+    }
+    (move sc, at)
+}
+
+test "tables sit under their database, which starts closed and opens on click" {
+    let app: StudioApp = tree_app()
+    let (sc, tree): (ui.Scene<Msg>, ui.Id) = tree_key(app)
+    assert sc.rect_of(tree.child("db_0")).is_some() && sc.rect_of(tree.child("db_1")).is_some()
+    assert sc.rect_of(tree.child("tbl_0")).is_none()
+
+    let .Some(r) = sc.rect_of(tree.child("db_0")) else {
+        assert false
+        return
+    }
+    sc.input(mut app, .Down { x: r.x + 60.0, y: r.y + 10.0 })
+    sc.input(mut app, .Up { x: r.x + 60.0, y: r.y + 10.0 })
+    let (open, at): (ui.Scene<Msg>, ui.Id) = tree_key(app)
+    assert open.rect_of(at.child("tbl_0")).is_some() && open.rect_of(at.child("tbl_1")).is_some()
+    assert open.rect_of(at.child("tbl_2")).is_none()
+
+    app.dispatch(Msg.ToggleTable(0u64))
+    let (full, top): (ui.Scene<Msg>, ui.Id) = tree_key(app)
+    assert full.rect_of(top.child("tcol_0_0")).is_some()
+    app.dispatch(Msg.ToggleDatabase(0u64))
+    assert !app.active_workspace_view().tree()[0].open
+}
+
+test "views are listed apart from tables and a search opens only matching databases" {
+    let app: StudioApp = tree_app()
+    app.dispatch(Msg.ToggleDatabase(0u64))
+    let all: Vec<TreeDatabase> = app.active_workspace_view().tree()
+    assert all.len() == 2u64
+    assert all[0].tables == [0u64] && all[0].views == [1u64]
+
+    app.workspaces[0].resource_search = "invoi"
+    let found: Vec<TreeDatabase> = app.active_workspace_view().tree()
+    assert found.len() == 1u64 && found[0].name == "billing" && found[0].open
+}
+
+test "a lone database opens by itself and a refresh keeps what is open" {
+    let app: StudioApp = StudioApp.seeded()
+    let raw: str = "[{\"schema\":\"public\",\"name\":\"users\",\"columns\":[]}]"
+    assert app.apply_schema_json(raw)
+    assert app.active_workspace_view().tree()[0].open
+    app.dispatch(Msg.ToggleDatabase(0u64))
+    assert app.apply_schema_json(raw)
+    assert !app.active_workspace_view().tree()[0].open
+}
+
+test "server schemas are listed but stay closed and out of completion" {
+    let app: StudioApp = StudioApp.seeded()
+    assert app.apply_schema_json("[{\"schema\":\"public\",\"name\":\"users\",\"columns\":[]},{\"schema\":\"pg_catalog\",\"name\":\"pg_class\",\"columns\":[]}]")
+    let dbs: Vec<TreeDatabase> = app.active_workspace_view().tree()
+    assert dbs.len() == 2u64
+    assert dbs[0].open && dbs[1].name == "pg_catalog" && !dbs[1].open
+    assert app.active_workspace_view().catalog.tables.len() == 1u64
+}
+
+test "engine badges and column types are shortened" {
+    assert table_engine_badge("MergeTree") == "MT"
+    assert table_engine_badge("SharedReplacingMergeTree") == "RMT"
+    assert table_engine_badge("Memory") == "M"
+    assert table_engine_badge("ReplicatedVersionedCollapsingMergeTree") == "VCM"
+    assert short_type("LowCardinality(String)") == "LC(String)"
+    assert short_type("Enum8('a' = 1, 'b' = 2)") == "Enum8"
+    assert short_type("Nullable(UInt8)") == "Nullable(UInt8)"
+}
+
+priv fn partial_app(tables: u64) -> StudioApp {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    let list: Vec<domain.TableMeta> = []
+    for i in 0u64..tables {
+        list.push(domain.TableMeta { schema: "default", name: "t$i", columns: [], table_engine: "MergeTree", partial: true })
+    }
+    assert app.apply_schema_json(std.json.encode<Vec<domain.TableMeta>>(list))
+    app.pending_actions = []
+    app
+}
+
+priv fn wide(n: u64) -> Vec<domain.ColumnMeta> {
+    let out: Vec<domain.ColumnMeta> = []
+    for i in 0u64..n { out.push(domain.ColumnMeta { name: "c$i", data_type: "String" }) }
+    out
+}
+
+test "only rows on screen are built, across many tables and very wide ones" {
+    let app: StudioApp = partial_app(100_000u64)
+    app.dispatch(Msg.ToggleTable(1u64))
+    assert app.pending_actions.len() == 1u64 && app.pending_actions[0].kind == "load_columns" && app.pending_actions[0].name == "t1"
+    app.apply_columns(ColumnsReply { epoch: app.connection_epoch, schema: "default", table: "t1", columns: wide(700u64) })
+
+    let ws: ConnectionWorkspace = app.active_workspace_view()
+    let dbs: Vec<TreeDatabase> = ws.tree()
+    let top: TreeWindow = tree_window(ws, dbs, 0.0, 800.0)
+    assert top.rows.len() < 60u64
+    // Heading, database, label, tables, then the open table's details.
+    assert top.total == 22.0 + 30.0 + 24.0 + 100_000.0 * 30.0 + 24.0 + 700.0 * 21.0 + 8.0
+    for i in 1u64..top.rows.len() { assert top.rows[i].y == top.rows[i - 1u64].y + top.rows[i - 1u64].h }
+
+    app.dispatch(Msg.ScrollTree(10_000_000.0, 700.0))
+    let y: f32 = app.active_workspace_view().tree_y
+    assert y == top.total - 700.0
+    let end: TreeWindow = tree_window(ws, dbs, y, y + 800.0)
+    assert end.rows[end.rows.len() - 1u64].kind == .Table(99_999u64) && end.rows.len() < 60u64
+}
+
+test "a search finds tables by column through the stored list" {
+    let app: StudioApp = partial_app(5u64)
+    app.begin_column_list(9u64)
+    assert app.live_results().contains(9u64)
+    app.set_resource_search("email")
+    assert app.active_workspace_view().tree().is_empty()
+    assert app.active_workspace_view().column_search_note() == "Preparing column search…"
+    assert app.next_column_search().is_none()
+
+    assert app.end_column_list(9u64, .Complete)
+    assert app.next_column_search() == .Some((9u64, "email"))
+    assert app.next_column_search().is_none()
+    app.add_column_hits(9u64, [[domain.CellValue.Text("default"), domain.CellValue.Text("t3")]])
+    app.finish_column_search(9u64)
+    let found: Vec<TreeDatabase> = app.active_workspace_view().tree()
+    assert found.len() == 1u64 && found[0].tables == [3u64]
+    assert app.active_workspace_view().column_search_note().is_empty()
+
+    // Matches for older text are not shown for newer text.
+    app.set_resource_search("emailx")
+    assert app.active_workspace_view().tree().is_empty()
+}
+
+test "columns from another connection are ignored and a failure can be tried again" {
+    let app: StudioApp = partial_app(3u64)
+    app.dispatch(Msg.ToggleTable(0u64))
+    app.apply_columns(ColumnsReply { epoch: app.connection_epoch + 1u64, schema: "default", table: "t0", columns: wide(2u64) })
+    assert app.active_workspace_view().tables[0].partial
+    app.apply_columns(ColumnsReply { epoch: app.connection_epoch, schema: "default", table: "t0", error: "timeout" })
+    app.pending_actions = []
+    app.dispatch(Msg.ToggleTable(0u64))
+    assert app.pending_actions.len() == 1u64
+}
+
+test "completion loads the columns of the table a query names" {
+    let app: StudioApp = partial_app(3u64)
+    app.workspaces[0].engine = .ClickHouse
+    app.workspaces[0].catalog.default_database = "default"
+    app.focus = .SqlEditor
+    app.set_sql_with_caret("SELECT c FROM t2", 8u64)
+    app.update_completion_for_typing()
+    assert app.pending_actions.len() == 1u64 && app.pending_actions[0].name == "t2"
+    app.apply_columns(ColumnsReply { epoch: app.connection_epoch, schema: "default", table: "t2", columns: wide(2u64) })
+    let found: bool = for item in app.completion_items {
+        if item.label == "c1" { break true }
+    } else {
+        false
+    }
+    assert found
+}
+
+test "the wheel scrolls the tree" {
+    let app: StudioApp = partial_app(500u64)
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let sc: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    sc.input(mut app, .Wheel { x: 100.0, y: 500.0, dy: 45.0 })
+    assert app.active_workspace_view().tree_y == 45.0
+}

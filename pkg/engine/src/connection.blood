@@ -160,6 +160,9 @@ pub service ConnectionRouter {
     fn release_pin(move pin: ConnectionPin)
 
     fn introspect_schema(pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error }
+    /// Every table without its columns, which stays small however wide the tables are.
+    fn list_tables(_pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error } { [] }
+    fn table_columns(_pin: ConnectionPin, _schema: str, _table: str) -> Vec<domain.ColumnMeta> fails { Error } { [] }
     fn explain(pin: ConnectionPin, sql: str, params: [domain.ParamSpec]) fails { Error }
     fn save_query(pin: ConnectionPin, input: SaveQueryInput) -> domain.SavedQuery fails { Error }
     fn get_query(pin: ConnectionPin, name: str, version: Option<u64>) -> domain.SavedQuery fails { Error }
@@ -278,6 +281,14 @@ pub layer ConnectionRouter.FromQueryEngine(
 
     fn introspect_schema(_pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error } {
         QueryEngine.introspect_schema()?
+    }
+
+    fn list_tables(_pin: ConnectionPin) -> Vec<domain.TableMeta> fails { Error } {
+        QueryEngine.list_tables()?
+    }
+
+    fn table_columns(_pin: ConnectionPin, schema: str, table: str) -> Vec<domain.ColumnMeta> fails { Error } {
+        QueryEngine.table_columns(schema, table)?
     }
 
     fn explain(_pin: ConnectionPin, sql: str, params: [domain.ParamSpec]) fails { Error } {

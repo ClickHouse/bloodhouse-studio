@@ -234,9 +234,14 @@ priv fn dispatch_tool_call(
         } catch {
             e => return .Ok(mcp.Tool.Result.error(format_engine_error("introspect_schema failed", e)))
         }
+        // The server's own tables would bury the user's in what the model reads.
+        let own: Vec<domain.TableMeta> = []
+        for t in tables {
+            if !t.is_system() { own.push(t.clone()) }
+        }
         let resp: api.SchemaResponse = api.SchemaResponse {
             engine: api.engine_slug(pin.scope.engine)
-            tables
+            tables: move own
         }
         return .Ok(mcp.Tool.Result.text(std.json.encode(resp)))
     }

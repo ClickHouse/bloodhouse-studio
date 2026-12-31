@@ -252,9 +252,22 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
                 return http.Response.ok("SELECT 1\n")
             }
 
+            if body.contains("FROM system.tables WHERE") {
+                return http.Response.ok("[\"database\",\"name\",\"engine\"]\n[\"String\",\"String\",\"String\"]\n[\"analytics\",\"events\",\"MergeTree\"]\n[\"analytics\",\"users\",\"View\"]\n")
+            }
+
+            if body.contains("{qtable:String}") {
+                let table: str = lookup_pair(pairs.view_of(), "param_qtable") ?? ""
+                let out: str = "[\"name\",\"type\"]\n[\"String\",\"String\"]\n"
+                for col in st.system_columns {
+                    if col.1 == table { out.push("[\"${col.2}\",\"${col.3}\"]\n") }
+                }
+                return http.Response.ok(move out)
+            }
+
             if body.contains("FROM system.columns") {
-                let out: str = "[\"database\",\"table\",\"name\",\"type\"]\n"
-                out.push("[\"String\",\"String\",\"String\",\"String\"]\n")
+                let out: str = "[\"database\",\"table\",\"name\",\"type\",\"engine\"]\n"
+                out.push("[\"String\",\"String\",\"String\",\"String\",\"String\"]\n")
                 for col in st.system_columns {
                     if col.0 != "system" && col.0 != "INFORMATION_SCHEMA" && col.0 != "information_schema" && col.0 != "_bloodhouse_studio" {
                         let w: std.json.Writer = std.json.Writer.new()
@@ -263,6 +276,7 @@ priv layer FakeClickHouseApp(move store: FakeChStore): http.App {
                             w.str(col.1)
                             w.str(col.2)
                             w.str(col.3)
+                            w.str("MergeTree")
                         }
                         out.push(w.finish())
                         out.push("\n")
@@ -553,6 +567,11 @@ test "ClickHouse loopback: bootstrap, introspect_schema, explain, save/sign/get/
                 assert tables[0].columns[2] == domain.ColumnMeta { name: "note", data_type: "Nullable(String)", nullable: true }
                 assert tables[1].name == "users"
                 assert tables[1].columns.len() == 1
+
+                let listed: Vec<domain.TableMeta> = engine.QueryEngine.list_tables()?
+                assert listed.len() == 2 && listed[0].partial && listed[0].columns.is_empty()
+                assert listed[1].table_engine == "View"
+                assert engine.QueryEngine.table_columns("analytics", "events")? == tables[0].columns
 
                 // 3. EXPLAIN validation
                 let specs: Vec<domain.ParamSpec> = [

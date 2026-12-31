@@ -252,14 +252,6 @@ test "multi-column (20 cols) and multi-row (120 rows) grid pages cleanly and ren
     assert app.active_tab_view().status_text.contains("20 cols")
     assert app.active_tab_view().status_text.contains("14 ms")
 
-    // Column windowing
-    assert app.active_tab_view().col_offset == 0u64
-    app.dispatch(Msg.NextCols)
-    let after_next_col: u64 = app.active_tab_view().col_offset
-    assert after_next_col > 0u64
-    app.dispatch(Msg.PrevCols)
-    assert app.active_tab_view().col_offset == 0u64
-
     // Row pagination (50 per page -> 3 pages: 0, 1, 2)
     assert app.active_tab_view().row_page == 0u64
     app.dispatch(Msg.NextPage)
@@ -420,11 +412,11 @@ test "responsive breakpoints support compact desktop at 655x940, full desktop ab
     let _ = sc_compact.step(app, mut sh_compact, ui.OutlineText {})
     assert sh_compact.quads > 0 && sh_compact.runs > 0
 
-    // Standard desktop > 850 uses ~225px sidebar
+    // Standard desktop > 850 uses ~240px sidebar
     app.set_viewport(1280.0, 800.0)
     assert !app.is_mobile()
     assert !app.is_compact_desktop()
-    assert app.sidebar_width() == 225.0
+    assert app.sidebar_width() == 240.0
     let top_total_800: f32 = TOP_TAB_BAR_H + TOOLBAR_H + app.editor_surface_height(false)
     assert top_total_800 >= 360.0 && top_total_800 <= 376.0
 
@@ -1043,13 +1035,13 @@ test "grid header column containers carry input handlers for right-click and shi
 
     let header_row = ui.key("desktop").child("desktop_overlay").child("desktop_layers")
         .child("root_desktop").child("d_main").child("d_results")
-        .child("grid_hdr_row")
-    let .Some(gh0_rect) = sc.rect_of(header_row.child("gh_0")) else {
+        .child("grid_wrap").child("grid_hdr_row").child("grid_hdr_clip")
+    let .Some(gh0_rect) = sc.rect_of(header_row.child("ghl").child("gh_0")) else {
         assert false
         return
     }
     assert sc.rect_of(header_row.child("gh_1")).is_some()
-    assert scene_has_input_handler_mark(sc, header_row.child("gh_0"))
+    assert scene_has_input_handler_mark(sc, header_row.child("ghl").child("gh_0"))
     assert scene_has_input_handler_mark(sc, header_row.child("gh_1"))
 
     // Plain left click on the header still sorts through the click handler.
@@ -1065,7 +1057,7 @@ test "grid header column containers carry input handlers for right-click and shi
     let sh2: ui.FakeShell = ui.FakeShell {}
     let sc2: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
     let _ = sc2.step(app, mut sh2, ui.OutlineText {})
-    let .Some(gh0_rect2) = sc2.rect_of(header_row.child("gh_0")) else {
+    let .Some(gh0_rect2) = sc2.rect_of(header_row.child("ghl").child("gh_0")) else {
         assert false
         return
     }

@@ -1,0 +1,244 @@
+namespace studio_ui
+
+/// The native fixed-width font is 7.1 wide. A lower value here cuts text that should fit.
+priv const GRID_CHAR_W: f32 = 7.2
+priv const GRID_NAME_CHAR_W: f32 = 7.2
+priv const GRID_TYPE_CHAR_W: f32 = 6.2
+priv const GRID_CELL_PAD: f32 = 16.0
+priv const GRID_SORT_MARK_W: f32 = 22.0
+priv const GRID_ROW_H: f32 = 26.0
+priv const GRID_MIN_COL_W: f32 = 72.0
+/// One long value must not push every other column off screen.
+priv const GRID_MAX_COL_W: f32 = 360.0
+priv const GRID_MAX_COL_W_MOBILE: f32 = 220.0
+/// Long type names, such as enums, are cut instead of widening the column.
+priv const GRID_MAX_TYPE_CHARS: u64 = 24u64
+priv const GRID_FIT_ROWS: u64 = 200u64
+priv const GRID_BAR_H: f32 = 12.0
+priv const GRID_MIN_THUMB_W: f32 = 32.0
+
+/// Where the columns sit, and which of them are on screen.
+pub struct GridLayout {
+    pub row_num_w: f32
+    /// Width of the area that scrolls sideways, which excludes the row numbers.
+    pub view_w: f32
+    pub total_w: f32
+    pub scroll_x: f32
+    pub widths: Vec<f32>
+    pub first: u64
+    pub end: u64
+    /// How much of the first visible column is scrolled out of view.
+    pub hidden: f32
+}
+
+pub fn GridLayout.max_scroll(g: GridLayout) -> f32 {
+    std.num.max(g.total_w - g.view_w, 0.0)
+}
+
+pub fn GridLayout.scrolls(g: GridLayout) -> bool {
+    g.max_scroll() > 0.5
+}
+
+/// Position and width of the scrollbar thumb inside its track.
+pub fn GridLayout.thumb(g: GridLayout) -> (f32, f32) {
+    if !g.scrolls() {
+        return (0.0, g.view_w)
+    }
+    let w: f32 = std.num.min(std.num.max(g.view_w * g.view_w / g.total_w, GRID_MIN_THUMB_W), g.view_w)
+    ((g.view_w - w) * g.scroll_x / g.max_scroll(), w)
+}
+
+/// Widths of the columns on screen, counting only the part of the first one that shows.
+pub fn GridLayout.shown_widths(g: GridLayout) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for ci in g.first..g.end {
+        out.push(if ci == g.first { g.widths[ci] - g.hidden } else { g.widths[ci] })
+    }
+    out
+}
+
+pub fn StudioApp.grid_layout(app: StudioApp, tab: QueryTab) -> GridLayout {
+    let mobile: bool = app.is_mobile()
+    let row_num_w: f32 = if mobile || app.is_compact_desktop() { 34.0 } else { 42.0 }
+    let view_w: f32 = std.num.max(app.viewport_w - app.sidebar_width(), 180.0) - row_num_w
+    let cap: f32 = if mobile { GRID_MAX_COL_W_MOBILE } else { GRID_MAX_COL_W }
+    let cols: u64 = match tab.result {
+        .Some(r) => r.columns.len()
+        .None => 0u64
+    }
+    let widths: Vec<f32> = []
+    let total: f32 = 0.0
+    for ci in 0u64..cols {
+        let w: f32 = if ci < tab.col_widths.len() { std.num.min(tab.col_widths[ci], cap) } else { GRID_MIN_COL_W }
+        widths.push(w)
+        total += w
+    }
+    if cols > 0u64 && total < view_w {
+        let extra: f32 = (view_w - total) / cols.to_f32()
+        for ci in 0u64..cols {
+            widths[ci] = widths[ci] + extra
+        }
+        total = view_w
+    }
+    let scroll_x: f32 = std.num.clamp(tab.grid_x, 0.0, std.num.max(total - view_w, 0.0))
+    let first: u64 = 0u64
+    let x: f32 = 0.0
+    while first + 1u64 < cols && x + widths[first] <= scroll_x {
+        x += widths[first]
+        first += 1u64
+    }
+    let hidden: f32 = scroll_x - x
+    let end: u64 = first
+    while end < cols && x < scroll_x + view_w {
+        x += widths[end]
+        end += 1u64
+    }
+    GridLayout { row_num_w, view_w, total_w: total, scroll_x, widths: move widths, first, end, hidden }
+}
+
+/// Columns a character takes in the fixed-width font. East Asian text and emoji take two.
+priv fn char_units(lead: u8) -> u64 {
+    if lead >= 0xE3u8 { 2u64 } else { 1u64 }
+}
+
+/// Width of `raw` in characters. Stops at `limit`, so long values are not read to the end.
+priv fn text_units(raw: str, limit: u64) -> u64 {
+    let units: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < raw.len() && units < limit {
+        units += char_units(raw.byte(pos))
+        pos = next_char_boundary(raw, pos)
+    }
+    std.num.min(units, limit)
+}
+
+/// Cuts `raw` to one line that fits `width_pt`, reading no more of it than can be shown.
+priv fn truncate_for_width(raw: str, width_pt: f32, char_pt: f32) -> str {
+    let limit: u64 = std.num.max((std.num.max(width_pt - GRID_CELL_PAD, 20.0) / char_pt).to_u64(), 4u64)
+    let units: u64 = 0u64
+    let pos: u64 = 0u64
+    let cut: u64 = 0u64
+    while pos < raw.len() {
+        if units < limit { cut = pos }
+        units += char_units(raw.byte(pos))
+        if units > limit {
+            return "${sanitize_single_line(raw[0u64..cut].clone())}…"
+        }
+        pos = next_char_boundary(raw, pos)
+    }
+    sanitize_single_line(raw)
+}
+
+/// Widens columns to fit the loaded rows. They never shrink within one result, so paging does
+/// not make them jump back and forth.
+priv fn fit_columns(mut app: StudioApp, wi: u64, ti: u64) {
+    let .Some(res) = app.workspaces[wi].tabs[ti].result else {
+        app.workspaces[wi].tabs[ti].col_widths = []
+        return
+    }
+    let max_chars: u64 = (GRID_MAX_COL_W / GRID_CHAR_W).to_u64() + 1u64
+    let before: Vec<f32> = app.workspaces[wi].tabs[ti].col_widths.clone()
+    let out: Vec<f32> = []
+    for ci in 0u64..res.columns.len() {
+        let name_w: f32 = text_units(res.columns[ci].name, max_chars).to_f32() * GRID_NAME_CHAR_W + GRID_SORT_MARK_W
+        let type_w: f32 = text_units(res.columns[ci].data_type, GRID_MAX_TYPE_CHARS).to_f32() * GRID_TYPE_CHAR_W
+        let chars: u64 = 0u64
+        for ri in 0u64..std.num.min(res.rows.len(), GRID_FIT_ROWS) {
+            if chars >= max_chars { break }
+            if ci < res.rows[ri].len() {
+                chars = std.num.max(chars, text_units(cell_to_display(res.rows[ri][ci]), max_chars))
+            }
+        }
+        // One point spare keeps rounding from cutting the widest value.
+        let want: f32 = std.num.max(std.num.max(name_w, type_w), chars.to_f32() * GRID_CHAR_W) + GRID_CELL_PAD + 1.0
+        let w: f32 = std.num.clamp(want, GRID_MIN_COL_W, GRID_MAX_COL_W)
+        out.push(if ci < before.len() { std.num.max(before[ci], w) } else { w })
+    }
+    app.workspaces[wi].tabs[ti].col_widths = move out
+}
+
+/// Starts again at the first column, unless the new result has the columns already on screen.
+priv fn reset_grid_for(mut app: StudioApp, wi: u64, ti: u64, columns: Vec<domain.ColumnMeta>) {
+    let same: bool = match app.workspaces[wi].tabs[ti].result {
+        .Some(r) => r.columns == columns
+        .None => false
+    }
+    if !same {
+        app.workspaces[wi].tabs[ti].grid_x = 0.0
+        app.workspaces[wi].tabs[ti].col_widths = []
+    }
+    app.grid_grab = .None
+}
+
+priv fn scroll_grid_to(mut app: StudioApp, wi: u64, ti: u64, x: f32) {
+    let g: GridLayout = app.grid_layout(app.workspaces[wi].tabs[ti])
+    app.workspaces[wi].tabs[ti].grid_x = std.num.clamp(x, 0.0, g.max_scroll())
+}
+
+priv fn scroll_grid_by(mut app: StudioApp, wi: u64, ti: u64, dx: f32) {
+    let g: GridLayout = app.grid_layout(app.workspaces[wi].tabs[ti])
+    scroll_grid_to(mut app, wi, ti, g.scroll_x + dx)
+}
+
+/// Pressing the track outside the thumb centers the thumb there first.
+priv fn grab_grid_bar(mut app: StudioApp, wi: u64, ti: u64, x: f32) {
+    let g: GridLayout = app.grid_layout(app.workspaces[wi].tabs[ti])
+    let (left, w): (f32, f32) = g.thumb()
+    let on_thumb: bool = x >= left && x <= left + w
+    app.grid_grab = .Some(if on_thumb { x - left } else { w * 0.5 })
+    drag_grid_bar(mut app, wi, ti, x)
+}
+
+priv fn drag_grid_bar(mut app: StudioApp, wi: u64, ti: u64, x: f32) {
+    let .Some(grab) = app.grid_grab else { return }
+    let g: GridLayout = app.grid_layout(app.workspaces[wi].tabs[ti])
+    let room: f32 = g.view_w - g.thumb().1
+    if room > 0.0 {
+        scroll_grid_to(mut app, wi, ti, (x - grab) / room * g.max_scroll())
+    }
+}
+
+priv fn draw_grid_bar<M, H: NativeHost<M>>(s: StudioApp, g: GridLayout, bg: ui.StyleId, mut v: ui.View<M>, host: H) {
+    let (left, w): (f32, f32) = g.thumb()
+    let grabbed: bool = s.grid_grab.is_some()
+    let thumb_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 150u8, 143u8, if grabbed { 0.85 } else { 0.5 }))
+        radius: 3.0
+    })
+    v.row("grid_bar", ui.Box { w: .Fill, h: .Fixed { pt: GRID_BAR_H }, style: bg }) { mut v =>
+        v.spacer("grid_bar_gutter", .Fixed { pt: g.row_num_w }, .Fixed { pt: GRID_BAR_H })
+        v.stack("grid_bar_track", ui.Box { w: .Fixed { pt: g.view_w }, h: .Fixed { pt: GRID_BAR_H } }) { mut v =>
+            v.row("grid_bar_line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.spacer("grid_bar_gap", .Fixed { pt: left }, .Fixed { pt: 6.0 })
+                v.row("grid_bar_thumb", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 6.0 }, style: thumb_st }) { mut _v => }
+            }
+        }
+        v.on_input { move ev =>
+            let x: f32 = ev.x
+            match ev.kind {
+                .Down { button: .Left, .. } => ui.Reply.Send(host.wrap_msg(Msg.GrabGridBar(x)))
+                .Move => if grabbed { ui.Reply.Send(host.wrap_msg(Msg.DragGridBar(x))) } else { ui.Reply.Pass }
+                .Up { .. } => ui.Reply.Send(host.wrap_msg(Msg.ReleaseGridBar))
+                .Cancel => ui.Reply.Send(host.wrap_msg(Msg.ReleaseGridBar))
+                _ => grid_wheel_reply(ev, true, host)
+            }
+        }
+    }
+}
+
+/// How far a wheel or trackpad event moves the columns, or none when it is meant for the rows.
+/// Only the topmost handler under the pointer gets the event, so every part of the grid asks this.
+priv fn sideways_wheel(ev: ui.InputEvent) -> Option<f32> {
+    let .Wheel { dx, dy, precise: _ } = ev.kind else { return .None }
+    if ev.mods.shift && dx == 0.0 {
+        return if dy == 0.0 { .None } else { .Some(dy) }
+    }
+    if dx.abs() > dy.abs() { .Some(dx) } else { .None }
+}
+
+priv fn grid_wheel_reply<M, H: NativeHost<M>>(ev: ui.InputEvent, scrolls: bool, host: H) -> ui.Reply<M> {
+    if scrolls && sideways_wheel(ev) is .Some(dx) {
+        return ui.Reply.Send(host.wrap_msg(Msg.ScrollGridBy(dx)))
+    }
+    ui.Reply.Pass
+}

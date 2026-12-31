@@ -280,10 +280,10 @@ test "postgres dialect issues pg_notify and information_schema SQL via sql.Recor
             engine.QueryEngine.bootstrap()?
 
             sql.RecorderCtrl.push_rows(sql.Rows {
-                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable"]
+                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable", "table_type"]
                 items: [
-                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("id"), sql.text("bigint"), sql.text("NO")] },
-                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("total"), sql.text("numeric"), sql.text("YES")] },
+                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("id"), sql.text("bigint"), sql.text("NO"), sql.text("BASE TABLE")] },
+                    sql.Record { vals: [sql.text("public"), sql.text("orders"), sql.text("total"), sql.text("numeric"), sql.text("YES"), sql.text("BASE TABLE")] },
                 ]
             })
             let tables: Vec<domain.TableMeta> = engine.QueryEngine.introspect_schema()?

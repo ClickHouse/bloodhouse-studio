@@ -13,7 +13,11 @@ pub const BOOTSTRAP_DB_SQL: str = "CREATE DATABASE IF NOT EXISTS _bloodhouse_stu
 
 pub const BOOTSTRAP_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS _bloodhouse_studio.saved_queries (name String, version UInt64, id String, description String, sql_text String, params_json String, policy_json String, created_by String, updated_at_ms Int64, sig_alg String, sig_key_id String, sig_hex String) ENGINE = ReplacingMergeTree(version) ORDER BY (name, version)"
 
-priv const INTROSPECT_SCHEMA_SQL: str = "SELECT database, table, name, type FROM system.columns WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodhouse_studio') ORDER BY database, table, position"
+priv const INTROSPECT_SCHEMA_SQL: str = "SELECT c.database AS database, c.table AS table, c.name AS name, c.type AS type, ifNull(t.engine, '') AS engine FROM system.columns AS c LEFT JOIN system.tables AS t ON t.database = c.database AND t.name = c.table WHERE c.database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodhouse_studio') ORDER BY c.database, c.table, c.position"
+
+priv const LIST_TABLES_SQL: str = "SELECT database, name, engine FROM system.tables WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodhouse_studio') ORDER BY database, name"
+
+priv const TABLE_COLUMNS_SQL: str = "SELECT name, type FROM system.columns WHERE database = {qschema:String} AND table = {qtable:String} ORDER BY position"
 
 priv const MAX_VERSION_SQL: str = "SELECT coalesce(max(version), 0) AS max_ver FROM _bloodhouse_studio.saved_queries FINAL WHERE name = {qname:String}"
 
@@ -934,15 +938,6 @@ priv fn run_explain_sql(cfg: Config, compiled_sql: str) needs { http.Call } fail
     let _ = post_sql(cfg, explain_sql, "", [])?
 }
 
-priv fn find_table_index(tables: [domain.TableMeta], schema: str, name: str) -> Option<u64> {
-    for i in 0..tables.len() {
-        if tables[i].schema == schema && tables[i].name == name {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 priv fn find_query_index(queries: [domain.SavedQuery], name: str) -> Option<u64> {
     for i in 0..queries.len() {
         if queries[i].name == name {
@@ -974,33 +969,69 @@ pub layer ClickHouse(config: Config, move keys: KeyRing): engine.QueryEngine nee
         let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
         let tables: Vec<domain.TableMeta> = []
         for row in res.rows {
-            if row.len() != 4 {
-                fail engine.Error.QueryFailed("system.columns row expected 4 columns, got ${row.len()}")
+            if row.len() != 5 {
+                fail engine.Error.QueryFailed("system.columns row expected 5 columns, got ${row.len()}")
             }
             let db_name: str = cell_as_text(row[0], "database")?
             let table_name: str = cell_as_text(row[1], "table")?
             let col_name: str = cell_as_text(row[2], "name")?
             let col_type: str = cell_as_text(row[3], "type")?
+            let table_engine: str = cell_as_text(row[4], "engine")?
             let nullable: bool = col_type.starts_with("Nullable(")
             let col: domain.ColumnMeta = domain.ColumnMeta {
                 name: move col_name
                 data_type: move col_type
                 nullable
             }
-            match find_table_index(tables.view_of(), db_name, table_name) {
-                .Some(idx) => {
-                    tables[idx].columns.push(move col)
-                }
-                .None => {
-                    tables.push(domain.TableMeta {
-                        schema: move db_name
-                        name: move table_name
-                        columns: [move col]
-                    })
-                }
+            // Rows arrive grouped by table, so only the last table can match.
+            let same: bool = !tables.is_empty() && tables[tables.len() - 1u64].name == table_name && tables[tables.len() - 1u64].schema == db_name
+            if same {
+                tables[tables.len() - 1u64].columns.push(move col)
+            } else {
+                tables.push(domain.TableMeta {
+                    schema: move db_name
+                    name: move table_name
+                    columns: [move col]
+                    table_engine: move table_engine
+                })
             }
         }
         tables
+    }
+
+    fn list_tables() -> Vec<domain.TableMeta> fails { engine.Error } {
+        let body: Vec<u8> = post_sql(config, LIST_TABLES_SQL, JSON_COMPACT_FORMAT, [])?
+        let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+        let tables: Vec<domain.TableMeta> = Vec.with_capacity(res.rows.len())
+        for row in res.rows {
+            if row.len() != 3 {
+                fail engine.Error.QueryFailed("system.tables row expected 3 columns, got ${row.len()}")
+            }
+            tables.push(domain.TableMeta {
+                schema: cell_as_text(row[0], "database")?
+                name: cell_as_text(row[1], "name")?
+                columns: []
+                table_engine: cell_as_text(row[2], "engine")?
+                partial: true
+            })
+        }
+        tables
+    }
+
+    fn table_columns(schema: str, table: str) -> Vec<domain.ColumnMeta> fails { engine.Error } {
+        let bound: Vec<(str, str)> = [("qschema", schema.clone()), ("qtable", table.clone())]
+        let body: Vec<u8> = post_sql(config, TABLE_COLUMNS_SQL, JSON_COMPACT_FORMAT, bound.view_of())?
+        let res: domain.QueryResult = decode_json_compact_with_names_and_types(body.view_of())?
+        let out: Vec<domain.ColumnMeta> = Vec.with_capacity(res.rows.len())
+        for row in res.rows {
+            if row.len() != 2 {
+                fail engine.Error.QueryFailed("system.columns row expected 2 columns, got ${row.len()}")
+            }
+            let data_type: str = cell_as_text(row[1], "type")?
+            let nullable: bool = data_type.starts_with("Nullable(")
+            out.push(domain.ColumnMeta { name: cell_as_text(row[0], "name")?, data_type: move data_type, nullable })
+        }
+        out
     }
 
     fn explain(sql: str, params: [domain.ParamSpec]) fails { engine.Error } {

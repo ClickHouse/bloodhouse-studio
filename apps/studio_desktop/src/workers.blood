@@ -9,6 +9,7 @@ pub extern service SystemPrefs {
 pub struct WorkerControl {
     pub stops: Vec<StopRequest> = []
     pub search_seq: u64 = 0u64
+    pub columns_seq: u64 = 0u64
     pub closing: bool = false
 }
 
@@ -55,7 +56,8 @@ pub fn search_worker(
             std.sync.ChannelClosed { .. } => return
         }
         let seq: u64 = job.seq
-        run_search_job(job, { => std.sync.Shared.with_mutex(control) { mut c => !c.closing && c.search_seq == seq } }, { move ev =>
+        let columns: bool = job.columns
+        run_search_job(job, { => std.sync.Shared.with_mutex(control) { mut c => !c.closing && (if columns { c.columns_seq } else { c.search_seq }) == seq } }, { move ev =>
             let _sent: Result<(), std.sync.SendError<JobEvent>> = events.send(move ev)
         })
     }

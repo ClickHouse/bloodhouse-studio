@@ -2,6 +2,7 @@ namespace mcp_srv
 
 priv fn setup_mcp_store() -> engine.MemoryStore {
     let store: engine.MemoryStore = engine.MemoryStore.new(.Postgres)
+    store.add_table(domain.TableMeta { schema: "pg_catalog", name: "pg_class", columns: [] })
     store.add_table(domain.TableMeta {
         schema: "public"
         name: "orders"
@@ -72,6 +73,7 @@ test "MCP initialize, ping, notifications, save_query, dynamic tools/list, and t
             let schema_reply: str = handle_jsonrpc_line(cache, .None, schema_msg)
             assert schema_reply.contains("\"isError\":false")
             assert schema_reply.contains("orders")
+            assert !schema_reply.contains("pg_class")
 
             let save_msg: str = """
                 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"save_query","arguments":{"name":"orders_by_min","description":"Find orders over threshold","sql":"SELECT id, status, amount FROM orders WHERE amount >= :min_amount AND status = :status","params":[{"name":"min_amount","ty":"Int64","required":true},{"name":"status","ty":"Text","required":false,"default_value":"paid"}],"policy":"Public"}}}

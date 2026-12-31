@@ -186,7 +186,7 @@ test "runtime ClickHouse switch probes, bootstraps, redacts credentials, and dis
 
             provide { DynamicRouter(move mgr) } {
                 // Probe + bootstrap returns a valid JSONCompact row; subsequent schema call uses a separate stub check.
-                http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\"]\n[\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_live_events\",\"id\",\"UInt64\"]\n")
+                http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\",\"engine\"]\n[\"String\",\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_live_events\",\"id\",\"UInt64\",\"MergeTree\"]\n")
                 let sw: engine.ConnectionStatus = engine.ConnectionRouter.switch_connection(
                     engine.SwitchRequest {
                         target: .Profile { engine: .ClickHouse }
@@ -218,8 +218,8 @@ test "adapter dispatch proof covers real Postgres and ClickHouse engine layers w
             defer pqc.SharedDsaKeys.release(move shared_keys)
 
             sql.RecorderCtrl.push_rows(sql.Rows {
-                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable"]
-                items: [sql.Record { vals: [sql.text("public"), sql.text("pg_table"), sql.text("id"), sql.text("bigint"), sql.text("NO")] }]
+                columns: ["table_schema", "table_name", "column_name", "data_type", "is_nullable", "table_type"]
+                items: [sql.Record { vals: [sql.text("public"), sql.text("pg_table"), sql.text("id"), sql.text("bigint"), sql.text("NO"), sql.text("BASE TABLE")] }]
             })
             let pg_tables: Vec<domain.TableMeta> = {
                 let kr: engine_pg.KeyRing = engine_pg.KeyRing.from_shared(shared_keys.share())
@@ -231,7 +231,7 @@ test "adapter dispatch proof covers real Postgres and ClickHouse engine layers w
             assert pg_tables[0].name == "pg_table"
             assert sql.RecorderCtrl.calls().len() == 1u64
 
-            http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\"]\n[\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_table\",\"id\",\"UInt64\"]\n")
+            http.ClientStubCtrl.on_post("/", 200, "[\"database\",\"table\",\"name\",\"type\",\"engine\"]\n[\"String\",\"String\",\"String\",\"String\",\"String\"]\n[\"analytics\",\"ch_table\",\"id\",\"UInt64\",\"MergeTree\"]\n")
             let ch_tables: Vec<domain.TableMeta> = {
                 let kr: engine_ch.KeyRing = engine_ch.KeyRing.from_shared(shared_keys.share())
                 provide { engine_ch.ClickHouse(engine_ch.Config { base_url: "http://localhost:8123", database: "analytics" }, move kr) } {
@@ -239,7 +239,7 @@ test "adapter dispatch proof covers real Postgres and ClickHouse engine layers w
                 }
             }
             assert ch_tables.len() == 1u64
-            assert ch_tables[0].name == "ch_table"
+            assert ch_tables[0].name == "ch_table" && ch_tables[0].table_engine == "MergeTree"
             assert http.ClientStubCtrl.request_count() == 1u64
         }
     }

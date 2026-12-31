@@ -77,6 +77,15 @@ pub fn copy_session_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
     n
 }
 
+pub fn copy_session_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
+        return 0u32
+    }
+    let n: u32 = sess.surface.copy_strokes(mut out)
+    std.hot.box_put<StudioSession>(handle, move sess)
+    n
+}
+
 pub fn copy_session_text(handle: u64, mut out: [u8]) -> u32 {
     let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else {
         return 0u32
@@ -218,6 +227,14 @@ pub fn ingest_schema_bytes(handle: u64, raw: [u8]) -> u32 {
     }
     let text: str = std.text.from_utf8_lossy(raw)
     let ok: u32 = if sess.app.apply_schema_json(text) { 1u32 } else { 0u32 }
+    sess.surface.win.invalidate()
+    std.hot.box_put<StudioSession>(handle, move sess)
+    ok
+}
+
+pub fn ingest_columns_bytes(handle: u64, raw: [u8]) -> u32 {
+    let .Some(sess) = std.hot.try_box_take<StudioSession>(handle) else { return 0u32 }
+    let ok: u32 = if sess.app.apply_columns_json(std.text.from_utf8_lossy(raw)) { 1u32 } else { 0u32 }
     sess.surface.win.invalidate()
     std.hot.box_put<StudioSession>(handle, move sess)
     ok
@@ -368,6 +385,11 @@ pub fn studio_clip_stride() -> u32 {
     std.mem.size_of<ui.engine.ClipRect>().to_u32()
 }
 
+@export("studio_stroke_stride")
+pub fn studio_stroke_stride() -> u32 {
+    std.mem.size_of<ui.engine.StrokeInst>().to_u32()
+}
+
 @export("studio_step")
 pub fn studio_step(
     handle: u64,
@@ -394,6 +416,11 @@ pub fn studio_copy_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
 @export("studio_copy_runs")
 pub fn studio_copy_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
     copy_session_runs(handle, mut out)
+}
+
+@export("studio_copy_strokes")
+pub fn studio_copy_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    copy_session_strokes(handle, mut out)
 }
 
 @export("studio_copy_text")
@@ -434,6 +461,11 @@ pub fn studio_ingest_queries(handle: u64, raw: [u8]) -> u32 {
 @export("studio_ingest_schema")
 pub fn studio_ingest_schema(handle: u64, raw: [u8]) -> u32 {
     ingest_schema_bytes(handle, raw)
+}
+
+@export("studio_ingest_columns")
+pub fn studio_ingest_columns(handle: u64, raw: [u8]) -> u32 {
+    ingest_columns_bytes(handle, raw)
 }
 
 @export("studio_ingest_saved")

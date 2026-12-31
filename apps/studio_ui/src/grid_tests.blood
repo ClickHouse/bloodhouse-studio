@@ -1,0 +1,111 @@
+namespace studio_ui
+
+priv fn grid_fixture(cols: u64, value: str) -> StudioApp {
+    let app: StudioApp = StudioApp.seeded()
+    app.dismiss_connection()
+    app.set_viewport(1280.0, 800.0)
+    let columns: Vec<domain.ColumnMeta> = []
+    for ci in 0u64..cols {
+        columns.push(domain.ColumnMeta { name: "c$ci", data_type: "String", nullable: false })
+    }
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for ri in 0u64..60u64 {
+        let row: Vec<domain.CellValue> = []
+        for ci in 0u64..cols {
+            row.push(domain.CellValue.Text(if ci == 1u64 { value.clone() } else { "v${ri}_$ci" }))
+        }
+        rows.push(move row)
+    }
+    app.apply_result(domain.QueryResult { columns: move columns, rows: move rows, row_count: 60u64 })
+    app
+}
+
+priv fn layout_of(app: StudioApp) -> GridLayout {
+    app.grid_layout(app.active_tab_view())
+}
+
+test "columns fit their content and one very long value cannot take over the grid" {
+    let long: str = ""
+    for _ in 0u64..5000u64 { long.push("abcdefghij") }
+    let g: GridLayout = layout_of(grid_fixture(30u64, long))
+    assert g.widths[1] == GRID_MAX_COL_W
+    assert g.widths[0] == GRID_MIN_COL_W
+    assert g.scrolls()
+    assert g.end < 30u64
+
+    // Values that fit are shown whole.
+    let stamp: str = "2015-08-23 11:10:48"
+    let d: GridLayout = layout_of(grid_fixture(30u64, stamp))
+    assert truncate_for_width(stamp, d.widths[1], GRID_CHAR_W) == stamp
+}
+
+test "few columns still fill the pane without a scrollbar" {
+    let g: GridLayout = layout_of(grid_fixture(3u64, "x"))
+    assert !g.scrolls()
+    assert g.first == 0u64 && g.end == 3u64 && g.hidden == 0.0
+}
+
+test "cut text stays whole characters, on one line, and counts wide characters twice" {
+    assert truncate_for_width("abc\ndef", 200.0, 7.0) == "abc def"
+    assert truncate_for_width("abcdefghijklmnop", 86.0, 7.0) == "abcdefghi…"
+    assert truncate_for_width("漢字漢字漢字漢字", 86.0, 7.0) == "漢字漢字…"
+}
+
+test "sideways scrolling stops at both ends and reaches the last column" {
+    let app: StudioApp = grid_fixture(30u64, "x")
+    app.dispatch(Msg.ScrollGridBy(-50.0))
+    assert layout_of(app).scroll_x == 0.0
+    app.dispatch(Msg.ScrollGridBy(100.0))
+    let mid: GridLayout = layout_of(app)
+    assert mid.first == 1u64 && mid.hidden == 100.0 - GRID_MIN_COL_W
+    app.dispatch(Msg.ScrollGridBy(1000000.0))
+    let last: GridLayout = layout_of(app)
+    assert last.scroll_x == last.max_scroll()
+    assert last.end == 30u64
+}
+
+test "running the same columns again keeps the sideways position and other columns reset it" {
+    let app: StudioApp = grid_fixture(30u64, "x")
+    app.dispatch(Msg.ScrollGridBy(100.0))
+    let again: domain.QueryResult = domain.QueryResult { columns: [], rows: [], row_count: 0u64 }
+    if app.active_tab_view().result is .Some(r) { again = r.clone() }
+    app.apply_result(move again)
+    assert app.active_tab_view().grid_x == 100.0
+    app.apply_result(domain.QueryResult { columns: [domain.ColumnMeta { name: "n", data_type: "Int64", nullable: false }], rows: [], row_count: 0u64 })
+    assert app.active_tab_view().grid_x == 0.0
+}
+
+test "wheel over a cell scrolls columns or rows, and the scrollbar thumb can be dragged" {
+    let app: StudioApp = grid_fixture(30u64, "x")
+    let sh: ui.FakeShell = ui.FakeShell {}
+    let sc: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+
+    sc.input(mut app, .Wheel { x: 800.0, y: 600.0, dy: 0.0, dx: 90.0 })
+    assert app.active_tab_view().grid_x == 90.0
+    sc.input(mut app, .Wheel { x: 800.0, y: 600.0, dy: 40.0, dx: 3.0 })
+    assert app.active_tab_view().grid_x == 90.0
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+
+    // Find the scrollbar from the drawn tree instead of assuming where it is.
+    let bar: Option<ui.Rect> = .None
+    for i in 0u64..sc.slab.v.decl.len() {
+        let r: ui.Rect = sc.slab.laid.target[i]
+        if r.h == GRID_BAR_H && r.w == layout_of(app).view_w { bar = .Some(r) }
+    }
+    let .Some(track) = bar else {
+        assert false
+        return
+    }
+    let y: f32 = track.y + 6.0
+    let (left, w): (f32, f32) = layout_of(app).thumb()
+    sc.input(mut app, .Down { x: track.x + left + w * 0.5, y })
+    assert app.grid_grab.is_some()
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    sc.input(mut app, .Move { x: track.x + track.w + 200.0, y: y - 80.0 })
+    let g: GridLayout = layout_of(app)
+    assert g.scroll_x == g.max_scroll()
+    let _ = sc.step(app, mut sh, ui.OutlineText {})
+    sc.input(mut app, .Up { x: track.x + track.w + 200.0, y: y - 80.0 })
+    assert app.grid_grab.is_none()
+}

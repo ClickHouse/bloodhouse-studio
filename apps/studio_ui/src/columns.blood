@@ -1,0 +1,237 @@
+namespace studio_ui
+
+/// Tables a sidebar search can find through their columns.
+pub const COLUMN_HITS_MAX: u64 = 2_000u64
+
+priv const SKIPPED_DBS: str = "('system', 'INFORMATION_SCHEMA', 'information_schema', '_bloodhouse_studio')"
+
+/// Column names and types of every table, stored on disk like a query result and searched there. One
+/// row holds one table.
+pub struct ColumnList {
+    /// Stored list that searches use.
+    pub ready: Option<u64> = .None
+    /// List being downloaded. It replaces `ready` once complete.
+    pub loading: Option<u64> = .None
+    /// The database refused our settings, so the next try goes without them.
+    pub plain: bool = false
+    pub failed: bool = false
+    /// Text last searched for, and the tables found so far by position, in ascending order.
+    pub needle: str = ""
+    pub hits: Vec<u64> = []
+    pub done: bool = true
+}
+
+/// Answer to a request for one table's columns.
+@derive(Eq, Show, std.Json)
+pub struct ColumnsReply {
+    pub epoch: u64 = 0u64
+    pub schema: str = ""
+    pub table: str = ""
+    pub columns: Vec<domain.ColumnMeta> = []
+    pub error: str = ""
+}
+
+pub fn column_list_sql(kind: domain.EngineKind, plain: bool) -> str {
+    match kind {
+        // Small blocks keep the memory needed to search them small too.
+        .ClickHouse => "SELECT database, table, arrayStringConcat(groupArray(concat(name, ' ', type)), '\\n') AS columns FROM system.columns WHERE database NOT IN $SKIPPED_DBS GROUP BY database, table${if plain { "" } else { " SETTINGS max_block_size = 1000, max_bytes_before_external_group_by = 1000000000" }}"
+        .Postgres => "SELECT table_schema::text AS database, table_name::text AS table, string_agg(column_name || ' ' || data_type, chr(10)) AS columns FROM information_schema.columns WHERE table_schema <> '_bloodhouse_studio' GROUP BY table_schema, table_name"
+    }
+}
+
+pub fn ConnectionWorkspace.needle(ws: ConnectionWorkspace) -> str {
+    ws.resource_search.trim().clone()
+}
+
+/// Position of a table by name.
+pub fn ConnectionWorkspace.table_at(ws: ConnectionWorkspace, schema: str, name: str) -> Option<u64> {
+    ws.table_index.get_cloned("$schema\n$name")
+}
+
+priv fn index_tables(mut app: StudioApp, wi: u64) {
+    let index: Map<str, u64> = Map.new()
+    for ti in 0u64..app.workspaces[wi].tables.len() {
+        index.insert("${app.workspaces[wi].tables[ti].schema}\n${app.workspaces[wi].tables[ti].name}", ti)
+    }
+    app.workspaces[wi].table_index = move index
+    // Positions changed, so earlier matches point at the wrong tables.
+    app.workspaces[wi].columns.needle = ""
+    app.workspaces[wi].columns.hits = []
+}
+
+/// Asks for the columns of a table unless they are here or on their way.
+priv fn request_columns(mut app: StudioApp, wi: u64, ti: u64) -> bool {
+    if ti >= app.workspaces[wi].tables.len() || !app.workspaces[wi].tables[ti].partial {
+        return false
+    }
+    let key: str = table_key(app.workspaces[wi].tables[ti])
+    if !app.workspaces[wi].columns_asked.contains(key) {
+        app.workspaces[wi].columns_asked.push(move key)
+        app.pending_actions.push(PendingAction {
+            kind: "load_columns"
+            database: app.workspaces[wi].tables[ti].schema.clone()
+            name: app.workspaces[wi].tables[ti].name.clone()
+            expected_epoch: app.connection_epoch
+        })
+    }
+    true
+}
+
+pub fn StudioApp.apply_columns_json(mut app: StudioApp, raw: str) -> bool {
+    let reply: ColumnsReply = std.json.decode<ColumnsReply>(raw) catch {
+        std.json.Bad { .. } => return false
+    }
+    app.apply_columns(reply)
+    true
+}
+
+pub fn StudioApp.apply_columns(mut app: StudioApp, reply: ColumnsReply) {
+    // An answer from a connection that is no longer active describes other tables.
+    if reply.epoch != app.connection_epoch { return }
+    let wi: u64 = app.active_ws
+    let .Some(ti) = app.workspaces[wi].table_at(reply.schema, reply.table) else { return }
+    let key: str = table_key(app.workspaces[wi].tables[ti])
+    let left: Vec<str> = []
+    for k in app.workspaces[wi].columns_asked {
+        if k != key { left.push(k.clone()) }
+    }
+    app.workspaces[wi].columns_asked = move left
+    if !reply.error.is_empty() {
+        app.flash("Could not load the columns of ${reply.table}: ${reply.error}")
+        if is_table_expanded_in(app.workspaces[wi], key) { toggle_table_key_in_active(mut app, key) }
+        return
+    }
+    app.workspaces[wi].tables[ti].columns = reply.columns.clone()
+    app.workspaces[wi].tables[ti].partial = false
+    for ci in 0u64..app.workspaces[wi].catalog.tables.len() {
+        if app.workspaces[wi].catalog.tables[ci].name == reply.table && app.workspaces[wi].catalog.tables[ci].database == reply.schema {
+            app.workspaces[wi].catalog.tables[ci].columns = catalog_columns(reply.columns)
+            break
+        }
+    }
+    if app.completion_waits && app.workspaces[wi].columns_asked.is_empty() {
+        app.completion_waits = false
+        let _open: bool = app.invoke_completion()
+    }
+}
+
+priv fn same_name(a: str, b: str) -> bool {
+    a.len() == b.len() && contains_ignore_ascii_case(a, b)
+}
+
+/// Loads the columns of tables a query mentions, so that completion can offer them.
+priv fn request_mentioned_columns(mut app: StudioApp, wi: u64, ctx: sql_intel.SqlContext) {
+    let mentioned: Vec<(str, str)> = []
+    for r in ctx.relations { mentioned.push((r.database.clone(), r.table.clone())) }
+    let n: u64 = ctx.qualifier.len()
+    if n == 1u64 { mentioned.push(("", ctx.qualifier[0].clone())) }
+    if n > 1u64 { mentioned.push((ctx.qualifier[n - 2u64].clone(), ctx.qualifier[n - 1u64].clone())) }
+    for m in mentioned {
+        let db: str = if m.0.is_empty() { app.workspaces[wi].catalog.default_database.clone() } else { m.0.clone() }
+        let found: Option<u64> = app.workspaces[wi].table_at(db, m.1)
+        if found.is_none() {
+            for ti in 0u64..app.workspaces[wi].tables.len() {
+                if same_name(app.workspaces[wi].tables[ti].name, m.1) && (m.0.is_empty() || same_name(app.workspaces[wi].tables[ti].schema, m.0)) {
+                    found = .Some(ti)
+                    break
+                }
+            }
+        }
+        if found is .Some(ti) {
+            if request_columns(mut app, wi, ti) { app.completion_waits = true }
+        }
+    }
+}
+
+/// The host has started downloading the active connection's column list as stored result `id`.
+pub fn StudioApp.begin_column_list(mut app: StudioApp, id: u64) {
+    let wi: u64 = app.active_ws
+    app.workspaces[wi].columns.loading = .Some(id)
+    app.workspaces[wi].columns.failed = false
+}
+
+pub fn StudioApp.column_list_owner(app: StudioApp, id: u64) -> Option<u64> {
+    for wi in 0u64..app.workspaces.len() {
+        if app.workspaces[wi].columns.loading == .Some(id) || app.workspaces[wi].columns.ready == .Some(id) {
+            return .Some(wi)
+        }
+    }
+    .None
+}
+
+/// Returns whether `id` was a column list instead of a query's result.
+pub fn StudioApp.end_column_list(mut app: StudioApp, id: u64, state: ResultState) -> bool {
+    let .Some(wi) = app.column_list_owner(id) else { return false }
+    if app.workspaces[wi].columns.loading != .Some(id) { return true }
+    app.workspaces[wi].columns.loading = .None
+    if state == .Complete || state == .Capped {
+        app.workspaces[wi].columns.ready = .Some(id)
+        app.workspaces[wi].columns.needle = ""
+    } else if state == .Failed && !app.workspaces[wi].columns.plain && wi == app.active_ws {
+        app.workspaces[wi].columns.plain = true
+        app.pending_actions.push(PendingAction { kind: "load_column_list" })
+    } else {
+        app.workspaces[wi].columns.failed = true
+    }
+    true
+}
+
+/// The stored list was deleted to make room for results.
+pub fn StudioApp.drop_column_list(mut app: StudioApp, id: u64) {
+    if app.column_list_owner(id) is .Some(wi) {
+        app.workspaces[wi].columns.ready = .None
+        app.workspaces[wi].columns.failed = true
+    }
+}
+
+/// The next column search to run, as the stored list and the text. Asked after every update.
+pub fn StudioApp.next_column_search(mut app: StudioApp) -> Option<(u64, str)> {
+    let wi: u64 = app.active_ws
+    let needle: str = app.workspaces[wi].needle()
+    if needle == app.workspaces[wi].columns.needle { return .None }
+    let .Some(id) = app.workspaces[wi].columns.ready else { return .None }
+    app.workspaces[wi].columns.needle = needle.clone()
+    app.workspaces[wi].columns.hits = []
+    app.workspaces[wi].columns.done = needle.is_empty()
+    .Some((id, needle))
+}
+
+/// Adds tables found by the current column search, given as rows of the stored list.
+pub fn StudioApp.add_column_hits(mut app: StudioApp, id: u64, rows: Vec<Vec<domain.CellValue>>) {
+    let wi: u64 = app.active_ws
+    if app.workspaces[wi].columns.ready != .Some(id) { return }
+    for row in rows {
+        if row.len() < 2u64 { continue }
+        if app.workspaces[wi].table_at(cell_to_display(row[0]), cell_to_display(row[1])) is .Some(ti) {
+            app.workspaces[wi].columns.hits.push(ti)
+        }
+    }
+    app.workspaces[wi].columns.hits.sort()
+}
+
+pub fn StudioApp.finish_column_search(mut app: StudioApp, id: u64) {
+    let wi: u64 = app.active_ws
+    if app.workspaces[wi].columns.ready == .Some(id) { app.workspaces[wi].columns.done = true }
+}
+
+/// What the tree says about column matches that are not in yet.
+pub fn ConnectionWorkspace.column_search_note(ws: ConnectionWorkspace) -> str {
+    if ws.needle().is_empty() { return "" }
+    if ws.columns.ready.is_none() {
+        if ws.columns.loading.is_some() { return "Preparing column search…" }
+        return if ws.columns.failed { "Column search is not available" } else { "" }
+    }
+    if ws.columns.needle != ws.needle() || !ws.columns.done { "Searching columns…" } else { "" }
+}
+
+/// Whether `value` is in an ascending list.
+priv fn has_sorted(items: Vec<u64>, value: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if items[mid] == value { return true }
+        if items[mid] < value { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}

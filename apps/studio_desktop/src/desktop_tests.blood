@@ -415,6 +415,11 @@ priv layer SigErrorQueriesRouter(move store: engine.MemoryStore): engine.Connect
             engine.QueryEngine.introspect_schema()?
         }
     }
+    fn list_tables(_pin: engine.ConnectionPin) -> Vec<domain.TableMeta> fails { engine.Error } {
+        provide { engine.QueryEngine.Memory(store.share()) } {
+            engine.QueryEngine.list_tables()?
+        }
+    }
     fn explain(_pin: engine.ConnectionPin, _sql: str, _params: [domain.ParamSpec]) fails { engine.Error } {}
     fn save_query(_pin: engine.ConnectionPin, _input: engine.SaveQueryInput) -> domain.SavedQuery fails { engine.Error } {
         fail engine.Error.QueryFailed("unused")

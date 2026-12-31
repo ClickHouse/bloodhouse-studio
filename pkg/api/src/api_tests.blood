@@ -137,6 +137,12 @@ test "control plane CRUD, explain, schema, and OpenAPI 3.1 generation" {
                     assert schema_body.contains("\"engine\":\"postgres\"")
                     assert schema_body.contains("\"orders\"")
 
+                    let tables_body: str = resp_text(loopback_get("http://localhost/api/v1/tables")?)?
+                    assert tables_body.contains("\"orders\"") && !tables_body.contains("data_type")
+                    let cols_body: str = resp_text(loopback_get("http://localhost/api/v1/columns?schema=public&table=orders")?)?
+                    assert cols_body.contains("\"amount\"") && cols_body.contains("\"epoch\":")
+                    assert loopback_get("http://localhost/api/v1/columns")?.status == 400u16
+
                     let schema_pg: http.ClientResponse = loopback_get("http://localhost/api/v1/schema/postgres")?
                     assert schema_pg.status == 200u16
 
