@@ -290,6 +290,8 @@ pub fn apply_result_event(mut app: studio_ui.StudioApp, mut w: WebResults, move 
     let (wi, ti): (u64, u64) = active_tab_at(app)
     if ev.kind == "described" {
         app.note_run_columns(ev.id, ev.columns)
+    } else if ev.kind == "scanned" {
+        if studio_ui.parse_scan_stats(ev.text) is .Some(stats) { app.note_scan(ev.id, stats) }
     } else if ev.kind == "progress" {
         app.note_run_progress(ev.id, ev.rows, ev.bytes, now)
     } else if ev.kind == "ended" && app.end_column_list(ev.id, end_state(ev.state)) {

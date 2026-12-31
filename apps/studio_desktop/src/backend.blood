@@ -1045,6 +1045,7 @@ pub fn apply_job_event(mut app: studio_ui.StudioApp, mut sess: DesktopSession, m
         .Batch { id, entry } => {
             let _added: bool = sess.library.add_batch(id, entry)
         }
+        .Scanned { id, stats } => app.note_scan(id, stats)
         .Inline { id, result, store } => {
             // The tab may have closed while the last bytes were arriving.
             if !sess.library.set_data(id, .Spill(store.clone())) {

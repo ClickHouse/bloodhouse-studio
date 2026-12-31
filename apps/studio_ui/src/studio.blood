@@ -53,6 +53,7 @@ pub enum MobileTab {
 @derive(Copy, Eq)
 pub enum ResultTab {
     Table
+    Chart
     Json
     Endpoints
 }
@@ -104,6 +105,9 @@ pub enum Msg {
     ResetSidebar
     HoverTreeRow(TreeRowKind, f32)
     LeaveTree
+    /// Point of the chart under the pointer.
+    HoverChart(u64)
+    LeaveChart
     SwitchToService(u64)
     SelectEngine(domain.EngineKind)
     FocusConnection(u64)
@@ -240,6 +244,8 @@ pub struct QueryTab {
     pub result_search: str
     pub result_tab: ResultTab
     pub exec_ms: Option<u64>
+    /// What the database read for this result, when it says.
+    pub scan: Option<ScanStats> = .None
     /// How far the columns are scrolled sideways, in points.
     pub grid_x: f32 = 0.0
     pub col_widths: Vec<f32> = []
@@ -351,6 +357,7 @@ pub struct StudioApp {
     pub sidebar_grab: Option<f32> = .None
     pub sidebar_hot: bool = false
     pub tree_tip: Option<TreeTip> = .None
+    pub chart_hover: Option<u64> = .None
     pub connection_open: bool
     pub connecting: bool
     pub testing: bool
@@ -503,6 +510,8 @@ priv fn make_workspace(
     connection_id: str,
     target_summary: str,
 ) -> ConnectionWorkspace {
+    let tabs: Vec<QueryTab> = if workspace_id == DEMO_SERVICE_ID { demo_tabs() } else { [make_starter_tab(engine, 1u64)] }
+    let next_tab_seq: u64 = tabs.len() + 1u64
     ConnectionWorkspace {
         workspace_id: workspace_id.clone()
         label: label.clone()
@@ -516,9 +525,9 @@ priv fn make_workspace(
         resource_search: ""
         queries: []
         query_titles: []
-        tabs: [make_starter_tab(engine, 1u64)]
+        tabs: move tabs
         active_tab_idx: 0u64
-        next_tab_seq: 2u64
+        next_tab_seq
     }
 }
 
@@ -1186,7 +1195,7 @@ priv fn copy_context(mut app: StudioApp) {
                 let url: str = endpoint_path(ws, tab)
                 queue_copy(mut app, url, "endpoint URL")
             }
-            .Table => match tab.result {
+            .Table | .Chart => match tab.result {
                 .Some(res) => queue_table_copy(mut app, tab, res)
                 .None => queue_copy(mut app, tab.sql, "SQL")
             }
@@ -1227,7 +1236,8 @@ priv fn queue_run(mut app: StudioApp) {
         "Running query on ${engine_display_name(ws_engine)}..."
     }
     app.workspaces[wi].tabs[ti].is_error = false
-    app.workspaces[wi].tabs[ti].result_tab = .Table
+    // A chart stays open, so running again redraws it.
+    if app.workspaces[wi].tabs[ti].result_tab != .Chart { app.workspaces[wi].tabs[ti].result_tab = .Table }
     app.workspaces[wi].tabs[ti].result_json = ""
     app.cell_menu = .None
     app.column_menu = .None
@@ -4415,8 +4425,10 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
         v.row("res_bar_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             v.row("res_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st.seg_wrap }) { mut v =>
                 let t_tbl: ui.StyleId = if tab.result_tab == .Table { st.seg_active } else { st.seg_idle }
+                let t_cht: ui.StyleId = if tab.result_tab == .Chart { st.seg_active } else { st.seg_idle }
                 let t_jsn: ui.StyleId = if tab.result_tab == .Json { st.seg_active } else { st.seg_idle }
                 v.button_box("rtab_tbl", "Table", .Hug, .Hug, t_tbl, host.wrap_msg(Msg.SetResultTab(.Table)))
+                v.button_box("rtab_chart", "Chart", .Hug, .Hug, t_cht, host.wrap_msg(Msg.SetResultTab(.Chart)))
                 v.button_box("rtab_json", "JSON", .Hug, .Hug, t_jsn, host.wrap_msg(Msg.SetResultTab(.Json)))
                 // The desktop app connects to databases directly, so it has no API to show.
                 if !use_slots {
@@ -4425,7 +4437,7 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                 }
             }
             let can_copy: bool = match tab.result_tab {
-                .Table => tab.result.is_some()
+                .Table | .Chart => tab.result.is_some()
                 .Json => !tab.result_json.is_empty()
                 .Endpoints => true
             }
@@ -4507,7 +4519,8 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                             let rows: Vec<u64> = []
                             let numbers: Vec<u64> = []
                             if tab.paged is .Some(p) {
-                                for ri in 0u64..std.num.min(res.rows.len(), p.window.len()) {
+                                // A chart loads more rows than a page. They stay until the page arrives.
+                                for ri in 0u64..std.num.min(std.num.min(res.rows.len(), p.window.len()), GRID_PAGE_SIZE) {
                                     rows.push(ri)
                                     numbers.push(p.window[ri] + 1u64)
                                 }
@@ -4546,6 +4559,8 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
                 }
             }
         }
+    } else if tab.result_tab == .Chart {
+        draw_chart(s, tab, visual, st, mut v, host)
     } else if tab.result_tab == .Json {
         if tab.result_json.is_empty() {
             v.col("json_empty_wrap", ui.Box { w: .Fill, h: .Fill, style: st.code_bg }) { mut v =>
@@ -4577,7 +4592,8 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
     v.row("res_footer", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: st.results_footer }) { mut v =>
         let count_txt: str = match tab.result {
             .Some(r) => if paged {
-                paged_footer_text(tab, row_start, row_end, r.columns.len())
+                // A chart shows more than one page, so it has no row range.
+                paged_footer_text(tab, if tab.result_tab == .Chart { 0u64 } else { row_start }, if tab.result_tab == .Chart { 0u64 } else { row_end }, r.columns.len())
             } else if has_filter {
                 "${filtered_rows} of ${r.row_count} rows"
             } else if tab.result_tab == .Table && total_pages > 1u64 {
@@ -5465,6 +5481,8 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             }
             .HoverTreeRow(kind, y) => hover_tree_row(mut s, kind, y)
             .LeaveTree => s.tree_tip = .None
+            .HoverChart(i) => s.chart_hover = .Some(i)
+            .LeaveChart => s.chart_hover = .None
             .SwitchToService(idx) => {
                 s.service_menu_open = false
                 if idx < s.services.len() {
@@ -5734,7 +5752,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 let ws: ConnectionWorkspace = s.active_workspace_view()
                 let tab: QueryTab = s.active_tab_view()
                 match tab.result_tab {
-                    .Table => match tab.result {
+                    .Table | .Chart => match tab.result {
                         .Some(res) => queue_table_copy(mut s, tab, res),
                         .None => ()
                     }
@@ -5750,6 +5768,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .SetResultTab(rtab) => {
                 if s.workspaces[wi].tabs[ti].result_tab == rtab { return }
                 s.workspaces[wi].tabs[ti].result_tab = rtab
+                s.chart_hover = .None
                 s.refresh_json_view()
             }
             .ScrollTree(dy, height) => {

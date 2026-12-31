@@ -222,15 +222,15 @@ pub fn QueryTab.expects_more_rows(tab: QueryTab) -> bool {
     }
 }
 
-/// Result rows on the current page. Empty while waiting for a page that has not arrived.
+/// Result rows on the current page, or the ones a chart shows. Empty while waiting for a page that has not arrived.
 pub fn QueryTab.page_rows(tab: QueryTab) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(p) = tab.paged else {
         return out
     }
     let total: u64 = tab.pageable_rows()
-    let from: u64 = tab.row_page * GRID_PAGE_SIZE
-    for i in from..std.num.max(from, std.num.min(from + GRID_PAGE_SIZE, total)) {
+    let (from, count): (u64, u64) = if tab.result_tab == .Chart { (0u64, CHART_MAX_ROWS) } else { (tab.row_page * GRID_PAGE_SIZE, GRID_PAGE_SIZE) }
+    for i in from..std.num.max(from, std.num.min(from + count, total)) {
         out.push(match p.search {
             .Some(s) => s.hits[i]
             .None => i
@@ -302,6 +302,7 @@ pub fn StudioApp.begin_run(mut app: StudioApp, id: u64, now: u64, target_page: u
     app.clock_ms = now
     app.workspaces[wi].tabs[ti].mark = .None
     app.workspaces[wi].tabs[ti].is_error = false
+    app.workspaces[wi].tabs[ti].scan = .None
     app.error_toast = .None
     app.flash_text = ""
     app.workspaces[wi].tabs[ti].run = .Some(RunState {

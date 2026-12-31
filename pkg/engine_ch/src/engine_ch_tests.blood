@@ -883,3 +883,35 @@ test "ClickHouse non-2xx error body with sentinel secret is never exposed in Que
         }
     }
 }
+
+/// A server whose user may only read.
+priv layer ReadOnlyClickHouseApp(code: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/", 1u32)?
+        b.add(.Get, "/", 2u32)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let body: str = std.text.from_utf8_lossy(req.body_bytes())
+        let (status, why): (u16, str) = if body.contains("FROM _bloodhouse_studio.") { (404u16, "81") } else { (403u16, code.clone()) }
+        http.Response.text(status, "Code: $why. DB::Exception: secret_detail").with_header("X-ClickHouse-Exception-Code", why)
+    }
+}
+
+test "a read-only user can connect and has no saved queries, but other failures still stop the connection" {
+    provide { pqc.PqcCrypto.OpenSsl } {
+        for case in [("497", true), ("164", true), ("241", false), ("497 secret", false)] {
+            let kp: pqc.DsaKeypair = pqc.PqcCrypto.generate_dsa_keypair(.Level3, "ch-read-only")?
+            let keys: KeyRing = KeyRing.from_keypair(move kp)
+            provide { ReadOnlyClickHouseApp(case.0.clone()) } {
+                provide { http.Call.Loopback } {
+                    provide { ClickHouse(test_config(), move keys) } {
+                        let started: Result<(), engine.Error> = try engine.QueryEngine.bootstrap()
+                        assert started.is_ok() == case.1
+                        assert !"$started".contains("secret")
+                        assert engine.QueryEngine.list_queries()?.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}

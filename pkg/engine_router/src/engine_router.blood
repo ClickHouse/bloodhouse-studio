@@ -4,6 +4,8 @@ namespace engine_router
 pub struct ConfiguredProfiles {
     pub postgres: Option<engine.PostgresTarget> = .None
     pub clickhouse: Option<engine.ClickHouseTarget> = .None
+    /// Offers the public, read-only datasets at trillionrows.com as a service.
+    pub public_datasets: bool = false
 }
 
 priv struct PgBackend {
@@ -363,6 +365,23 @@ priv fn seed_builtin_services(profiles: ConfiguredProfiles) -> Vec<SavedServiceR
                 })
             }
         }
+    }
+    if profiles.public_datasets {
+        let demo: engine.ClickHouseTarget = engine.ClickHouseTarget { base_url: "https://trillionrows.com", database: "datasets", user: "datasets", timeout_ms: 30_000u64 }
+        out.push(SavedServiceRecord {
+            summary: engine.ServiceSummary {
+                id: "demo:trillionrows"
+                name: "Trillion Rows (public)"
+                engine: .ClickHouse
+                host: "trillionrows.com"
+                port: 443u16
+                user: demo.user.clone()
+                database: demo.database.clone()
+                target_summary: "https://trillionrows.com/datasets"
+                builtin: true
+            }
+            target: SavedServiceTarget.ClickHouse(move demo)
+        })
     }
     out
 }

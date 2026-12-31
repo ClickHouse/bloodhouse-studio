@@ -455,6 +455,8 @@ priv fn build_profiles(cfg: ServerConfig) -> engine_router.ConfiguredProfiles {
     engine_router.ConfiguredProfiles {
         postgres: pg_profile
         clickhouse: ch_profile
+        // Leaves the choice of databases to the operator when people cannot add their own.
+        public_datasets: cfg.allow_runtime_dsn
     }
 }
 

@@ -102,6 +102,12 @@ pub fn results_finished(handle: u64, id: u32, status: u32, text: [u8], now_ms: f
     provide { Browser } { run_finished(handle, id.to_u64(), status, std.text.from_utf8_lossy(text), now_ms.to_u64()) }
 }
 
+/// The summary header that came with a response.
+@export("results_scanned")
+pub fn results_scanned(handle: u64, id: u32, text: [u8]) {
+    provide { Browser } { run_scanned(handle, id.to_u64(), std.text.from_utf8_lossy(text)) }
+}
+
 /// Does one piece of background work. Returns 1 while there is more.
 @export("results_work")
 pub fn results_work(handle: u64, now_ms: f64) -> u32 {
@@ -143,6 +149,13 @@ priv fn run_chunk(handle: u64, id: u64, bytes: [u8], now_ms: u64) -> bool needs 
 priv fn run_finished(handle: u64, id: u64, status: u32, text: str, now_ms: u64) needs { Browser } {
     let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return }
     s.finished(id, status, text, now_ms)
+    deliver(mut s)
+    std.hot.box_put<result_session.Session>(handle, move s)
+}
+
+priv fn run_scanned(handle: u64, id: u64, text: str) needs { Browser } {
+    let .Some(s) = std.hot.try_box_take<result_session.Session>(handle) else { return }
+    s.scanned(id, text)
     deliver(mut s)
     std.hot.box_put<result_session.Session>(handle, move s)
 }

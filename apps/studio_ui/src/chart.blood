@@ -1,0 +1,488 @@
+namespace studio_ui
+
+/// Result rows a chart reads. Charts are for summaries, so this is far more than most need.
+pub const CHART_MAX_ROWS: u64 = 2_000u64
+priv const CHART_MAX_BARS: u64 = 60u64
+priv const CHART_MAX_PANELS: u64 = 3u64
+priv const CHART_AXIS_W: f32 = 64.0
+priv const CHART_PAD: f32 = 14.0
+priv const CHART_LABEL_H: f32 = 16.0
+priv const CHART_X_LABEL_W: f32 = 92.0
+priv const CHART_SPEED_H: f32 = 58.0
+priv const CHART_GAP: f32 = 24.0
+priv const CHART_PANEL_MIN_W: f32 = 300.0
+/// A canvas holds 256 strokes. Longer charts use several canvases on top of each other.
+priv const CHART_STROKES: u64 = 250u64
+
+/// What the database reports about the work behind a result.
+@derive(Copy, Eq, Show)
+pub struct ScanStats {
+    pub rows: u64
+    pub bytes: u64
+    pub elapsed_ns: u64
+}
+
+/// ClickHouse writes these numbers as text.
+@derive(std.Json)
+priv struct SummaryHeader {
+    read_rows: str = ""
+    read_bytes: str = ""
+    total_rows_to_read: str = ""
+    elapsed_ns: str = ""
+}
+
+/// Reads an `X-ClickHouse-Summary` header. It is sent with the first rows, so a query that was still
+/// reading then has no final numbers and gives none.
+pub fn parse_scan_stats(raw: str) -> Option<ScanStats> {
+    try {
+        let head: SummaryHeader = std.json.decode<SummaryHeader>(raw)?
+        let rows: u64 = std.num.parse_u64(head.read_rows)?
+        if rows == 0u64 || rows < std.num.parse_u64(head.total_rows_to_read)? {
+            return .None
+        }
+        .Some(ScanStats { rows, bytes: std.num.parse_u64(head.read_bytes)?, elapsed_ns: std.num.parse_u64(head.elapsed_ns)? })
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+/// How many of something per second, given how long it took.
+priv fn per_second(amount: u64, ns: u64) -> u64 {
+    if ns == 0u64 { return 0u64 }
+    (amount.to_f64() * 1_000_000_000.0 / ns.to_f64()).to_u64()
+}
+
+/// Records what the database read for run `id`.
+pub fn StudioApp.note_scan(mut app: StudioApp, id: u64, stats: ScanStats) {
+    if app.find_run(id) is .Some(at) {
+        app.workspaces[at.0].tabs[at.1].scan = .Some(stats)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChartShape {
+    Line
+    Bars
+}
+
+pub struct ChartSeries {
+    pub name: str
+    pub values: Vec<Option<f64>>
+}
+
+pub struct ChartData {
+    pub shape: ChartShape
+    pub x_name: str
+    pub labels: Vec<str>
+    /// Place of each point from left to right, between 0 and 1.
+    pub places: Vec<f32>
+    pub series: Vec<ChartSeries>
+    /// What the chart leaves out, for a note under it.
+    pub note: str = ""
+}
+
+/// Evenly spaced axis values from `low` to `low + step * steps`.
+@derive(Copy, Eq, Show)
+pub struct ChartScale {
+    pub low: f64
+    pub step: f64
+    pub steps: u64
+}
+
+pub fn ChartScale.high(s: ChartScale) -> f64 { s.low + s.step * s.steps.to_f64() }
+
+/// Fraction of the height, from the bottom.
+pub fn ChartScale.place(s: ChartScale, value: f64) -> f32 {
+    ((value - s.low) / (s.high() - s.low)).to_f32()
+}
+
+/// An axis with round numbers that always includes zero, so heights can be compared.
+pub fn chart_scale(values: [Option<f64>]) -> ChartScale {
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for v in values {
+        if v is .Some(n) {
+            low = std.f64.min(low, n)
+            high = std.f64.max(high, n)
+        }
+    }
+    if high == low { return ChartScale { low: 0.0, step: 1.0, steps: 1u64 } }
+    let rough: f64 = (high - low) / 4.0
+    let unit: f64 = std.f64.pow(10.0, std.f64.floor(std.f64.log10(rough)))
+    let lead: f64 = rough / unit
+    let step: f64 = unit * (if lead <= 1.0 { 1.0 } else if lead <= 2.0 { 2.0 } else if lead <= 2.5 { 2.5 } else if lead <= 5.0 { 5.0 } else { 10.0 })
+    let first: f64 = std.f64.floor(low / step)
+    let last: f64 = 0.0 - std.f64.floor(0.0 - high / step)
+    ChartScale { low: first * step, step, steps: (last - first).to_u64() }
+}
+
+/// Three digits and a unit, such as `14.6M`, `1.3B` or `100K`. Rounds, unlike a count that is still growing.
+pub fn rounded_count(size: f64) -> str {
+    let units: [(f64, str); 4] = [(1.0e12, "T"), (1.0e9, "B"), (1.0e6, "M"), (1.0e3, "K")]
+    for u in units {
+        // 999,950 rounds up to the next unit.
+        if size >= u.0 * 0.9995 {
+            let n: f64 = size / u.0
+            let decimals: f64 = if n >= 99.95 { 1.0 } else if n >= 9.995 { 10.0 } else { 100.0 }
+            return "${format_measure((n * decimals).round() / decimals)}${u.1}"
+        }
+    }
+    format_measure(size)
+}
+
+/// Short text for a measure, such as `14.5M` or `1.35`.
+pub fn format_measure(value: f64) -> str {
+    let sign: str = if value < 0.0 { "-" } else { "" }
+    let size: f64 = value.abs()
+    if size >= 1.0e18 { return "$value" }
+    if size >= 10_000.0 { return "$sign${rounded_count(size)}" }
+    let hundredths: u64 = (size * 100.0 + 0.5).to_u64()
+    if hundredths == 0u64 && size > 0.0 { return "$value" }
+    let part: u64 = hundredths % 100u64
+    let whole: str = "$sign${group_digits(hundredths / 100u64)}"
+    if part == 0u64 {
+        whole
+    } else if part % 10u64 == 0u64 {
+        "$whole.${part / 10u64}"
+    } else if part < 10u64 {
+        "$whole.0$part"
+    } else {
+        "$whole.$part"
+    }
+}
+
+/// A number in a cell. Large integers arrive as text.
+priv fn cell_number(cell: domain.CellValue) -> Option<f64> {
+    let n: f64 = match cell {
+        .Int64(i) => i.to_f64()
+        .Float64(f) => f
+        .Text(s) => std.num.parse_f64(s.trim()) catch {
+            std.Malformed { .. } => return .None
+        }
+        .Null | .Bool(_) | .Blob(_) => return .None
+    }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn digits_at(s: str, from: u64, len: u64) -> Option<u64> {
+    if from + len > s.len() { return .None }
+    let n: u64 = 0u64
+    for i in from..from + len {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Seconds since 0000-03-01 of text such as `2015-07-01` or `2015-07-01 12:30:00`.
+pub fn time_place(text: str) -> Option<f64> {
+    let s: str = text.trim().clone()
+    let .Some(year) = digits_at(s, 0u64, 4u64) else { return .None }
+    let .Some(month) = digits_at(s, 5u64, 2u64) else { return .None }
+    let .Some(day) = digits_at(s, 8u64, 2u64) else { return .None }
+    if month < 1u64 || month > 12u64 || day < 1u64 || year < 1u64 { return .None }
+    // Counting years from March puts the leap day last.
+    let y: u64 = if month <= 2u64 { year - 1u64 } else { year }
+    let m: u64 = (month + 9u64) % 12u64
+    let days: u64 = y * 365u64 + y / 4u64 - y / 100u64 + y / 400u64 + (m * 153u64 + 2u64) / 5u64 + day - 1u64
+    let secs: u64 = (digits_at(s, 11u64, 2u64) ?? 0u64) * 3_600u64 + (digits_at(s, 14u64, 2u64) ?? 0u64) * 60u64 + (digits_at(s, 17u64, 2u64) ?? 0u64)
+    .Some((days * 86_400u64 + secs).to_f64())
+}
+
+priv struct ChartColumns {
+    x: u64
+    kind: result_view.ColumnKind
+    measures: Vec<u64>
+}
+
+/// Picks the horizontal axis: the first time column, else the first text, else the first column.
+priv fn chart_columns(columns: [domain.ColumnMeta]) -> Option<ChartColumns> {
+    let kinds: Vec<result_view.ColumnKind> = [result_view.classify_column(c.data_type) for c in columns]
+    let first_of: Option<u64> = .None
+    for wanted in [result_view.ColumnKind.Temporal, result_view.ColumnKind.Text, result_view.ColumnKind.Other, result_view.ColumnKind.Bool, result_view.ColumnKind.Numeric] {
+        for i in 0u64..kinds.len() {
+            if first_of.is_none() && kinds[i] == wanted { first_of = .Some(i) }
+        }
+    }
+    let .Some(x) = first_of else { return .None }
+    let measures: Vec<u64> = [i for i in 0u64..kinds.len() if i != x && kinds[i] == .Numeric]
+    if measures.is_empty() { return .None }
+    .Some(ChartColumns { x, kind: kinds[x], measures: move measures })
+}
+
+/// Turns a result into a chart, or says why it cannot.
+pub fn chart_of(res: domain.QueryResult) -> Result<ChartData, str> {
+    let .Some(cols) = chart_columns(res.columns.view_of()) else {
+        return .Err("A chart needs a column to group by and at least one number, such as a month and a count.")
+    }
+    if res.rows.is_empty() { return .Err("There are no rows to chart.") }
+    let x_name: str = res.columns[cols.x].name.clone()
+    let ordered: bool = cols.kind == .Temporal || cols.kind == .Numeric
+    // Row and place on a time or number axis.
+    let points: Vec<(u64, f64)> = []
+    for ri in 0u64..std.num.min(res.rows.len(), CHART_MAX_ROWS) {
+        if !ordered {
+            points.push((ri, ri.to_f64()))
+            continue
+        }
+        let at: Option<f64> = if cols.kind == .Temporal { time_place(cell_to_display(res.rows[ri][cols.x])) } else { cell_number(res.rows[ri][cols.x]) }
+        if at is .Some(p) { points.push((ri, p)) }
+    }
+    if points.is_empty() { return .Err("The values in \"$x_name\" cannot be placed on an axis.") }
+    let notes: Vec<str> = []
+    if ordered {
+        points.sort_by { a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+        for i in 1u64..points.len() {
+            if points[i].1 == points[i - 1u64].1 {
+                return .Err("Several rows share the same \"$x_name\". Group by that column alone to chart it.")
+            }
+        }
+    }
+    let shape: ChartShape = if points.len() > 1u64 && (cols.kind == .Temporal || (ordered && points.len() > CHART_MAX_BARS)) { .Line } else { .Bars }
+    let used: u64 = if shape == .Bars { std.num.min(points.len(), CHART_MAX_BARS) } else { points.len() }
+    if used < res.row_count {
+        notes.push("Showing ${group_digits(used)} of ${group_digits(res.row_count)} rows")
+    }
+    if cols.measures.len() > CHART_MAX_PANELS {
+        notes.push("Showing the first $CHART_MAX_PANELS of ${cols.measures.len()} number columns")
+    }
+
+    let from: f64 = points[0].1
+    let span: f64 = points[used - 1u64].1 - from
+    let labels: Vec<str> = []
+    let places: Vec<f32> = []
+    for i in 0u64..used {
+        labels.push(cell_to_display(res.rows[points[i].0][cols.x]))
+        places.push(if shape == .Line { ((points[i].1 - from) / span).to_f32() } else { (i.to_f32() + 0.5) / used.to_f32() })
+    }
+    if cols.kind == .Temporal { trim_midnight(mut labels) }
+    let series: Vec<ChartSeries> = []
+    for ci in 0u64..std.num.min(cols.measures.len(), CHART_MAX_PANELS) {
+        let c: u64 = cols.measures[ci]
+        series.push(ChartSeries {
+            name: res.columns[c].name.clone()
+            values: [cell_number(res.rows[points[i].0][c]) for i in 0u64..used]
+        })
+    }
+    .Ok(ChartData { shape, x_name, labels: move labels, places: move places, series: move series, note: std.text.join(notes, "  •  ") })
+}
+
+/// Drops the time of day when every label is at midnight.
+priv fn trim_midnight(mut labels: Vec<str>) {
+    for l in labels {
+        if !l.ends_with(" 00:00:00") { return }
+    }
+    for l in mut labels { l = l[0u64..l.len() - 9u64].clone() }
+}
+
+/// The point closest to `at`, a fraction of the width.
+pub fn ChartData.nearest(c: ChartData, at: f32) -> u64 {
+    let best: u64 = 0u64
+    for i in 1u64..c.places.len() {
+        if (c.places[i] - at).abs() < (c.places[best] - at).abs() { best = i }
+    }
+    best
+}
+
+priv fn chart_ink(alpha: f32) -> ui.Color { accent(alpha) }
+
+priv fn chart_grid_ink() -> ui.Color { ui.Color.srgb(58u8, 58u8, 54u8, 1.0) }
+
+priv fn paint_chart_grid(mut c: ui.canvas.Ctx, scale: ChartScale, w: f32, h: f32, hover: Option<f32>) {
+    for i in 0u64..scale.steps + 1u64 {
+        let y: f32 = h * i.to_f32() / scale.steps.to_f32()
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), ui.canvas.StrokeStyle.plain(chart_grid_ink()))
+    }
+    if hover is .Some(x) {
+        c.line(ui.canvas.Pt.new(x * w, 0.0), ui.canvas.Pt.new(x * w, h), ui.canvas.StrokeStyle.plain(ui.Color.srgb(150u8, 150u8, 143u8, 1.0)))
+    }
+}
+
+priv fn paint_bars(mut c: ui.canvas.Ctx, data: ChartData, s: ChartSeries, scale: ChartScale, w: f32, h: f32, hover: Option<u64>) {
+    let slot: f32 = w / data.places.len().to_f32()
+    let bar_w: f32 = std.num.min(std.num.max(slot * 0.72, 1.0), 72.0)
+    let zero: f32 = h - scale.place(0.0) * h
+    for i in 0u64..data.places.len() {
+        if s.values[i] is .Some(v) {
+            let x: f32 = data.places[i] * w
+            let faded: bool = hover.is_some() && hover != .Some(i)
+            let ink: ui.Color = chart_ink(if faded { 0.45 } else { 0.9 })
+            // Strokes have round ends, so each bar is a longer stroke clipped to the bar's exact box.
+            // Triangles would be simpler, but the web host does not draw them.
+            let top: f32 = h - scale.place(v) * h
+            let (from, to): (f32, f32) = (std.num.min(top, zero), std.num.max(top, zero))
+            if to > from {
+                c.set_clip(ui.Rect.new(x - bar_w * 0.5, from, bar_w, to - from))
+                c.line(ui.canvas.Pt.new(x, from - bar_w), ui.canvas.Pt.new(x, to + bar_w), ui.canvas.StrokeStyle { width: bar_w + 2.0, ink })
+            }
+        }
+    }
+}
+
+/// Draws the segments that start at points `from..to`. A missing value leaves a gap.
+priv fn paint_line(mut c: ui.canvas.Ctx, data: ChartData, s: ChartSeries, scale: ChartScale, w: f32, h: f32, from: u64, to: u64) {
+    for i in from..std.num.min(to, data.places.len() - 1u64) {
+        if s.values[i] is .Some(v0) {
+            if s.values[i + 1u64] is .Some(v1) {
+                let a: ui.canvas.Pt = ui.canvas.Pt.new(data.places[i] * w, h - scale.place(v0) * h)
+                let b: ui.canvas.Pt = ui.canvas.Pt.new(data.places[i + 1u64] * w, h - scale.place(v1) * h)
+                c.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: chart_ink(1.0) })
+            }
+        }
+    }
+}
+
+priv fn draw_plot<M>(data: ChartData, si: u64, scale: ChartScale, w: f32, h: f32, hover: Option<u64>, mut v: ui.View<M>) {
+    let size: ui.Size = ui.Size { w, h }
+    let s: ChartSeries = data.series[si].clone()
+    let hover_x: Option<f32> = match hover {
+        .Some(i) if data.shape == .Line => .Some(data.places[i])
+        _ => .None
+    }
+    v.canvas_static("grid", size) { mut c => paint_chart_grid(mut c, scale, w, h, hover_x) }
+    if data.shape == .Bars {
+        v.canvas_static("bars", size) { mut c => paint_bars(mut c, data, s, scale, w, h, hover) }
+        return
+    }
+    let segments: u64 = data.places.len() - 1u64
+    for part in 0u64..(segments + CHART_STROKES - 1u64) / CHART_STROKES {
+        v.canvas_static("line_$part", size) { mut c => paint_line(mut c, data, s, scale, w, h, part * CHART_STROKES, (part + 1u64) * CHART_STROKES) }
+    }
+}
+
+/// Labels under the plot, each starting at the point it names.
+priv fn draw_x_labels<M>(data: ChartData, w: f32, st: ui.StyleId, mut v: ui.View<M>) {
+    let n: u64 = data.labels.len()
+    let slots: u64 = std.num.max(std.num.min(n, (w / CHART_X_LABEL_W).to_u64()), 1u64)
+    let every: u64 = (n + slots - 1u64) / slots
+    let count: u64 = if data.shape == .Bars { (n + every - 1u64) / every } else { slots }
+    let slot_w: f32 = if data.shape == .Bars { w * every.to_f32() / n.to_f32() } else { w / count.to_f32() }
+    let chars: u64 = std.num.max((slot_w / 7.0).to_u64(), 4u64)
+    v.row("x_labels", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: CHART_LABEL_H }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0u64..count {
+            let at: u64 = if data.shape == .Bars { i * every } else { data.nearest(i.to_f32() / count.to_f32()) }
+            v.text_box("x_$i", truncate_text(data.labels[at], chars), .Fixed { pt: slot_w }, .Fill, st)
+        }
+    }
+}
+
+priv fn draw_chart_panel<M, H: NativeHost<M>>(data: ChartData, si: u64, w: f32, h: f32, hover: Option<u64>, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let s: ChartSeries = data.series[si].clone()
+    let scale: ChartScale = chart_scale(s.values.view_of())
+    let reading: str = match hover {
+        .Some(i) => "${truncate_text(data.labels[i], 40u64)}   ${match s.values[i] { .Some(n) => format_measure(n), .None => "no value" }}"
+        .None => ""
+    }
+    v.col("panel_$si", ui.Box { w: .Fixed { pt: w + CHART_AXIS_W }, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 12.0, align: .Center }) { mut v =>
+            v.text("name", "${truncate_text(s.name, 40u64)} by ${truncate_text(data.x_name, 40u64)}", st.body_semi)
+            v.text("reading", reading, st.mono)
+        }
+        v.row("plot_row", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            // Each label is centered on its grid line, so the plot starts half a label lower.
+            v.col("y_labels", ui.Box { w: .Fixed { pt: CHART_AXIS_W }, h: .Hug }) { mut v =>
+                let gap: f32 = h / scale.steps.to_f32()
+                for i in 0u64..scale.steps + 1u64 {
+                    v.text_box("y_$i", format_measure(scale.high() - scale.step * i.to_f64()), .Fill, .Fixed { pt: if i == scale.steps { CHART_LABEL_H } else { gap } }, st.mono_dim)
+                }
+            }
+            v.col("plot_col", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+                v.spacer("plot_top", .Fill, .Fixed { pt: CHART_LABEL_H * 0.5 })
+                v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => draw_plot(data, si, scale, w, h, hover, mut v) }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Move => {
+                            let at: u64 = data.nearest(ev.x / w)
+                            if hover == .Some(at) { ui.Reply.Pass } else { ui.Reply.Send(host.wrap_msg(Msg.HoverChart(at))) }
+                        }
+                        .Leave => if hover.is_some() { ui.Reply.Send(host.wrap_msg(Msg.LeaveChart)) } else { ui.Reply.Pass }
+                        _ => ui.Reply.Pass
+                    }
+                }
+                v.spacer("plot_end", .Fill, .Fixed { pt: 6.0 })
+                draw_x_labels(data, w, st.mono_dim, mut v)
+            }
+        }
+    }
+}
+
+/// Numbers above the chart: what was read, how fast, and how long it took to get here.
+pub fn speed_facts(tab: QueryTab) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if tab.scan is .Some(q) {
+        out.push(("Rows read", rounded_count(q.rows.to_f64())))
+        out.push(("Data read", format_byte_size(q.bytes)))
+        out.push(("Database time", format_elapsed(q.elapsed_ns / 1_000_000u64)))
+        out.push(("Rows per second", rounded_count(per_second(q.rows, q.elapsed_ns).to_f64())))
+    }
+    if tab.exec_ms is .Some(ms) { out.push(("Total time", format_elapsed(ms))) }
+    out
+}
+
+priv fn draw_speed<M>(tab: QueryTab, max: u64, st: ConsoleStyles, mut v: ui.View<M>) {
+    let facts: Vec<(str, str)> = speed_facts(tab)
+    if facts.is_empty() { return }
+    let big: ui.StyleId = v.style(ui.Style { color: .Some(chart_ink(1.0)), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 22.0, explicit_face: true } })
+    v.row("speed", ui.Box { w: .Fill, h: .Fixed { pt: CHART_SPEED_H }, gap: 28.0, align: .Center }) { mut v =>
+        for i in 0u64..std.num.min(facts.len(), max) {
+            v.col("fact_$i", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("value", facts[i].1, big)
+                v.text("label", facts[i].0, st.dim)
+            }
+        }
+    }
+}
+
+priv fn draw_chart_message<M>(text: str, st: ConsoleStyles, mut v: ui.View<M>) {
+    v.col("chart_msg", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(CHART_PAD), style: st.results_bg }) { mut v =>
+        v.text("chart_msg_txt", text, st.dim)
+    }
+}
+
+priv fn draw_chart<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, visual: RunVisual, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
+    let .Some(res) = tab.result else {
+        draw_chart_message(if visual.skeleton { "Running…" } else { "Run a query to see a chart." }, st, mut v)
+        return
+    }
+    // Rows on disk are loaded a moment after the result appears.
+    if res.rows.is_empty() && tab.pageable_rows() > 0u64 {
+        draw_chart_message("Loading rows…", st, mut v)
+        return
+    }
+    let data: ChartData = match chart_of(res) {
+        .Ok(d) => d.clone()
+        .Err(why) => {
+            draw_chart_message(why, st, mut v)
+            return
+        }
+    }
+    let hover: Option<u64> = match s.chart_hover {
+        .Some(i) if i < data.labels.len() => .Some(i)
+        _ => .None
+    }
+    let panels: u64 = data.series.len()
+    let full_w: f32 = s.viewport_w - s.sidebar_width() - CHART_PAD * 2.0
+    // Side by side when each stays wide enough to read, otherwise under each other.
+    let across: bool = panels > 1u64 && full_w / panels.to_f32() >= CHART_PANEL_MIN_W
+    let share: f32 = if across { (full_w - CHART_GAP * (panels - 1u64).to_f32()) / panels.to_f32() } else { full_w }
+    let w: f32 = std.num.max(share - CHART_AXIS_W, 80.0).floor()
+    // The results take the lower part of the window, below the editor.
+    let room: f32 = s.viewport_h * 0.54 - 102.0 - CHART_PAD * 2.0 - (if speed_facts(tab).is_empty() { 0.0 } else { CHART_SPEED_H })
+    let rows: f32 = if across { 1.0 } else { panels.to_f32() }
+    let h: f32 = std.num.clamp(room / rows - 72.0, 96.0, 420.0).floor()
+    let body: ui.StyleId = if visual.opacity < 1.0 { v.style(ui.Style { opacity: visual.opacity }) } else { ui.StyleId.none() }
+    v.scroll("chart_view", ui.Box { w: .Fill, h: .Fill, style: st.results_bg }) { mut v =>
+        v.col("chart_body", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(CHART_PAD), style: body }) { mut v =>
+            draw_speed(tab, if s.is_mobile() { 3u64 } else { 5u64 }, st, mut v)
+            if across {
+                v.row("panels", ui.Box { w: .Fill, h: .Hug, gap: CHART_GAP }) { mut v =>
+                    for si in 0u64..panels { draw_chart_panel(data, si, w, h, hover, st, mut v, host) }
+                }
+            } else {
+                for si in 0u64..panels { draw_chart_panel(data, si, w, h, hover, st, mut v, host) }
+            }
+            if !data.note.is_empty() { v.text("chart_note", data.note, st.dim) }
+        }
+    }
+}

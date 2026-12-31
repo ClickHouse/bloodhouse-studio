@@ -386,3 +386,26 @@ test "a sort that runs out of memory runs again using the disk" {
         }
     }
 }
+
+test "the desktop keeps what ClickHouse says it read" {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("X-ClickHouse-Summary", "{\"read_rows\":\"200\",\"read_bytes\":\"1600\",\"total_rows_to_read\":\"200\",\"elapsed_ns\":\"1000000\"}")?
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Target { target: DESCRIBE_TARGET }, 200u16, DESCRIBE_BODY))
+        .with_route(http.StubRoute.ok(.Post, .Target { target: STREAM_TARGET }, 200u16, move headers, arrow_rows(2u64)?))
+        .with_route(http.StubRoute.text(.Post, .Any, 200u16, ""))
+    provide { std.sys.Clock.Fixed } {
+        provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+            std.sys.Fs.make_dir_all("/run")?
+            let s: DesktopState = test_state()
+            queue_query(mut s, "SELECT id, note FROM t")
+            let _changed: bool = apply_events(mut s, run_outbox(mut s, .None))
+            assert tab_of(s).scan == .Some(studio_ui.ScanStats { rows: 200u64, bytes: 1_600u64, elapsed_ns: 1_000_000u64 })
+            // The chart asks for every row of a small result, not one page.
+            s.app.dispatch(studio_ui.Msg.SetResultTab(.Chart))
+            sync_results(mut s.app, mut s.session, 100u64)
+            let .Some(res) = tab_of(s).result else { assert false; return }
+            assert res.rows.len() == tab_of(s).pageable_rows() && res.rows.len() > 50u64
+        }
+    }
+}

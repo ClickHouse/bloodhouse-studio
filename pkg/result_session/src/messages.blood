@@ -47,7 +47,7 @@ pub struct Command {
 /// Worker to page, except `fetch` and `abort`, which the worker's own host carries out.
 @derive(Eq, Show, std.Json)
 pub struct Event {
-    /// `described`, `progress`, `ended`, `page`, `page_failed`, `search`, `text`, `cell`, `released`,
+    /// `described`, `scanned`, `progress`, `ended`, `page`, `page_failed`, `search`, `text`, `cell`, `released`,
     /// `usage`, `fetch` or `abort`.
     pub kind: str
     pub id: u64 = 0u64

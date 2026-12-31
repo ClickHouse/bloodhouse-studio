@@ -1,0 +1,175 @@
+namespace studio_ui
+
+priv fn col(name: str, data_type: str) -> domain.ColumnMeta {
+    domain.ColumnMeta { name: name.clone(), data_type: data_type.clone(), nullable: false }
+}
+
+priv fn table(columns: Vec<domain.ColumnMeta>, rows: Vec<Vec<domain.CellValue>>) -> domain.QueryResult {
+    domain.QueryResult { columns: columns.clone(), rows: rows.clone(), row_count: rows.len() }
+}
+
+priv fn why_not(res: domain.QueryResult) -> str {
+    match chart_of(res) {
+        .Ok(_) => ""
+        .Err(e) => e.clone()
+    }
+}
+
+test "months and a count make a line, in time order, with true distances" {
+    let res: domain.QueryResult = table([col("month", "Date"), col("trips", "UInt64")], [
+        [.Text("2015-03-01"), .Int64(30)],
+        [.Text("2015-01-01"), .Int64(10)],
+        [.Text("2015-02-01"), .Int64(20)],
+    ])
+    let .Ok(c) = chart_of(res) else { assert false; return }
+    assert c.shape == .Line
+    assert c.labels == ["2015-01-01", "2015-02-01", "2015-03-01"]
+    assert c.series.len() == 1u64 && c.series[0].name == "trips"
+    assert c.series[0].values == [.Some(10.0), .Some(20.0), .Some(30.0)]
+    assert c.places[0] == 0.0 && c.places[2] == 1.0
+    // January is longer than February.
+    assert c.places[1] > 0.52 && c.places[1] < 0.53
+    assert c.nearest(0.0) == 0u64 && c.nearest(0.5) == 1u64 && c.nearest(2.0) == 2u64
+}
+
+test "text and numbers make bars, one panel per number column" {
+    let res: domain.QueryResult = table([col("rides", "UInt64"), col("city", "LowCardinality(String)"), col("fare", "Float64")], [
+        [.Int64(5), .Text("Queens"), .Float64(1.5)],
+        [.Text("18446744073709551615"), .Text("Bronx"), .Null],
+    ])
+    let .Ok(c) = chart_of(res) else { assert false; return }
+    assert c.shape == .Bars && c.x_name == "city"
+    assert c.labels == ["Queens", "Bronx"]
+    assert c.places == [0.25, 0.75]
+    assert c.series.len() == 2u64
+    assert c.series[0].values[1].is_some()
+    assert c.series[1].values == [.Some(1.5), .None]
+}
+
+test "charts say what they leave out" {
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in 0u64..80u64 { rows.push([domain.CellValue.Text("name $i"), domain.CellValue.Int64(i.to_i64())]) }
+    let .Ok(c) = chart_of(table([col("name", "String"), col("n", "Int64")], rows)) else { assert false; return }
+    assert c.labels.len() == 60u64
+    assert c.note == "Showing 60 of 80 rows"
+}
+
+test "results that cannot be charted explain why" {
+    assert why_not(table([col("a", "String")], [[.Text("x")]])).contains("at least one number")
+    assert why_not(table([col("a", "String"), col("n", "Int64")], [])) == "There are no rows to chart."
+    // One line through several groups would zigzag.
+    let grouped: domain.QueryResult = table([col("day", "Date"), col("source", "String"), col("n", "Int64")], [
+        [.Text("2024-01-01"), .Text("a"), .Int64(1)],
+        [.Text("2024-01-01"), .Text("b"), .Int64(2)],
+    ])
+    assert why_not(grouped).contains("share the same \"day\"")
+}
+
+test "axes use round numbers and include zero" {
+    assert chart_scale([.Some(14_586_344.0), .None]) == ChartScale { low: 0.0, step: 5_000_000.0, steps: 3u64 }
+    assert chart_scale([.Some(1.35), .Some(1.04)]) == ChartScale { low: 0.0, step: 0.5, steps: 3u64 }
+    let mixed: ChartScale = chart_scale([.Some(0.0 - 30.0), .Some(50.0)])
+    assert mixed == ChartScale { low: 0.0 - 40.0, step: 20.0, steps: 5u64 }
+    assert mixed.place(0.0 - 40.0) == 0.0 && mixed.place(60.0) == 1.0
+    assert chart_scale([.Some(0.0)]).steps == 1u64
+    assert format_measure(14_586_344.0) == "14.6M"
+    assert format_measure(1.35) == "1.35" && format_measure(1.5) == "1.5" && format_measure(1.04) == "1.04" && format_measure(0.0 - 40.0) == "-40"
+    assert format_measure(1_234.0) == "1,234"
+    assert format_measure(100_000_000.0) == "100M" && format_measure(999_960.0) == "1M" && format_measure(12_345.0) == "12.3K"
+    assert format_measure(1_298_979_494.0) == "1.3B" && format_measure(2_500_000_000_000.0) == "2.5T"
+}
+
+priv fn day(s: str) -> f64 { (time_place(s) ?? 0.0) / 86_400.0 }
+
+test "times are placed by the calendar" {
+    assert day("2024-03-01") - day("2024-02-28") == 2.0
+    assert day("2023-03-01") - day("2023-02-28") == 1.0
+    assert day("2025-01-01") - day("2024-01-01") == 366.0
+    assert (time_place("2024-01-01 01:00:30") ?? 0.0) - (time_place("2024-01-01 00:00:00") ?? 0.0) == 3_630.0
+    assert time_place("yesterday").is_none() && time_place("2024-13-01").is_none()
+}
+
+test "speed is shown only when the database had finished reading" {
+    let done: str = "{\"read_rows\":\"1298979494\",\"read_bytes\":\"5195917976\",\"written_rows\":\"0\",\"total_rows_to_read\":\"1298979494\",\"elapsed_ns\":\"810884329\",\"memory_usage\":\"1\"}"
+    assert parse_scan_stats(done) == .Some(ScanStats { rows: 1_298_979_494u64, bytes: 5_195_917_976u64, elapsed_ns: 810_884_329u64 })
+    assert parse_scan_stats("{\"read_rows\":\"65409\",\"read_bytes\":\"1\",\"total_rows_to_read\":\"1298979494\",\"elapsed_ns\":\"1\"}").is_none()
+    assert parse_scan_stats("{\"read_rows\":\"0\",\"read_bytes\":\"0\",\"total_rows_to_read\":\"0\",\"elapsed_ns\":\"1\"}").is_none()
+    assert parse_scan_stats("").is_none() && parse_scan_stats("{}").is_none()
+
+    let tab: QueryTab = make_blank_tab(1u64)
+    assert speed_facts(tab).is_empty()
+    tab.scan = parse_scan_stats(done)
+    tab.exec_ms = .Some(871u64)
+    assert speed_facts(tab) == [("Rows read", "1.3B"), ("Data read", format_byte_size(5_195_917_976u64)), ("Database time", "810 ms"), ("Rows per second", "1.6B"), ("Total time", "871 ms")]
+}
+
+test "the chart tab loads more than one page, and the table goes back to its own" {
+    let app: StudioApp = tracked_app()
+    complete_run(mut app, 7u64, 5_000u64)
+    assert app.active_tab_view().page_rows().len() == 50u64
+    app.dispatch(Msg.SetResultTab(.Chart))
+    assert app.active_tab_view().page_rows().len() == CHART_MAX_ROWS
+    app.dispatch(Msg.HoverChart(3u64))
+    assert app.chart_hover == .Some(3u64)
+    app.dispatch(Msg.SetResultTab(.Table))
+    assert app.chart_hover.is_none()
+    assert app.active_tab_view().page_rows().len() == 50u64
+}
+
+test "what a run read belongs to that run only" {
+    let app: StudioApp = tracked_app()
+    let stats: ScanStats = ScanStats { rows: 10u64, bytes: 20u64, elapsed_ns: 30u64 }
+    app.begin_run(1u64, 0u64)
+    app.note_scan(99u64, stats)
+    assert app.active_tab_view().scan.is_none()
+    app.note_scan(1u64, stats)
+    assert app.active_tab_view().scan == .Some(stats)
+    app.begin_run(2u64, 5u64)
+    assert app.active_tab_view().scan.is_none()
+}
+
+test "charts draw at every window size, with no strokes left out" {
+    let rows: Vec<Vec<domain.CellValue>> = []
+    for i in 0u64..700u64 { rows.push([domain.CellValue.Int64(i.to_i64()), domain.CellValue.Int64((i % 37u64).to_i64()), domain.CellValue.Float64(i.to_f64() * 0.5)]) }
+    let long: domain.QueryResult = table([col("n", "UInt64"), col("a", "UInt64"), col("b", "Float64")], rows)
+    let short: domain.QueryResult = table([col("city", "String"), col("a", "UInt64")], [[.Text("Queens"), .Int64(4)], [.Text("Bronx"), .Int64(2)]])
+    for res in [long, short] {
+        let sizes: Vec<(f32, f32)> = [(1280.0, 820.0), (700.0, 900.0), (390.0, 844.0)]
+        for size in sizes {
+            let app: StudioApp = tracked_app()
+            app.set_viewport(size.0, size.1)
+            app.mobile_tab = .Results
+            app.apply_result(res.clone())
+            app.dispatch(Msg.SetResultTab(.Chart))
+            app.dispatch(Msg.HoverChart(1u64))
+            let v: ui.View<Msg> = ui.View.new<Msg>(4096u64, size.0, size.1)
+            v.begin()
+            app.draw(mut v)
+            let strokes: u64 = v.decl.strokes.len()
+            // Two panels of 699 segments, or two bars, each with grid lines.
+            assert strokes > (if res.rows.len() == 700u64 { 1_398u64 } else { 2u64 })
+            // The web host draws no triangles, so a chart must not depend on them.
+            assert v.decl.tris.is_empty()
+            for c in v.decl.canvases { assert c.dropped == 0u32 }
+        }
+    }
+}
+
+test "the demo service opens with charts ready to run, other services do not" {
+    let ws: ConnectionWorkspace = make_workspace(DEMO_SERVICE_ID, "Trillion Rows", .ClickHouse, "c", "")
+    assert ws.tabs.len() == 4u64 && ws.next_tab_seq == 5u64
+    for t in ws.tabs { assert t.result_tab == .Chart && t.sql.contains("FROM datasets.") }
+    let plain: ConnectionWorkspace = make_workspace("svc:x", "x", .ClickHouse, "c", "")
+    assert plain.tabs.len() == 1u64 && plain.tabs[0].result_tab == .Table && plain.next_tab_seq == 2u64
+}
+
+test "running a query keeps the chart open, but leaves other views for the table" {
+    let app: StudioApp = tracked_app()
+    app.set_sql("SELECT 1")
+    app.dispatch(Msg.SetResultTab(.Chart))
+    app.dispatch(Msg.RunQuery)
+    assert app.active_tab_view().result_tab == .Chart
+    app.dispatch(Msg.SetResultTab(.Json))
+    app.dispatch(Msg.RunQuery)
+    assert app.active_tab_view().result_tab == .Table
+}

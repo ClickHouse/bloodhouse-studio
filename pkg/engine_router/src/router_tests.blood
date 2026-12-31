@@ -863,3 +863,14 @@ test "save_service rejects unreachable backend on probe failure without storing 
         }
     }
 }
+
+test "the public datasets are offered only when asked for, and hold no secrets" {
+    assert seed_builtin_services(ConfiguredProfiles {}).is_empty()
+    let seeded: Vec<SavedServiceRecord> = seed_builtin_services(ConfiguredProfiles { public_datasets: true })
+    assert seeded.len() == 1u64
+    let s: engine.ServiceSummary = seeded[0].summary.clone()
+    assert s.id == "demo:trillionrows" && s.engine == .ClickHouse && s.builtin && s.port == 443u16
+    let .ClickHouse(t) = seeded[0].target else { assert false; return }
+    assert t.base_url == "https://trillionrows.com" && t.password.is_empty()
+    assert engine_ch.config_from_target(t)?.user == "datasets"
+}

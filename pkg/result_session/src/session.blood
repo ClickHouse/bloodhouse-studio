@@ -325,6 +325,13 @@ priv fn Session.retry_sort(mut s: Session, i: u64, text: str) -> bool {
     true
 }
 
+/// Passes on what the database says it read. `text` is its summary header.
+pub fn Session.scanned(mut s: Session, id: u64, text: str) {
+    if s.stream_at(id).is_some() && !text.is_empty() {
+        s.out.push(Event { kind: "scanned", id, text: text.clone() })
+    }
+}
+
 /// Ends a stream. `status` is the HTTP status, or 0 when the connection failed, and `text` is the body of
 /// an error reply.
 pub fn Session.finished(mut s: Session, id: u64, status: u32, text: str, now_ms: u64) {

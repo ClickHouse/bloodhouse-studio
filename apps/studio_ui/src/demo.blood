@@ -1,0 +1,26 @@
+namespace studio_ui
+
+/// The built-in service for the public datasets at trillionrows.com.
+pub const DEMO_SERVICE_ID: str = "demo:trillionrows"
+
+priv const DEMO_QUERIES: [(str, str); 4] = [
+    ("Taxi trips", "-- 1.3 billion New York taxi trips, 2009 to 2016\nSELECT toStartOfMonth(pickup_datetime) AS month, count() AS trips\nFROM datasets.nyc_taxi_trips\nGROUP BY month\nORDER BY month"),
+    ("Uber and Lyft tips", "-- 1.7 billion rides since 2019\nSELECT toStartOfMonth(pickup_datetime) AS month, count() AS trips, round(avg(tips), 2) AS average_tip\nFROM datasets.nyc_taxi_fhvhv\nGROUP BY month\nORDER BY month"),
+    ("Flight altitudes", "-- 1.7 billion aircraft positions, in feet\nSELECT intDiv(altitude, 1000) * 1000 AS altitude_ft, count() AS reports\nFROM datasets.planes_sample100\nWHERE altitude BETWEEN 0 AND 45000\nGROUP BY altitude_ft\nORDER BY altitude_ft"),
+    ("Taxi pickups by hour", "-- 1.3 billion New York taxi trips\nSELECT toHour(pickup_datetime) AS hour, count() AS trips\nFROM datasets.nyc_taxi_trips\nGROUP BY hour\nORDER BY hour"),
+]
+
+/// Query tabs that open with the demo service. Each one opens on its chart.
+priv fn demo_tabs() -> Vec<QueryTab> {
+    let out: Vec<QueryTab> = []
+    for q in DEMO_QUERIES {
+        let tab: QueryTab = make_blank_tab(out.len() + 1u64)
+        tab.title = q.0.clone()
+        tab.sql = q.1.clone()
+        tab.caret = q.1.len()
+        tab.result_tab = .Chart
+        tab.status_text = "Ready"
+        out.push(move tab)
+    }
+    out
+}

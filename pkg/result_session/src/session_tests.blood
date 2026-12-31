@@ -238,3 +238,16 @@ test "a sort that runs out of memory is fetched again with less memory, once" {
         assert of_kind(s.take_events(), "ended").len() == 1u64
     }
 }
+
+test "what the database read is passed on only for a running query" {
+    let s: Session = Session.new("", "page", 1_000_000u64)
+    s.scanned(1u64, "{}")
+    assert s.take_events().is_empty()
+    provide { std.sys.MemFs } { s.command(Command { kind: "start", id: 1u64, request: .Some(QueryRequest { sql: "SELECT 1" }) }, 0u64) }
+    let _fetch: Vec<Event> = s.take_events()
+    s.scanned(1u64, "")
+    assert s.take_events().is_empty()
+    s.scanned(1u64, "{\"read_rows\":\"5\"}")
+    let evs: Vec<Event> = s.take_events()
+    assert evs.len() == 1u64 && evs[0].kind == "scanned" && evs[0].id == 1u64 && evs[0].text.contains("read_rows")
+}
