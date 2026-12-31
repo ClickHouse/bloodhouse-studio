@@ -117,6 +117,8 @@ test "speed is shown only when the database had finished reading" {
     let done: str = "{\"read_rows\":\"1298979494\",\"read_bytes\":\"5195917976\",\"written_rows\":\"0\",\"total_rows_to_read\":\"1298979494\",\"elapsed_ns\":\"810884329\",\"memory_usage\":\"1\"}"
     assert parse_scan_stats(done) == .Some(ScanStats { rows: 1_298_979_494u64, bytes: 5_195_917_976u64, elapsed_ns: 810_884_329u64 })
     assert parse_scan_stats("{\"read_rows\":\"65409\",\"read_bytes\":\"1\",\"total_rows_to_read\":\"1298979494\",\"elapsed_ns\":\"1\"}").is_none()
+    // The total is not known.
+    assert parse_scan_stats("{\"read_rows\":\"37060\",\"read_bytes\":\"1\",\"total_rows_to_read\":\"0\",\"elapsed_ns\":\"1\"}").is_none()
     assert parse_scan_stats("{\"read_rows\":\"0\",\"read_bytes\":\"0\",\"total_rows_to_read\":\"0\",\"elapsed_ns\":\"1\"}").is_none()
     assert parse_scan_stats("").is_none() && parse_scan_stats("{}").is_none()
 
@@ -138,6 +140,25 @@ test "the chart tab loads more than one page, and the table goes back to its own
     app.dispatch(Msg.SetResultTab(.Table))
     assert app.chart_hover.is_none()
     assert app.active_tab_view().page_rows().len() == 50u64
+}
+
+test "a chart waits for its own rows instead of drawing a page of the table" {
+    let app: StudioApp = tracked_app()
+    complete_run(mut app, 7u64, 5_000u64)
+    app.dispatch(Msg.SetResultTab(.Chart))
+    assert app.active_tab_view().chart_wait() == .Some("Loading rows…")
+    let (ids, rows): (Vec<u64>, Vec<Vec<domain.CellValue>>) = page_of(0u64, CHART_MAX_ROWS)
+    app.set_page(0u64, 0u64, ids.clone(), move rows)
+    assert app.active_tab_view().chart_wait().is_none()
+    // A read that failed is not still loading.
+    app.fail_page(0u64, 0u64, move ids, "disk error")
+    assert app.active_tab_view().chart_wait() == .Some("The rows for this chart could not be read.")
+
+    // A result that fits on one page is already complete.
+    let small: StudioApp = tracked_app()
+    complete_run(mut small, 8u64, 24u64)
+    small.dispatch(Msg.SetResultTab(.Chart))
+    assert small.active_tab_view().chart_wait().is_none()
 }
 
 test "what a run read belongs to that run only" {

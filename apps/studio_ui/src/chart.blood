@@ -32,12 +32,13 @@ priv struct SummaryHeader {
 }
 
 /// Reads an `X-ClickHouse-Summary` header. It is sent with the first rows, so a query that was still
-/// reading then has no final numbers and gives none.
+/// reading then has no final numbers and gives none. A total of zero means ClickHouse does not know it.
 pub fn parse_scan_stats(raw: str) -> Option<ScanStats> {
     try {
         let head: SummaryHeader = std.json.decode<SummaryHeader>(raw)?
         let rows: u64 = std.num.parse_u64(head.read_rows)?
-        if rows == 0u64 || rows < std.num.parse_u64(head.total_rows_to_read)? {
+        let total: u64 = std.num.parse_u64(head.total_rows_to_read)?
+        if total == 0u64 || rows < total {
             return .None
         }
         .Some(ScanStats { rows, bytes: std.num.parse_u64(head.read_bytes)?, elapsed_ns: std.num.parse_u64(head.elapsed_ns)? })
@@ -478,14 +479,29 @@ priv fn draw_chart_message<M>(text: str, st: ConsoleStyles, mut v: ui.View<M>) {
     }
 }
 
+/// What to show while the rows a chart needs are not in memory. They are read from disk a moment after the
+/// result appears or the tab changes, and until then only a page of the table may be there.
+pub fn QueryTab.chart_wait(tab: QueryTab) -> Option<str> {
+    let .Some(p) = tab.paged else { return .None }
+    // Nothing more can be read, so the chart shows the page that is left.
+    if p.state == .Released { return .None }
+    let wanted: Vec<u64> = tab.page_rows()
+    if p.window == wanted {
+        let unread: bool = !wanted.is_empty() && (match tab.result { .Some(r) => r.rows.is_empty(), .None => true })
+        return if unread { .Some("The rows for this chart could not be read.") } else { .None }
+    }
+    // More than a table page was loaded for a chart. It stays while rows are added to it.
+    if p.window.len() > GRID_PAGE_SIZE && !wanted.is_empty() && p.window[0] == wanted[0] { return .None }
+    .Some("Loading rows…")
+}
+
 priv fn draw_chart<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, visual: RunVisual, st: ConsoleStyles, mut v: ui.View<M>, host: H) {
     let .Some(res) = tab.result else {
         draw_chart_message(if visual.skeleton { "Running…" } else { "Run a query to see a chart." }, st, mut v)
         return
     }
-    // Rows on disk are loaded a moment after the result appears.
-    if res.rows.is_empty() && tab.pageable_rows() > 0u64 {
-        draw_chart_message("Loading rows…", st, mut v)
+    if tab.chart_wait() is .Some(why) {
+        draw_chart_message(why, st, mut v)
         return
     }
     let data: ChartData = match chart_of(res) {
