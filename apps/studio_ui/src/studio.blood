@@ -246,6 +246,7 @@ pub struct PendingAction {
     pub batch_index: u64 = 0
     pub batch_total: u64 = 0
     pub hidden: bool = false
+    pub result_id: u64 = 0
 }
 
 pub struct QueryTab {
@@ -1258,14 +1259,18 @@ priv fn set_tab_error(mut app: StudioApp, message: str) {
 }
 
 priv fn queue_run(mut app: StudioApp) {
-    queue_run_mode(mut app, .All)
+    queue_run_mode_page(mut app, .All, 0u64)
 }
 
 pub fn StudioApp.run_at_cursor(mut app: StudioApp) {
-    queue_run_mode(mut app, .AtCursor)
+    queue_run_mode_page(mut app, .AtCursor, 0u64)
 }
 
 priv fn queue_run_mode(mut app: StudioApp, mode: RunMode) {
+    queue_run_mode_page(mut app, mode, 0u64)
+}
+
+priv fn queue_run_mode_page(mut app: StudioApp, mode: RunMode, target_page: u64) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
     let tab: QueryTab = app.workspaces[wi].tabs[ti].clone()
@@ -1316,6 +1321,7 @@ priv fn queue_run_mode(mut app: StudioApp, mode: RunMode) {
         0u64
     }
     let steps: Vec<PendingAction> = Vec.with_capacity(total)
+    let empty_columns: Vec<domain.ColumnMeta> = []
     for i in 0u64..total {
         let hidden: bool = i + 1u64 < total
         steps.push(PendingAction {
@@ -1328,8 +1334,9 @@ priv fn queue_run_mode(mut app: StudioApp, mode: RunMode) {
             param_name: primary_name.clone()
             param_value: primary_value.clone()
             param_pairs: pairs.clone()
-            view: view.clone()
-            view_columns: view_columns.clone()
+            view: if hidden { result_view.GridView {} } else { view.clone() }
+            view_columns: if hidden { empty_columns.clone() } else { view_columns.clone() }
+            target_page: if hidden { 0u64 } else { target_page }
             batch_id
             batch_index: i + 1u64
             batch_total: total
@@ -2956,7 +2963,9 @@ priv fn close_tab_in_active(mut app: StudioApp, idx: u64) {
     app.dismiss_completion()
     clear_view_overlays(mut app)
     if app.workspaces[wi].tabs[idx].batch.is_some() {
-        let _ = app.cancel_batch(wi, idx)
+        if app.cancel_batch(wi, idx) is .Some(active_id) {
+            app.pending_actions.push(PendingAction { kind: "stop_result", result_id: active_id })
+        }
     }
     if count == 1u64 {
         let seq: u64 = app.workspaces[wi].next_tab_seq
@@ -5771,10 +5780,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .ReloadResult => {
                 s.dismiss_completion()
                 let page: u64 = s.workspaces[wi].tabs[ti].row_page
-                queue_run(mut s)
-                if !s.pending_actions.is_empty() {
-                    s.pending_actions[s.pending_actions.len() - 1u64].target_page = page
-                }
+                queue_run_mode_page(mut s, .All, page)
             }
             .SaveQuery => {
                 s.dismiss_completion()

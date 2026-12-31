@@ -308,3 +308,17 @@ test "cancelling a multi-statement run stops the active hidden step" {
         assert r.tab().result.is_none()
     }
 }
+
+test "multi-statement run fails cleanly when browser result storage is unavailable" {
+    provide { std.sys.MemFs } {
+        let r: Rig = Rig.new()?
+        r.web.unavailable = true
+        r.app.set_sql("SELECT 1; SELECT 2")
+        r.app.dispatch(studio_ui.Msg.RunQuery)
+        r.pump()
+        assert r.tab().batch.is_none()
+        assert !r.tab().is_running()
+        assert r.tab().is_error
+        assert r.fetches.is_empty()
+    }
+}

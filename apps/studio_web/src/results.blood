@@ -97,6 +97,9 @@ priv fn start_run(mut app: studio_ui.StudioApp, mut w: WebResults, act: studio_u
         return
     }
     if w.unavailable {
+        if act.batch_id != 0u64 {
+            let _ = app.finish_batch(act.batch_id, false, UNAVAILABLE_TEXT)
+        }
         app.set_error(UNAVAILABLE_TEXT)
         return
     }
@@ -212,6 +215,8 @@ pub fn take_result_actions(mut app: studio_ui.StudioApp, mut w: WebResults) {
             start_run(mut app, mut w, act)
         } else if act.kind == "cancel_run" {
             cancel_run(mut app, mut w)
+        } else if act.kind == "stop_result" {
+            w.send(result_session.Command { kind: "stop", id: act.result_id })
         } else if act.kind == "search_result" {
             start_search(mut app, mut w)
         } else if act.kind == "inspect_cell" {

@@ -1015,6 +1015,8 @@ pub fn drain_pending_actions(
             save_query_direct(mut app, act, sess.connected)
         } else if act.kind == "cancel_run" {
             cancel_active_run(mut app, mut sess)
+        } else if act.kind == "stop_result" {
+            sess.stop(act.result_id, .Discard)
         } else if act.kind == "search_result" {
             start_search(mut app, mut sess)
         } else if act.kind == "load_result_json" {

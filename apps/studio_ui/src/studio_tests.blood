@@ -1567,3 +1567,70 @@ test "parameter extraction follows each engine's quoted content rules" {
     let ch: str = r"SELECT `col:ignored`, $heredoc$:ignored; -- $heredoc$, 'it\'s :ignored' FROM t WHERE id = :kept"
     assert extract_sql_params(.ClickHouse, ch) == ["kept"]
 }
+
+test "intermediate batch steps drop grid view transforms and only the final step keeps them" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_sql("SELECT 1; SELECT 2")
+    app.workspaces[0].tabs[0].view_filters = [result_view.FilterSpec { column: 0u64, op: .Eq, value: "click" }]
+    app.workspaces[0].tabs[0].result = .Some(domain.QueryResult {
+        columns: [domain.ColumnMeta { name: "id", data_type: "UInt64", nullable: false }]
+        rows: []
+        row_count: 0u64
+    })
+    app.dispatch(Msg.RunQuery)
+    let .Some(first_json) = app.take_pending_action_json() else { assert false; return }
+    let first: PendingAction = std.json.decode<PendingAction>(first_json) catch {
+        std.json.Bad { .. } => return
+    }
+    assert first.hidden
+    assert first.view.filters.is_empty() && first.view.sort.is_empty() && first.view.expressions.is_empty()
+    assert first.view_columns.is_empty()
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _started: bool = app.batch_started(batch.id, 401u64)
+    app.finish_hidden_run(401u64, true, "")
+    let .Some(final_json) = app.take_pending_action_json() else { assert false; return }
+    let final_act: PendingAction = std.json.decode<PendingAction>(final_json) catch {
+        std.json.Bad { .. } => return
+    }
+    assert !final_act.hidden
+    assert final_act.view.filters.len() == 1u64
+    assert final_act.view_columns.len() == 1u64
+}
+
+test "reloading a multi-statement result keeps the page target for the final statement" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_sql("SELECT 1; SELECT 2")
+    app.workspaces[0].tabs[0].row_page = 3u64
+    app.dispatch(Msg.ReloadResult)
+    let .Some(first_json) = app.take_pending_action_json() else { assert false; return }
+    let first: PendingAction = std.json.decode<PendingAction>(first_json) catch {
+        std.json.Bad { .. } => return
+    }
+    assert first.hidden && first.target_page == 0u64
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _started: bool = app.batch_started(batch.id, 402u64)
+    app.finish_hidden_run(402u64, true, "")
+    let .Some(final_json) = app.take_pending_action_json() else { assert false; return }
+    let final_act: PendingAction = std.json.decode<PendingAction>(final_json) catch {
+        std.json.Bad { .. } => return
+    }
+    assert !final_act.hidden && final_act.target_page == 3u64
+}
+
+test "closing a tab stops an in-flight hidden batch statement" {
+    let app: StudioApp = StudioApp.seeded()
+    app.pending_actions = []
+    app.set_sql("SELECT 1; SELECT 2; SELECT 3")
+    app.dispatch(Msg.RunQuery)
+    let .Some(_first) = app.take_pending_action_json() else { assert false; return }
+    let .Some(batch) = app.active_tab_view().batch else { assert false; return }
+    let _started: bool = app.batch_started(batch.id, 501u64)
+    app.dispatch(Msg.CloseTab(0u64))
+    let .Some(stop_json) = app.take_pending_action_json() else { assert false; return }
+    assert stop_json.contains("\"kind\":\"stop_result\"")
+    assert stop_json.contains("\"result_id\":501")
+    assert app.live_results().is_empty()
+    assert app.active_tab_view().batch.is_none()
+}
