@@ -9,6 +9,7 @@ Workspace {
         "pkg/engine_ch",
         "pkg/engine_router",
         "pkg/sql_intel",
+        "pkg/sql_text",
         "pkg/auth",
         "pkg/api",
         "pkg/mcp_srv",

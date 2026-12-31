@@ -1,0 +1,86 @@
+namespace sql_text
+
+/// PostgreSQL lexical scanner. It knows standard and escape strings, Unicode
+/// escaped strings/identifiers, dollar-quoted strings, doubled-quote
+/// identifiers, line comments and nested block comments.
+pub fn scan_postgres(sql: str) -> Vec<RawStatement> {
+    let out: Vec<RawStatement> = []
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    let first_code_start: u64 = 0u64
+    let has_code: bool = false
+    let last_code_end: u64 = 0u64
+
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if is_space_byte(b) {
+            i += 1u64
+        } else if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i = skip_line_comment(sql, i + 2u64)
+        } else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            let closed: bool = block_comment_closed(sql, i)
+            if !closed {
+                if !has_code { first_code_start = i }
+                has_code = true
+                last_code_end = n
+            }
+            i = skip_block_comment(sql, i)
+        } else if (b == 'E' || b == 'e') && i + 1u64 < n && sql.byte(i + 1u64) == '\'' && !prev_is_word(sql, i) {
+            if !has_code { first_code_start = i }
+            i = skip_quoted(sql, i + 2u64, '\'', true)
+            has_code = true
+            last_code_end = i
+        } else if (b == 'U' || b == 'u') && i + 2u64 < n && sql.byte(i + 1u64) == '&'
+            && (sql.byte(i + 2u64) == '\'' || sql.byte(i + 2u64) == '"') && !prev_is_word(sql, i) {
+            if !has_code { first_code_start = i }
+            let q: u8 = sql.byte(i + 2u64)
+            i = skip_quoted(sql, i + 3u64, q, false)
+            has_code = true
+            last_code_end = i
+        } else if (b == 'B' || b == 'b' || b == 'X' || b == 'x' || b == 'N' || b == 'n')
+            && i + 1u64 < n && sql.byte(i + 1u64) == '\'' && !prev_is_word(sql, i) {
+            if !has_code { first_code_start = i }
+            i = skip_quoted(sql, i + 2u64, '\'', false)
+            has_code = true
+            last_code_end = i
+        } else if b == '$' && !prev_is_word(sql, i) {
+            let dlen: u64 = postgres_dollar_delim_len(sql, i)
+            if dlen > 0u64 {
+                if !has_code { first_code_start = i }
+                let close: Option<u64> = find_delimiter_close(sql, i + dlen, i, dlen)
+                i = match close {
+                    .Some(end) => end
+                    .None => n
+                }
+                has_code = true
+                last_code_end = i
+            } else {
+                if !has_code { first_code_start = i }
+                i += 1u64
+                has_code = true
+                last_code_end = i
+            }
+        } else if b == '\'' || b == '"' {
+            if !has_code { first_code_start = i }
+            i = skip_quoted(sql, i + 1u64, b, false)
+            has_code = true
+            last_code_end = i
+        } else if b == ';' {
+            if has_code {
+                out.push(RawStatement { start: first_code_start, end: last_code_end })
+            }
+            i += 1u64
+            has_code = false
+            last_code_end = i
+        } else {
+            if !has_code { first_code_start = i }
+            i += 1u64
+            has_code = true
+            last_code_end = i
+        }
+    }
+    if has_code {
+        out.push(RawStatement { start: first_code_start, end: last_code_end })
+    }
+    out
+}

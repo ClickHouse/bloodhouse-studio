@@ -325,3 +325,21 @@ test "tape property: spoofed _auth_* keys always fail ForbiddenParamSpoof" (seed
     )
     assert res == .Err(.ForbiddenParamSpoof)
 }
+
+test "compile_sql ignores params inside dialect-specific quoted content" {
+    let specs: Vec<ParamSpec> = [ParamSpec { name: "id", ty: .Int64 }]
+    let pg: str = r#"SELECT $$:ignored$$, $tag$:also_ignored$tag$, E'it\'s :ignored', U&'d\0061ta :ignored', "col:ignored" WHERE id = :id"#
+    let pg_compiled: CompiledSql = compile_sql(.Postgres, pg, specs.view_of())?
+    assert pg_compiled.ordered_params == ["id"]
+    assert pg_compiled.sql == r#"SELECT $$:ignored$$, $tag$:also_ignored$tag$, E'it\'s :ignored', U&'d\0061ta :ignored', "col:ignored" WHERE id = $1"#
+
+    let ch: str = r#"SELECT `col:ignored`, 'it\'s :ignored', $heredoc$:ignored; -- $heredoc$, "col:ignored" FROM t WHERE id = :id"#
+    let ch_compiled: CompiledSql = compile_sql(.ClickHouse, ch, specs.view_of())?
+    assert ch_compiled.ordered_params == ["id"]
+    assert ch_compiled.sql == r#"SELECT `col:ignored`, 'it\'s :ignored', $heredoc$:ignored; -- $heredoc$, "col:ignored" FROM t WHERE id = {id:Int64}"#
+
+    let ch_comment: str = "SELECT 1 # :ignored\nWHERE id = :id"
+    let ch_comment_compiled: CompiledSql = compile_sql(.ClickHouse, ch_comment, specs.view_of())?
+    assert ch_comment_compiled.ordered_params == ["id"]
+    assert ch_comment_compiled.sql == "SELECT 1 # :ignored\nWHERE id = {id:Int64}"
+}

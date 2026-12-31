@@ -612,58 +612,14 @@ priv fn is_ascii_ws(b: u8) -> bool {
 }
 
 /// Rejects multi-statement SQL (any semicolon outside literals/comments followed by tokens).
-priv fn reject_multi_statement_sql(raw_sql: str) fails { Error } {
-    let n: u64 = raw_sql.len()
-    let i: u64 = 0u64
-    let saw_semi: bool = false
-    while i < n {
-        let b: u8 = raw_sql.byte(i)
-        if b == '\'' {
-            if saw_semi { fail .Domain(.InvalidSql) }
-            i += 1u64
-            while i < n {
-                let c: u8 = raw_sql.byte(i)
-                i += 1u64
-                if c == '\'' {
-                    if i < n && raw_sql.byte(i) == '\'' { i += 1u64 } else { break }
-                }
-            }
-        } else if b == '"' {
-            if saw_semi { fail .Domain(.InvalidSql) }
-            i += 1u64
-            while i < n {
-                let c: u8 = raw_sql.byte(i)
-                i += 1u64
-                if c == '"' {
-                    if i < n && raw_sql.byte(i) == '"' { i += 1u64 } else { break }
-                }
-            }
-        } else if b == '-' && i + 1u64 < n && raw_sql.byte(i + 1u64) == '-' {
-            while i < n && raw_sql.byte(i) != '\n' { i += 1u64 }
-        } else if b == '/' && i + 1u64 < n && raw_sql.byte(i + 1u64) == '*' {
-            i += 2u64
-            let depth: u64 = 1u64
-            while i < n && depth > 0u64 {
-                if i + 1u64 < n && raw_sql.byte(i) == '/' && raw_sql.byte(i + 1u64) == '*' {
-                    i += 2u64
-                    depth += 1u64
-                } else if i + 1u64 < n && raw_sql.byte(i) == '*' && raw_sql.byte(i + 1u64) == '/' {
-                    i += 2u64
-                    depth -= 1u64
-                } else {
-                    i += 1u64
-                }
-            }
-        } else if b == ';' {
-            if saw_semi { fail .Domain(.InvalidSql) }
-            saw_semi = true
-            i += 1u64
-        } else if is_ascii_ws(b) {
-            i += 1u64
-        } else {
-            if saw_semi { fail .Domain(.InvalidSql) }
-            i += 1u64
-        }
+priv fn reject_multi_statement_sql(engine: domain.EngineKind, raw_sql: str) fails { Error } {
+    let dialect: sql_text.Dialect = match engine {
+        .Postgres => .Postgres
+        .ClickHouse => .ClickHouse
+    }
+    let statements: Vec<sql_text.Statement> = sql_text.split(dialect, raw_sql)
+    if statements.len() > 1u64 {
+        fail .Domain(.InvalidSql)
     }
 }
 
@@ -842,7 +798,7 @@ pub fn prepare_adhoc_pinned(
     user_inputs: std.SecureMap<str, str>,
     principal: Option<domain.Principal>,
 ) -> (domain.CompiledSql, Vec<(str, str)>) fails { Error } {
-    reject_multi_statement_sql(sql_text)?
+    reject_multi_statement_sql(pin.scope.engine, sql_text)?
 
     let compiled: domain.CompiledSql = try {
         domain.compile_sql(pin.scope.engine, sql_text, params)?

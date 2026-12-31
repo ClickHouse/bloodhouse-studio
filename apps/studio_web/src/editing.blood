@@ -476,7 +476,7 @@ pub fn edit_value_session(handle: u64, kind: u32, index: u32, caret: u32, raw: [
             if text != sess.app.workspaces[wi].tabs[ti].sql {
                 sess.app.set_sql(text)
                 sess.app.workspaces[wi].tabs[ti].caret = clamped
-                sess.app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save"
+                sess.app.workspaces[wi].tabs[ti].status_text = "Editing SQL • Cmd/Ctrl+Enter runs all, Cmd/Ctrl+Shift+Enter runs statement"
                 sess.app.workspaces[wi].tabs[ti].is_error = false
                 sess.app.update_completion_for_typing()
             } else {

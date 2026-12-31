@@ -191,6 +191,9 @@ pub fn format_elapsed(ms: u64) -> str {
 }
 
 pub fn QueryTab.is_running(tab: QueryTab) -> bool {
+    if tab.batch.is_some() {
+        return true
+    }
     match tab.run {
         .Some(r) => r.phase != .Ended
         .None => false
@@ -256,6 +259,10 @@ pub fn run_status_text(tab: QueryTab, now: u64) -> Option<str> {
             return .Some("${compact_count(run.rows)} rows so far  •  ${format_byte_size(run.bytes)}  •  $elapsed")
         }
     }
+    if tab.batch is .Some(batch) {
+        let elapsed: str = format_elapsed(now - std.num.min(batch.started_ms, now))
+        return .Some("Statement ${batch.active_index} of ${batch.total}  •  $elapsed")
+    }
     let .Some(p) = tab.paged else {
         return .None
     }
@@ -299,6 +306,10 @@ priv fn edit_paged(mut app: StudioApp, wi: u64, ti: u64, edit: |mut PagedInfo| -
 pub fn StudioApp.begin_run(mut app: StudioApp, id: u64, now: u64, target_page: u64 = 0u64) {
     let wi: u64 = app.active_ws
     let ti: u64 = app.workspaces[wi].active_tab_idx
+    app.begin_run_at(wi, ti, id, now, target_page)
+}
+
+pub fn StudioApp.begin_run_at(mut app: StudioApp, wi: u64, ti: u64, id: u64, now: u64, target_page: u64 = 0u64) {
     app.clock_ms = now
     app.workspaces[wi].tabs[ti].mark = .None
     app.workspaces[wi].tabs[ti].is_error = false
@@ -310,6 +321,169 @@ pub fn StudioApp.begin_run(mut app: StudioApp, id: u64, now: u64, target_page: u
         target_page
         had_result: app.workspaces[wi].tabs[ti].result.is_some()
     })
+}
+
+pub fn StudioApp.batch_exists(app: StudioApp, batch_id: u64) -> bool {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].batch is .Some(b) && b.id == batch_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn StudioApp.batch_target(app: StudioApp, batch_id: u64) -> Option<(u64, u64)> {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].batch is .Some(b) && b.id == batch_id {
+                return .Some((wi, ti))
+            }
+        }
+    }
+    .None
+}
+
+/// Starts the final visible statement on the tab that owns the batch.
+pub fn StudioApp.begin_batch_final(mut app: StudioApp, batch_id: u64, result_id: u64, now: u64, target_page: u64 = 0u64) -> bool {
+    let .Some((wi, ti)) = app.batch_target(batch_id) else {
+        return false
+    }
+    let _ = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None)
+    app.begin_run_at(wi, ti, result_id, now, target_page)
+    true
+}
+
+/// Clears the batch on a tab, returning whether it was the given batch.
+pub fn StudioApp.take_batch(mut app: StudioApp, wi: u64, ti: u64, batch_id: u64) -> bool {
+    let matches: bool = match app.workspaces[wi].tabs[ti].batch {
+        .Some(b) => b.id == batch_id,
+        .None => false
+    }
+    if !matches {
+        return false
+    }
+    let _ = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None)
+    true
+}
+
+priv fn edit_batch(mut app: StudioApp, wi: u64, ti: u64, edit: |mut RunBatch| -> ()) {
+    if move std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) is .Some(batch) {
+        edit(mut batch)
+        app.workspaces[wi].tabs[ti].batch = .Some(move batch)
+    }
+}
+
+/// Associates the hidden result ID of an intermediate statement with its batch.
+pub fn StudioApp.batch_started(mut app: StudioApp, batch_id: u64, result_id: u64) -> bool {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            let matches: bool = match app.workspaces[wi].tabs[ti].batch {
+                .Some(b) => b.id == batch_id,
+                .None => false
+            }
+            if matches {
+                edit_batch(mut app, wi, ti) { mut b => b.active_id = .Some(result_id) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Workspace and tab whose active hidden batch statement is result `id`.
+pub fn StudioApp.find_batch_result(app: StudioApp, id: u64) -> Option<(u64, u64)> {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            if app.workspaces[wi].tabs[ti].batch is .Some(b) && b.active_id == .Some(id) {
+                return .Some((wi, ti))
+            }
+        }
+    }
+    .None
+}
+
+pub fn StudioApp.is_batch_result(app: StudioApp, id: u64) -> bool {
+    app.find_batch_result(id).is_some()
+}
+
+/// Finishes a hidden batch step in a specific tab.
+priv fn finish_batch_at(mut app: studio_ui.StudioApp, wi: u64, ti: u64, ok: bool, detail: str) -> bool {
+    let .Some(batch) = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) else {
+        return false
+    }
+    let failed_at: u64 = batch.active_index
+    let total: u64 = batch.total
+    if !ok {
+        let msg: str = if detail.is_empty() {
+            "Statement $failed_at of $total failed"
+        } else {
+            "Statement $failed_at of $total failed: $detail"
+        }
+        app.workspaces[wi].tabs[ti].status_text = msg.clone()
+        app.workspaces[wi].tabs[ti].is_error = true
+        app.workspaces[wi].tabs[ti].mark = .Failed
+        app.error_toast = .Some(msg)
+        return true
+    }
+    if batch.next_index >= batch.total || batch.next_index >= batch.steps.len() {
+        return true
+    }
+    let next_act: PendingAction = batch.steps[batch.next_index].clone()
+    batch.next_index += 1u64
+    batch.active_index = next_act.batch_index
+    batch.active_id = .None
+    app.workspaces[wi].tabs[ti].status_text = "Running statement ${batch.active_index} of $total..."
+    app.workspaces[wi].tabs[ti].batch = .Some(batch)
+    app.pending_actions.push(next_act)
+    true
+}
+
+/// Finishes a hidden batch step by batch ID. On success queues the next step;
+/// on failure stops the batch and reports which statement failed.
+pub fn StudioApp.finish_batch(mut app: StudioApp, batch_id: u64, ok: bool, detail: str) -> bool {
+    for wi in 0u64..app.workspaces.len() {
+        for ti in 0u64..app.workspaces[wi].tabs.len() {
+            let matches: bool = match app.workspaces[wi].tabs[ti].batch {
+                .Some(b) => b.id == batch_id,
+                .None => false
+            }
+            if matches {
+                return finish_batch_at(mut app, wi, ti, ok, detail)
+            }
+        }
+    }
+    false
+}
+
+/// Marks the current hidden statement identified by its result ID as finished.
+pub fn StudioApp.finish_hidden_run(mut app: StudioApp, result_id: u64, ok: bool, detail: str) {
+    let .Some((wi, ti)) = app.find_batch_result(result_id) else {
+        return
+    }
+    let batch_id: u64 = match app.workspaces[wi].tabs[ti].batch {
+        .Some(b) => b.id,
+        .None => return
+    }
+    let _done: bool = app.finish_batch(batch_id, ok, detail)
+}
+
+/// Cancels a batch. Returns the hidden result ID that the host must stop, if one is running.
+pub fn StudioApp.cancel_batch(mut app: StudioApp, wi: u64, ti: u64) -> Option<u64> {
+    let .Some(batch) = std.mem.replace(mut app.workspaces[wi].tabs[ti].batch, .None) else {
+        return .None
+    }
+    let kept: Vec<PendingAction> = []
+    for act in move std.mem.replace(mut app.pending_actions, []) {
+        if act.batch_id != batch.id {
+            kept.push(act)
+        }
+    }
+    app.pending_actions = move kept
+    app.workspaces[wi].tabs[ti].status_text = "Cancelled"
+    app.workspaces[wi].tabs[ti].is_error = false
+    batch.active_id
 }
 
 /// Workspace and tab showing or running result `id`.
@@ -338,6 +512,11 @@ pub fn StudioApp.live_results(app: StudioApp) -> Vec<u64> {
             }
             if tab.run is .Some(r) {
                 out.push(r.id)
+            }
+            if tab.batch is .Some(b) {
+                if b.active_id is .Some(id) {
+                    out.push(id)
+                }
             }
         }
     }
@@ -600,7 +779,7 @@ pub fn StudioApp.needs_tick(app: StudioApp) -> bool {
     }
     for ws in app.workspaces {
         for tab in ws.tabs {
-            if tab.run.is_some() {
+            if tab.run.is_some() || tab.batch.is_some() {
                 return true
             }
             if tab.paged is .Some(p) {
@@ -637,7 +816,11 @@ priv fn draw_run_button<M, H: NativeHost<M>>(s: StudioApp, tab: QueryTab, run_st
     match tab.run {
         .Some(r) if r.phase == .Running => v.button_box("btn_run", "■ Cancel", w, h, cancel_st, host.wrap_msg(Msg.CancelRun))
         .Some(r) if r.phase == .Cancelling => v.button_box("btn_run", "Cancelling", w, h, cancel_st, host.wrap_msg(Msg.CancelRun))
-        _ => v.button_box("btn_run", "▶ Run", w, h, run_st, host.wrap_msg(Msg.RunQuery))
+        _ => if tab.batch.is_some() {
+            v.button_box("btn_run", "■ Cancel", w, h, cancel_st, host.wrap_msg(Msg.CancelRun))
+        } else {
+            v.button_box("btn_run", "▶ Run", w, h, run_st, host.wrap_msg(Msg.RunQuery))
+        }
     }
 }
 
@@ -750,6 +933,10 @@ priv fn paged_footer_text(tab: QueryTab, row_start: u64, row_end: u64, cols: u64
 pub fn StudioApp.own_result(mut app: StudioApp, id: u64) {
     let wi: u64 = app.active_ws
     app.workspaces[wi].tabs[app.workspaces[wi].active_tab_idx].store_id = .Some(id)
+}
+
+pub fn StudioApp.own_result_at(mut app: StudioApp, wi: u64, ti: u64, id: u64) {
+    app.workspaces[wi].tabs[ti].store_id = .Some(id)
 }
 
 /// Reports a page that could not be read. The page is not retried until the user asks.

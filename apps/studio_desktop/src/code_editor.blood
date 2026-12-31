@@ -23,6 +23,7 @@ pub enum EditorOutcome {
     CompletionAccept
     CompletionDismiss
     RunQuery
+    RunAtCursor
     SaveQuery
     ToggleSidebar
     NewTab
@@ -523,8 +524,8 @@ pub fn CodeEditor.handle_input(
         .Key { key, repeat: _ } => {
             let cmd_or_ctrl: bool = ev.mods.cmd || ev.mods.ctrl
             // Global Studio shortcuts inside editor
-            if cmd_or_ctrl && !ev.mods.opt && !ev.mods.shift && key == .Enter {
-                return .RunQuery
+            if cmd_or_ctrl && !ev.mods.opt && key == .Enter {
+                return if ev.mods.shift { .RunAtCursor } else { .RunQuery }
             }
             if cmd_or_ctrl && !ev.mods.opt && !ev.mods.shift && is_char_ci(key, 115u32) {
                 return .SaveQuery

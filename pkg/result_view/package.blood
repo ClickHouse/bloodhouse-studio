@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     src: "src"
     deps: [
+        Dep { name: "sql_text", source: .Path { path: "../sql_text" } }
         Dep { name: "domain", source: .Path { path: "../domain" } }
     ]
 }

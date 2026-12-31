@@ -1,0 +1,80 @@
+namespace sql_text
+
+priv fn clickhouse_prev_is_word(sql: str, i: u64) -> bool {
+    if i == 0u64 {
+        return false
+    }
+    let b: u8 = sql.byte(i - 1u64)
+    is_word_byte(b) || b == '$'
+}
+
+/// ClickHouse lexical scanner. It knows single-quoted strings with both
+/// backslash and doubled-quote escapes, double/backtick quoted identifiers,
+/// heredoc strings, line comments (`--`, `#`, `//`) and nested block comments.
+pub fn scan_clickhouse(sql: str) -> Vec<RawStatement> {
+    let out: Vec<RawStatement> = []
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    let first_code_start: u64 = 0u64
+    let has_code: bool = false
+    let last_code_end: u64 = 0u64
+
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if is_space_byte(b) {
+            i += 1u64
+        } else if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i = skip_line_comment(sql, i + 2u64)
+        } else if b == '#' {
+            i = skip_line_comment(sql, i + 1u64)
+        } else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '/' {
+            i = skip_line_comment(sql, i + 2u64)
+        } else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            let closed: bool = block_comment_closed(sql, i)
+            if !closed {
+                if !has_code { first_code_start = i }
+                has_code = true
+                last_code_end = n
+            }
+            i = skip_block_comment(sql, i)
+        } else if b == '\'' || b == '"' || b == '`' {
+            if !has_code { first_code_start = i }
+            i = skip_quoted(sql, i + 1u64, b, true)
+            has_code = true
+            last_code_end = i
+        } else if b == '$' && !clickhouse_prev_is_word(sql, i) {
+            let dlen: u64 = clickhouse_heredoc_delim_len(sql, i)
+            let close: Option<u64> = if dlen > 0u64 {
+                find_delimiter_close(sql, i + dlen, i, dlen)
+            } else {
+                .None
+            }
+            if !has_code { first_code_start = i }
+            if close is .Some(end) {
+                i = end
+                has_code = true
+                last_code_end = i
+            } else {
+                i += 1u64
+                has_code = true
+                last_code_end = i
+            }
+        } else if b == ';' {
+            if has_code {
+                out.push(RawStatement { start: first_code_start, end: last_code_end })
+            }
+            i += 1u64
+            has_code = false
+            last_code_end = i
+        } else {
+            if !has_code { first_code_start = i }
+            i += 1u64
+            has_code = true
+            last_code_end = i
+        }
+    }
+    if has_code {
+        out.push(RawStatement { start: first_code_start, end: last_code_end })
+    }
+    out
+}

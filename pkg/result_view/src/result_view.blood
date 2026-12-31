@@ -458,6 +458,22 @@ priv fn scan_sql(sql: str, engine: domain.EngineKind) -> SqlScan {
             i = skip_quoted_sql(sql, i + 3u64, q, true, true)
             prev_word = ""
             prev_byte = q
+        } else if b == 36u8 && engine == .ClickHouse && !sql_text.prev_is_word(sql, i) {
+            let dlen: u64 = sql_text.clickhouse_heredoc_delim_len(sql, i)
+            let close: Option<u64> = if dlen > 0u64 {
+                sql_text.find_delimiter_close(sql, i + dlen, i, dlen)
+            } else {
+                .None
+            }
+            if close is .Some(end) {
+                i = end
+                prev_word = ""
+                prev_byte = 36u8
+            } else {
+                i += 1u64
+                prev_word = ""
+                prev_byte = b
+            }
         } else if b == 36u8 && engine == .Postgres && !prev_is_word_char(sql, i) && dollar_delim_len(sql, i) > 0u64 {
             let dlen: u64 = dollar_delim_len(sql, i)
             let open_at: u64 = i
