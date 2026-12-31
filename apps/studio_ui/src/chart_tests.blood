@@ -226,3 +226,14 @@ test "running a query keeps the chart open, but leaves other views for the table
     app.dispatch(Msg.RunQuery)
     assert app.active_tab_view().result_tab == .Table
 }
+
+test "a tiny query spells out bytes and gives no speed" {
+    let app: StudioApp = tracked_app()
+    app.begin_run(1u64, 0u64)
+    app.note_scan(1u64, ScanStats { rows: 1u64, bytes: 1u64, elapsed_ns: 343_000u64 })
+    let tab: QueryTab = app.active_tab_view()
+    tab.exec_ms = .Some(16u64)
+    assert speed_facts(tab) == [("Rows read", "1"), ("Data read", "1 byte"), ("Total time", "16 ms")]
+    assert format_byte_size(512u64) == "512 bytes"
+    assert format_byte_size(2_048u64).ends_with("KB")
+}

@@ -166,7 +166,7 @@ pub fn format_byte_size(bytes: u64) -> str {
         let tenths: u64 = ((bytes % 1024u64) * 10u64) / 1024u64
         "${whole}.${tenths} KB"
     } else {
-        "$bytes B"
+        if bytes == 1u64 { "1 byte" } else { "$bytes bytes" }
     }
 }
 

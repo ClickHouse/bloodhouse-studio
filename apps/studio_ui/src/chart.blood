@@ -452,8 +452,11 @@ pub fn speed_facts(tab: QueryTab) -> Vec<(str, str)> {
     if tab.scan is .Some(q) {
         out.push(("Rows read", rounded_count(q.rows.to_f64())))
         out.push(("Data read", format_byte_size(q.bytes)))
-        out.push(("Database time", format_elapsed(q.elapsed_ns / 1_000_000u64)))
-        out.push(("Rows per second", rounded_count(per_second(q.rows, q.elapsed_ns).to_f64())))
+        // Below a millisecond the time shows as zero, and a speed worked out from it means nothing.
+        if q.elapsed_ns >= 1_000_000u64 {
+            out.push(("Database time", format_elapsed(q.elapsed_ns / 1_000_000u64)))
+            out.push(("Rows per second", rounded_count(per_second(q.rows, q.elapsed_ns).to_f64())))
+        }
     }
     if tab.exec_ms is .Some(ms) { out.push(("Total time", format_elapsed(ms))) }
     out
