@@ -222,7 +222,8 @@ test "Native toolbar leaves room beside the name and the Services menu overlays 
     let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
     assert scene.rect_of(tabs) == tabs_before
     assert scene.rect_of(search) == search_before
-    let manage = sidebar.child("svc_dropdown_wrap").child("svc_dropdown").child("svc_add_new")
+    let manage = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
+        .child("svc_menu_root").child("svc_menu_pos").child("svc_menu_card").child("svc_menu_last")
     let .Some(button) = scene.rect_of(manage) else { assert false; return }
     let x = button.x + button.w / 2.0
     let y = button.y + button.h / 2.0
@@ -927,13 +928,13 @@ test "Native cell menu renders above the grid and respects the title-bar inset" 
         assert false
         return
     }
-    assert std.f32.abs(card_rect.w - 228.0) < 1.0
+    assert std.f32.abs(card_rect.w - 236.0) < 1.0
     assert std.f32.abs(card_rect.x - 420.0) < 1.0
     assert std.f32.abs(card_rect.y - 300.0) < 1.0
     let menu_items = ui.key("root").child("studio_content").child("desktop").child("desktop_overlay")
         .child("cell_menu_root").child("cell_menu_pos").child("cell_menu_card")
-    assert scene.rect_of(menu_items.child("cell_menu_item_0")).is_some()
-    assert scene.rect_of(menu_items.child("cell_menu_item_1")).is_some()
+    assert scene.rect_of(menu_items.child("items").child("cell_menu_item_0")).is_some()
+    assert scene.rect_of(menu_items.child("items").child("cell_menu_item_1")).is_some()
 }
 
 test "Native error toast renders with a dismiss control above the workspace" {
@@ -993,4 +994,56 @@ test "A page number typed into the native pager jumps to that page" {
     scene.input_with(mut state, .Key { key: .Enter }, layout_draw, layout_on)
     assert state.app.active_tab_view().row_page == 6u64
     assert state.app.page_draft.is_empty()
+}
+
+test "Native sidebar follows the pointer while its edge is dragged" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.dismiss_connection()
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT 1", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/sidebar")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let edge: f32 = state.app.sidebar_width() - 3.0
+    scene.input_with(mut state, .Move { x: edge, y: 500.0 }, layout_draw, layout_on)
+    assert state.app.wants_resize_cursor()
+    scene.input_with(mut state, .Down { x: edge, y: 500.0 }, layout_draw, layout_on)
+    scene.input_with(mut state, .Move { x: edge + 60.0, y: 500.0 }, layout_draw, layout_on)
+    scene.input_with(mut state, .Move { x: edge + 120.0, y: 500.0 }, layout_draw, layout_on)
+    assert state.app.sidebar_width() == edge + 123.0
+    scene.input_with(mut state, .Up { x: edge + 120.0, y: 500.0 }, layout_draw, layout_on)
+    scene.input_with(mut state, .Move { x: 900.0, y: 500.0 }, layout_draw, layout_on)
+    assert state.app.sidebar_width() == edge + 123.0 && !state.app.wants_resize_cursor()
+}
+
+test "Native results offer Table and JSON but no API view" {
+    let app: studio_ui.StudioApp = studio_ui.StudioApp.seeded()
+    app.dismiss_connection()
+    app.pending_actions = []
+    app.set_viewport(1280.0, 820.0)
+    let state: DesktopState = DesktopState {
+        app
+        sql_editor: CodeEditor.new("SELECT 1", .Sql)
+        json_viewer: CodeEditor.new("", .JsonReadOnly)
+        session: DesktopSession.new("/mem/result-tabs")
+        inspector: CellInspectorState.closed()
+    }
+    let scene = ui.Scene.new<DesktopMsg>(1280.0, 820.0)
+    let window = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = scene.step_outline_with(state, mut window, ui.OutlineText {}, layout_draw)
+    let json: u64 = 0u64
+    let api: u64 = 0u64
+    for i in 0u64..scene.slab.v.decl.len() {
+        let id: ui.Id = scene.slab.v.decl.id[i]
+        if scene.rect_of(id.child("rtab_json")).is_some() { json += 1u64 }
+        if scene.rect_of(id.child("rtab_ep")).is_some() { api += 1u64 }
+    }
+    assert json == 1u64 && api == 0u64
 }

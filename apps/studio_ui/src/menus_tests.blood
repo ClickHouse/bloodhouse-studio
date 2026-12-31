@@ -1,0 +1,54 @@
+namespace studio_ui
+
+test "Dragging the sidebar keeps it between its limits" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_viewport(1600.0, 900.0)
+    let start: f32 = app.sidebar_width()
+    app.dispatch(Msg.DragSidebar(400.0))
+    assert app.sidebar_width() == start
+    app.dispatch(Msg.GrabSidebar(start - 3.0))
+    app.dispatch(Msg.DragSidebar(397.0))
+    assert app.sidebar_width() == 400.0 && app.wants_resize_cursor()
+    app.dispatch(Msg.DragSidebar(1500.0))
+    assert app.sidebar_width() == 520.0
+    app.dispatch(Msg.DragSidebar(10.0))
+    assert app.sidebar_width() == 180.0
+    app.dispatch(Msg.DragSidebar(497.0))
+    app.dispatch(Msg.ReleaseSidebar)
+    assert app.sidebar_width() == 500.0 && !app.wants_resize_cursor()
+    // A smaller window gets a narrower sidebar, and the wanted width comes back with the space.
+    app.set_viewport(800.0, 900.0)
+    assert app.sidebar_width() == 400.0
+    app.set_viewport(1600.0, 900.0)
+    assert app.sidebar_width() == 500.0
+    app.dispatch(Msg.ResetSidebar)
+    assert app.sidebar_width() == start
+}
+
+test "The tooltip shows a full name after a short wait" {
+    let app: StudioApp = tree_app()
+    app.set_viewport(1600.0, 900.0)
+    let wi: u64 = app.active_ws
+    app.clock_ms = 1_000u64
+    app.dispatch(Msg.HoverTreeRow(TreeRowKind.Table(0u64), 300.0))
+    assert app.covered_rect().is_none() && app.needs_tick()
+    app.clock_ms = 1_500u64
+    let .Some((name, _about)) = app.tip_text() else { assert false; return }
+    assert name == app.workspaces[wi].tables[0].name
+    let .Some(at) = app.covered_rect() else { assert false; return }
+    assert at.x >= app.sidebar_width() && at.y == 300.0
+    app.dispatch(Msg.ScrollTree(-10.0, 400.0))
+    assert app.covered_rect().is_none()
+}
+
+test "The services menu opens beside the button that was pressed and stays in the window" {
+    let app: StudioApp = StudioApp.seeded()
+    app.set_viewport(1000.0, 700.0)
+    app.dispatch(Msg.OpenServiceMenuAt(900.0, 45.0, 90.0, 28.0))
+    let at: ui.Rect = app.service_menu_rect()
+    assert app.service_menu_open && at.y == 77.0
+    assert at.x >= 8.0 && at.x + at.w <= 992.0
+    app.dispatch(Msg.ToggleServiceMenu)
+    app.dispatch(Msg.ToggleServiceMenu)
+    assert app.service_menu_open && app.service_menu_rect().x < 20.0
+}

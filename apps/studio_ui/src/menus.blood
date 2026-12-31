@@ -1,0 +1,349 @@
+namespace studio_ui
+
+priv const MENU_ITEM_H: f32 = 32.0
+priv const MENU_PAD: f32 = 6.0
+priv const MENU_TITLE_H: f32 = 28.0
+priv const MENU_LINE_H: f32 = 9.0
+priv const MENU_GAP: f32 = 4.0
+priv const SELECT_H: f32 = 32.0
+
+priv const TIP_DELAY_MS: u64 = 450u64
+priv const TIP_TITLE_CHARS: u64 = 60u64
+
+priv const SIDEBAR_MIN_W: f32 = 180.0
+priv const SIDEBAR_MAX_W: f32 = 520.0
+
+/// Where the button that opened the services menu is. None for the one in the sidebar.
+@derive(Copy)
+pub struct MenuAnchor {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// A row of the tree under the pointer.
+@derive(Copy)
+pub struct TreeTip {
+    pub kind: TreeRowKind
+    /// Top of the row in the window.
+    pub y: f32
+    pub since_ms: u64
+}
+
+@derive(Copy)
+priv struct MenuStyles {
+    card: ui.StyleId
+    item: ui.StyleId
+    text: ui.StyleId
+    dim: ui.StyleId
+    line: ui.StyleId
+    icon: ui.StyleId
+}
+
+/// Every dropdown looks the same: a flat card with rows from edge to edge.
+priv fn menu_styles<M>(mut v: ui.View<M>) -> MenuStyles {
+    MenuStyles {
+        card: v.style(ui.Style {
+            overlay: true
+            bg: .Some(ui.Color.srgb(33u8, 33u8, 32u8, 1.0))
+            border: .Some(ui.Color.srgb(56u8, 56u8, 54u8, 1.0))
+            border_w: 1.0
+            radius: 4.0
+            shadow_blur: 14.0
+            shadow_dy: 6.0
+            shadow_alpha: 0.4
+        })
+        item: v.style(ui.Style {
+            overlay: true
+            bg: .Some(ui.Color.srgb(33u8, 33u8, 32u8, 1.0))
+            hover_bg: .Some(ui.Color.srgb(51u8, 51u8, 50u8, 1.0))
+        })
+        text: v.style(ui.Style { overlay: true, color: .Some(ui.Color.srgb(240u8, 240u8, 236u8, 1.0)), font: ui.Font { face: ui.FACE_REGULAR, size_pt: 13.0, explicit_face: true } })
+        dim: v.style(ui.Style { overlay: true, color: .Some(ui.Color.srgb(158u8, 158u8, 152u8, 1.0)), font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true } })
+        line: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(56u8, 56u8, 54u8, 1.0)) })
+        icon: v.style(ui.Style { overlay: true })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MenuIcon {
+    None
+    Database
+    Settings
+}
+
+priv fn draw_menu_icon<M>(icon: MenuIcon, ms: MenuStyles, mut v: ui.View<M>) {
+    match icon {
+        .None => ()
+        .Database => v.canvas_static_styled("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }, ms.icon) { mut c => paint_database(mut c) }
+        .Settings => v.canvas_static_styled("icon", ui.Size { w: TREE_ICON, h: TREE_ICON }, ms.icon) { mut c =>
+            for y in [4.5f32, 9.5] {
+                let knob: f32 = if y < 7.0 { 9.0 } else { 5.0 }
+                c.line(pt(1.5, y), pt(knob - 1.8, y), icon_stroke())
+                c.line(pt(knob + 1.8, y), pt(12.5, y), icon_stroke())
+                half_ellipse(mut c, knob - 1.8, knob + 1.8, y, 2.4)
+                half_ellipse(mut c, knob - 1.8, knob + 1.8, y, -2.4)
+            }
+        }
+    }
+}
+
+priv struct MenuItem {
+    label: str
+    msg: Msg
+    icon: MenuIcon = .None
+    note: str = ""
+    selected: bool = false
+}
+
+priv fn draw_menu_item<M, H: NativeHost<M>>(key: str, item: MenuItem, width: f32, ms: MenuStyles, mut v: ui.View<M>, host: H) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: MENU_ITEM_H }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }, style: ms.item }) { mut v =>
+        v.on_click(host.wrap_msg(item.msg.clone()))
+        draw_menu_icon(item.icon, ms, mut v)
+        let used: f32 = 24.0 + (if item.icon == .None { 0.0 } else { TREE_ICON + 8.0 }) + (if item.note.is_empty() { 0.0 } else { item.note.len().to_f32() * 8.0 + 8.0 }) + 20.0
+        let room: f32 = std.num.max(width - used, 40.0)
+        v.text_box("label", cut_middle(item.label, (room / 7.2).to_u64()), .Fixed { pt: room }, .Fixed { pt: 18.0 }, ms.text)
+        if !item.note.is_empty() { v.text_box("note", item.note, .Fixed { pt: item.note.len().to_f32() * 8.0 }, .Fixed { pt: 16.0 }, ms.dim) }
+        if !item.selected {
+            // Keeps the notes of all rows in one column.
+            if !item.note.is_empty() { v.row("no_check", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 } }) { mut _v => } }
+        } else {
+            v.canvas_static_styled("check", ui.Size { w: 12.0, h: 12.0 }, ms.icon) { mut c =>
+                let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(240u8, 240u8, 236u8, 1.0), caps: ui.CAP_ROUND }
+                c.line(pt(1.5, 6.5), pt(4.6, 9.4), st)
+                c.line(pt(4.6, 9.4), pt(10.5, 2.8), st)
+            }
+        }
+    }
+}
+
+/// A menu at `at`, with a title when there is one. Long lists scroll above `last`, which stays in view.
+/// Pressing anywhere else sends `close`.
+priv fn draw_menu<M, H: NativeHost<M>>(key: str, at: ui.Rect, title: str, items: Vec<MenuItem>, last: Option<MenuItem>, close: Msg, mut v: ui.View<M>, host: H) {
+    let ms: MenuStyles = menu_styles(mut v)
+    let cover: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
+    let list_h: f32 = at.h - MENU_PAD * 2.0 - (if title.is_empty() { 0.0 } else { MENU_TITLE_H }) - (if last.is_some() { MENU_ITEM_H + (if items.is_empty() { 0.0 } else { MENU_LINE_H }) } else { 0.0 })
+    v.stack("${key}_root", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+        v.col("${key}_backdrop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.on_click(host.wrap_msg(close.clone()))
+        }
+        v.row("${key}_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 }, align: .Start, justify: .Start }) { mut v =>
+            v.col("${key}_card", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, gap: 0.0, pad: ui.Insets { left: 1.0, top: MENU_PAD, right: 1.0, bottom: MENU_PAD }, style: ms.card }) { mut v =>
+                if !title.is_empty() {
+                    v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: MENU_TITLE_H }, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                        v.text("txt", title, ms.dim)
+                    }
+                }
+                if !items.is_empty() {
+                    v.scroll("items", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 0.0 }) { mut v =>
+                        for i in 0u64..items.len() { draw_menu_item("${key}_item_$i", items[i], at.w, ms, mut v, host) }
+                    }
+                }
+                if last is .Some(item) {
+                    if !items.is_empty() {
+                        v.col("line_box", ui.Box { w: .Fill, h: .Fixed { pt: MENU_LINE_H }, justify: .Center }) { mut v =>
+                            v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ms.line }) { mut _v => }
+                        }
+                    }
+                    draw_menu_item("${key}_last", item, at.w, ms, mut v, host)
+                }
+            }
+        }
+    }
+}
+
+/// The two-way arrow of a button that opens a list.
+priv fn draw_select_arrow<M>(mut v: ui.View<M>) {
+    v.canvas_static("arrow", ui.Size { w: 9.0, h: 14.0 }) { mut c =>
+        c.line(pt(1.5, 5.0), pt(4.5, 2.0), icon_stroke())
+        c.line(pt(4.5, 2.0), pt(7.5, 5.0), icon_stroke())
+        c.line(pt(1.5, 9.0), pt(4.5, 12.0), icon_stroke())
+        c.line(pt(4.5, 12.0), pt(7.5, 9.0), icon_stroke())
+    }
+}
+
+/// A circular arrow, with its head on whole pixels.
+priv fn draw_refresh_icon<M>(mut v: ui.View<M>) {
+    v.canvas_static("refresh", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.25, ink: ui.Color.srgb(214u8, 214u8, 208u8, 1.0), caps: ui.CAP_ROUND }
+        // Curves, because the web page does not draw arcs.
+        c.cubic_bezier(pt(13.5, 8.0), pt(13.5, 11.04), pt(11.04, 13.5), pt(8.0, 13.5), st)
+        c.cubic_bezier(pt(8.0, 13.5), pt(4.96, 13.5), pt(2.5, 11.04), pt(2.5, 8.0), st)
+        c.cubic_bezier(pt(2.5, 8.0), pt(2.5, 4.96), pt(4.96, 2.5), pt(8.0, 2.5), st)
+        c.cubic_bezier(pt(8.0, 2.5), pt(9.56, 2.5), pt(11.05, 3.16), pt(12.1, 4.3), st)
+        c.line(pt(12.1, 4.3), pt(13.5, 5.5), st)
+        c.line(pt(13.5, 2.5), pt(13.5, 5.5), st)
+        c.line(pt(10.5, 5.5), pt(13.5, 5.5), st)
+    }
+}
+
+priv fn select_style<M>(open: bool, mut v: ui.View<M>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(41u8, 41u8, 40u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(47u8, 47u8, 46u8, 1.0))
+        border: .Some(if open { ui.Color.srgb(250u8, 255u8, 105u8, 1.0) } else { ui.Color.srgb(56u8, 56u8, 54u8, 1.0) })
+        border_w: 1.0
+        radius: 4.0
+    })
+}
+
+/// Where the services menu goes, next to the button that opened it.
+pub fn StudioApp.service_menu_rect(app: StudioApp) -> ui.Rect {
+    let rows: f32 = app.services.len().to_f32() * MENU_ITEM_H
+    let list_h: f32 = std.num.min(rows, std.num.max((app.viewport_h * 0.5 / MENU_ITEM_H).floor(), 3.0) * MENU_ITEM_H)
+    let h: f32 = list_h + (if app.services.is_empty() { 0.0 } else { MENU_LINE_H }) + MENU_ITEM_H + MENU_PAD * 2.0
+    if app.service_anchor is .Some(a) {
+        let w: f32 = std.num.max(a.w, 250.0)
+        return ui.Rect.new(std.num.clamp(a.x + a.w - w, 8.0, std.num.max(app.viewport_w - w - 8.0, 8.0)), a.y + a.h + MENU_GAP, w, h)
+    }
+    let mobile: bool = app.is_mobile()
+    let pad: f32 = if app.is_compact_desktop() { 10.0 } else { 14.0 }
+    let w: f32 = if mobile { app.viewport_w - pad * 2.0 } else { std.num.max(app.sidebar_width() - pad * 2.0, 220.0) }
+    // The phone layout has a title bar and the tabs above the sidebar.
+    let above: f32 = if mobile { 86.0 } else { 0.0 }
+    ui.Rect.new(pad, above + (TOP_TAB_BAR_H + SELECT_H) * 0.5 + MENU_GAP, w, h)
+}
+
+priv fn draw_service_menu<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    if !s.service_menu_open || (s.is_mobile() && s.mobile_tab != .Explorer) || (!s.is_mobile() && !s.show_explorer && s.service_anchor.is_none()) {
+        return
+    }
+    let items: Vec<MenuItem> = []
+    for service in s.services {
+        items.push(MenuItem { label: service.name.clone(), msg: Msg.SwitchToService(items.len()), icon: .Database, note: engine_short_tag(service.engine), selected: s.active_service_id == .Some(service.id.clone()) })
+    }
+    let manage: MenuItem = MenuItem { label: "Manage services", msg: Msg.OpenConnection, icon: .Settings }
+    let at: ui.Rect = s.service_menu_rect()
+    // The button's place counts from the top of the window, menus start below the title bar.
+    if s.service_anchor.is_some() { at.y = std.num.max(at.y - host.content_inset_top(), 0.0) }
+    draw_menu("svc_menu", at, "", items, .Some(manage), Msg.ToggleServiceMenu, mut v, host)
+}
+
+/// Keeps a menu opened with the pointer inside the window. `inset` is the height of the title bar.
+priv fn pointer_menu_rect(s: StudioApp, x: f32, y: f32, items: u64, inset: f32) -> ui.Rect {
+    let w: f32 = 236.0
+    let h: f32 = MENU_PAD * 2.0 + MENU_TITLE_H + items.to_f32() * MENU_ITEM_H
+    let left: f32 = std.num.clamp(x, 8.0, std.num.max(s.viewport_w - w - 8.0, 8.0))
+    let top: f32 = std.num.clamp(y - inset, 8.0, std.num.max(s.viewport_h - inset - h - 8.0, 8.0))
+    ui.Rect.new(left, top, w, h)
+}
+
+// ---- resizing the sidebar
+
+/// The width to use for a wanted one. The editor always keeps at least half of the window.
+pub fn StudioApp.fit_sidebar(app: StudioApp, wanted: f32) -> f32 {
+    std.num.clamp(wanted, SIDEBAR_MIN_W, std.num.max(std.num.min(SIDEBAR_MAX_W, app.viewport_w * 0.5), SIDEBAR_MIN_W)).floor()
+}
+
+/// Whether the pointer should show that the sidebar can be dragged.
+pub fn StudioApp.wants_resize_cursor(app: StudioApp) -> bool {
+    app.sidebar_hot || app.sidebar_grab.is_some()
+}
+
+priv fn drag_sidebar(mut app: StudioApp, x: f32) {
+    if app.sidebar_grab is .Some(offset) { app.sidebar_w = .Some(app.fit_sidebar(x + offset)) }
+}
+
+priv fn draw_sidebar_handle<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    let hot: bool = s.wants_resize_cursor()
+    let grabbed: bool = s.sidebar_grab.is_some()
+    v.row("sb_handle_row", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        v.row("sb_handle", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fill, justify: .End }) { mut v =>
+            if hot {
+                let st: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.srgb(250u8, 255u8, 105u8, if grabbed { 0.9 } else { 0.55 })) })
+                v.row("sb_handle_line", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: st }) { mut _v => }
+            }
+        }
+        v.on_input { move ev =>
+            let x: f32 = ev.rect.x + ev.x
+            match ev.kind {
+                .Down { button: .Left, clicks } => ui.Reply.Send(host.wrap_msg(if clicks >= 2u32 { Msg.ResetSidebar } else { Msg.GrabSidebar(x) }))
+                .Move => if grabbed {
+                    ui.Reply.Send(host.wrap_msg(Msg.DragSidebar(x)))
+                } else if hot {
+                    ui.Reply.Pass
+                } else {
+                    ui.Reply.Send(host.wrap_msg(Msg.HoverSidebarEdge(true)))
+                }
+                .Leave => ui.Reply.Send(host.wrap_msg(Msg.HoverSidebarEdge(false)))
+                .Up { .. } | .Cancel => ui.Reply.Send(host.wrap_msg(Msg.ReleaseSidebar))
+                _ => ui.Reply.Pass
+            }
+        }
+    }
+}
+
+// ---- tooltip
+
+/// Full name of the row the pointer rests on, and what is known about it.
+pub fn StudioApp.tip_text(app: StudioApp) -> Option<(str, str)> {
+    let .Some(tip) = app.tree_tip else { return .None }
+    if app.clock_ms < tip.since_ms + TIP_DELAY_MS || app.service_menu_open || app.sidebar_grab.is_some() { return .None }
+    let wi: u64 = app.active_ws
+    let count: u64 = app.workspaces[wi].tables.len()
+    match tip.kind {
+        .Table(ti) => if ti < count { .Some((app.workspaces[wi].tables[ti].name.clone(), app.workspaces[wi].tables[ti].table_engine.clone())) } else { .None }
+        .Column(ti, ci) => if ti < count && ci < app.workspaces[wi].tables[ti].columns.len() {
+            .Some((app.workspaces[wi].tables[ti].columns[ci].name.clone(), app.workspaces[wi].tables[ti].columns[ci].data_type.clone()))
+        } else {
+            .None
+        }
+        .Database(di) => {
+            let dbs: Vec<TreeDatabase> = app.workspaces[wi].tree()
+            if di < dbs.len() { .Some((dbs[di].name.clone(), "")) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Where the tooltip goes, with its two lines cut to fit.
+priv fn StudioApp.tip_box(app: StudioApp) -> Option<(ui.Rect, str, str)> {
+    let .Some((name, about)) = app.tip_text() else { return .None }
+    let .Some(tip) = app.tree_tip else { return .None }
+    let title: str = cut_middle(name, TIP_TITLE_CHARS)
+    let detail: str = truncate_text(about, TIP_TITLE_CHARS)
+    let w: f32 = std.num.max(text_units(title, 200u64).to_f32() * 7.6, text_units(detail, 200u64).to_f32() * 7.0) + 22.0
+    let h: f32 = if detail.is_empty() { 28.0 } else { 46.0 }
+    let x: f32 = std.num.clamp(app.sidebar_width() + 6.0, 4.0, std.num.max(app.viewport_w - w - 4.0, 4.0))
+    .Some((ui.Rect.new(x, std.num.clamp(tip.y, 4.0, std.num.max(app.viewport_h - h - 4.0, 4.0)), w, h), title, detail))
+}
+
+/// Starts the tooltip's wait again whenever the pointer reaches another row.
+priv fn hover_tree_row(mut app: StudioApp, kind: TreeRowKind, y: f32) {
+    app.tree_tip = .Some(TreeTip { kind, y, since_ms: app.clock_ms })
+}
+
+pub fn StudioApp.tip_waits(app: StudioApp) -> bool {
+    match app.tree_tip {
+        .Some(t) => app.clock_ms < t.since_ms + TIP_DELAY_MS
+        .None => false
+    }
+}
+
+priv fn draw_tree_tip<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
+    let .Some((at, title, detail)) = s.tip_box() else { return }
+    let ms: MenuStyles = menu_styles(mut v)
+    let through: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("tip_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: std.num.max(at.y - host.content_inset_top(), 0.0), right: 0.0, bottom: 0.0 }, align: .Start, style: through }) { mut v =>
+        v.col("tip", ui.Box { w: .Fixed { pt: at.w }, h: .Fixed { pt: at.h }, gap: 1.0, justify: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: ms.card }) { mut v =>
+            v.text_box("tip_title", title, .Fill, .Fixed { pt: 18.0 }, ms.text)
+            if !detail.is_empty() { v.text_box("tip_detail", detail, .Fill, .Fixed { pt: 16.0 }, ms.dim) }
+        }
+    }
+}
+
+pub fn StudioApp.menu_is_open(app: StudioApp) -> bool {
+    app.service_menu_open || app.cell_menu.is_some() || app.column_menu.is_some()
+}
+
+/// The part of the window a menu or tooltip covers. The web page's own text boxes make room for it.
+pub fn StudioApp.covered_rect(app: StudioApp) -> Option<ui.Rect> {
+    if app.service_menu_open { return .Some(app.service_menu_rect()) }
+    if app.cell_menu is .Some(m) { return .Some(pointer_menu_rect(app, m.x, m.y, result_view.ops_for(m.kind, m.is_null).len(), 0.0)) }
+    if app.column_menu is .Some(m) { return .Some(pointer_menu_rect(app, m.x, m.y, 1u64, 0.0)) }
+    match app.tip_box() {
+        .Some(t) => .Some(t.0)
+        .None => .None
+    }
+}

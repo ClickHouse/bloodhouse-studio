@@ -1045,6 +1045,7 @@ pub fn main() -> u8 {
                         provide { ui.WindowHost } {
                             let runner: ui.app.Runner<WinId, DesktopMsg> = ui.app.Runner.open<WinId, DesktopMsg>()
                             defer runner.close()
+                            let resizing: bool = false
                             while runner.next(
                                 mut state,
                                 configure_shell,
@@ -1056,6 +1057,13 @@ pub fn main() -> u8 {
                                 let _n: u64 = events.drain(mut arrived)
                                 if apply_events(mut state, move arrived) {
                                     runner.invalidate(WinId.Main)
+                                }
+                                let wants_resize: bool = state.app.wants_resize_cursor()
+                                if wants_resize != resizing {
+                                    resizing = wants_resize
+                                    let _ok: bool = runner.with_window(WinId.Main) { mut w =>
+                                        let _set: bool = ui.Window.set_cursor(mut w, if wants_resize { ui.PointerCursor.ResizeEW } else { ui.PointerCursor.Default })
+                                    }
                                 }
                                 if std.mem.replace(mut state.clipboard_pending, .None) is .Some(text) {
                                     let _ok: bool = runner.with_window(WinId.Main) { mut w =>

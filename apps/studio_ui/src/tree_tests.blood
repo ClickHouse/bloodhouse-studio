@@ -1,6 +1,6 @@
 namespace studio_ui
 
-priv fn tree_app() -> StudioApp {
+fn tree_app() -> StudioApp {
     let app: StudioApp = StudioApp.seeded()
     app.dismiss_connection()
     let col: domain.ColumnMeta = domain.ColumnMeta { name: "id", data_type: "UInt32", nullable: false }

@@ -95,6 +95,15 @@ pub enum Msg {
     OpenConnection
     CloseConnection
     ToggleServiceMenu
+    /// Position and size of the button.
+    OpenServiceMenuAt(f32, f32, f32, f32)
+    HoverSidebarEdge(bool)
+    GrabSidebar(f32)
+    DragSidebar(f32)
+    ReleaseSidebar
+    ResetSidebar
+    HoverTreeRow(TreeRowKind, f32)
+    LeaveTree
     SwitchToService(u64)
     SelectEngine(domain.EngineKind)
     FocusConnection(u64)
@@ -335,6 +344,13 @@ pub struct StudioApp {
     pub active_ws: u64
     pub services: Vec<ServiceInfo>
     pub service_menu_open: bool
+    pub service_anchor: Option<MenuAnchor> = .None
+    /// Width the user dragged the sidebar to.
+    pub sidebar_w: Option<f32> = .None
+    /// Distance from the pointer to the sidebar's edge while it is dragged.
+    pub sidebar_grab: Option<f32> = .None
+    pub sidebar_hot: bool = false
+    pub tree_tip: Option<TreeTip> = .None
     pub connection_open: bool
     pub connecting: bool
     pub testing: bool
@@ -579,6 +595,8 @@ pub fn StudioApp.is_compact_desktop(app: StudioApp) -> bool {
 pub fn StudioApp.sidebar_width(app: StudioApp) -> f32 {
     if app.is_mobile() || !app.show_explorer {
         0.0
+    } else if app.sidebar_w is .Some(w) {
+        app.fit_sidebar(w)
     } else if app.is_compact_desktop() {
         COMPACT_SIDEBAR_W
     } else if app.viewport_w >= WIDE_MIN_PT {
@@ -2885,12 +2903,6 @@ priv struct ConsoleStyles {
     brand_badge: ui.StyleId
     sidebar: ui.StyleId
     sidebar_hdr: ui.StyleId
-    svc_btn: ui.StyleId
-    refresh_btn: ui.StyleId
-    svc_menu: ui.StyleId
-    svc_item_active: ui.StyleId
-    svc_item_idle: ui.StyleId
-    svc_new_btn: ui.StyleId
     exp_tab_wrap: ui.StyleId
     exp_tab_txt_active: ui.StyleId
     exp_tab_txt_idle: ui.StyleId
@@ -2899,8 +2911,6 @@ priv struct ConsoleStyles {
     search_box: ui.StyleId
     search_box_focused: ui.StyleId
     search_clear: ui.StyleId
-    pill_pg: ui.StyleId
-    pill_ch: ui.StyleId
     meta_badge: ui.StyleId
     dot_green: ui.StyleId
     dot_amber: ui.StyleId
@@ -3076,65 +3086,6 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
             bg: .Some(bg_sidebar),
             pad: ui.Insets { left: sidebar_pad_x, top: 0.0, right: sidebar_pad_x, bottom: 0.0 },
         })
-        svc_btn: v.style(ui.Style {
-            bg: .Some(bg_input),
-            hover_bg: .Some(bg_hover),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 6.0,
-            pad: ui.Insets { left: 10.0, top: 6.0, right: 8.0, bottom: 6.0 },
-        })
-        refresh_btn: v.style(ui.Style {
-            bg: .Some(bg_input),
-            hover_bg: .Some(bg_hover),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 6.0,
-            color: .Some(text_primary),
-            text_align: .Some(.Center),
-            pad: ui.Insets { left: 0.0, top: if native { 5.0 } else { 0.0 }, right: 0.0, bottom: 0.0 },
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 17.0, explicit_face: true },
-        })
-        svc_menu: v.style(ui.Style {
-            bg: .Some(bg_editor),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 8.0,
-            pad: ui.Insets.all(6.0),
-            shadow_blur: 16.0,
-            shadow_dy: 6.0,
-            shadow_alpha: 0.42,
-            overlay: native,
-            blocks_input: native,
-        })
-        svc_item_active: v.style(ui.Style {
-            bg: .Some(bg_elevated),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 5.0,
-            color: .Some(text_primary),
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
-        })
-        svc_item_idle: v.style(ui.Style {
-            bg: .Some(bg_editor),
-            hover_bg: .Some(bg_hover),
-            radius: 5.0,
-            color: .Some(text_primary),
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 },
-            font: ui.Font { face: ui.FACE_REGULAR, size_pt: 11.5, explicit_face: true },
-        })
-        svc_new_btn: v.style(ui.Style {
-            text_align: .Some(.Center),
-            bg: .Some(bg_elevated),
-            hover_bg: .Some(bg_hover),
-            border: .Some(border_strong),
-            border_w: 1.0,
-            radius: 5.0,
-            color: .Some(text_primary),
-            pad: ui.Insets { left: 8.0, top: if native { 8.0 } else { 5.0 }, right: 8.0, bottom: if native { 8.0 } else { 5.0 } },
-            font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 11.5, explicit_face: true },
-        })
         exp_tab_wrap: v.style(ui.Style {
             bg: .Some(bg_sidebar),
             hover_bg: .Some(bg_elevated),
@@ -3174,24 +3125,6 @@ priv fn build_styles<M>(mut v: ui.View<M>, mobile: bool, compact: bool, native: 
             color: .Some(text_secondary),
             pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
             font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 10.5, explicit_face: true },
-        })
-        pill_pg: v.style(ui.Style {
-            bg: .Some(pg_bg),
-            border: .Some(pg_border),
-            border_w: 1.0,
-            radius: 4.0,
-            color: .Some(pg_text),
-            pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
-            font: ui.Font { face: ui.FACE_BOLD, size_pt: 9.5, explicit_face: true },
-        })
-        pill_ch: v.style(ui.Style {
-            bg: .Some(ch_tint),
-            border: .Some(ch_border),
-            border_w: 1.0,
-            radius: 4.0,
-            color: .Some(ch_yellow),
-            pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
-            font: ui.Font { face: ui.FACE_BOLD, size_pt: 9.5, explicit_face: true },
         })
         meta_badge: v.style(ui.Style {
             bg: .Some(bg_badge),
@@ -3631,65 +3564,28 @@ priv fn draw_service_header<M, H: NativeHost<M>>(s: StudioApp, ws: ConnectionWor
     let svc_label: str = if compact && (ws.label == "Local ClickHouse" || ws.label == "Local PostgreSQL") {
         engine_display_name(ws.engine)
     } else {
-        truncate_text(ws.label, if compact { 10u64 } else { 15u64 })
+        // What the padding, dot, arrow and refresh button leave.
+        let room: f32 = (if s.is_mobile() { s.viewport_w } else { s.sidebar_width() }) - (if compact { 20.0 } else { 28.0 }) - 38.0 - 54.0
+        cut_middle(ws.label, (room / 7.2).to_u64())
     }
+    let open: bool = s.service_menu_open && s.service_anchor.is_none()
+    let card_st: ui.StyleId = select_style(open, mut v)
     v.row("sb_top_hdr", ui.Box { w: .Fill, h: .Fixed { pt: TOP_TAB_BAR_H }, gap: 6.0, align: .Center, style: st.sidebar_hdr }) { mut v =>
-        v.row("svc_card", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center, justify: .SpaceBetween, style: st.svc_btn }) { mut v =>
+        v.row("svc_card", ui.Box { w: .Fill, h: .Fixed { pt: SELECT_H }, gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: card_st }) { mut v =>
             v.on_click(host.wrap_msg(Msg.ToggleServiceMenu))
-            v.row("svc_name_grp", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text("svc_dot", "●", dot_st)
+            v.text("svc_dot", "●", dot_st)
+            v.row("svc_name_grp", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
                 v.text("svc_name", svc_label, st.body_semi)
             }
-            v.text("svc_chev", if s.service_menu_open { "▴" } else { "▾" }, st.muted)
+            draw_select_arrow(mut v)
         }
-        v.button_box("btn_refresh_schema", "↻", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, st.refresh_btn, host.wrap_msg(Msg.RefreshSchema))
+        let refresh_st: ui.StyleId = select_style(false, mut v)
+        v.row("btn_refresh_schema", ui.Box { w: .Fixed { pt: SELECT_H }, h: .Fixed { pt: SELECT_H }, align: .Center, justify: .Center, style: refresh_st }) { mut v =>
+            v.on_click(host.wrap_msg(Msg.RefreshSchema))
+            draw_refresh_icon(mut v)
+        }
     }
     v.spacer_styled("sb_hdr_div", .Fill, .Fixed { pt: 1.0 }, st.divider_h)
-}
-
-priv fn draw_service_options<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, host: H) {
-    for si in 0u64..s.services.len() {
-        let svc: ServiceInfo = s.services[si].clone()
-        let is_cur: bool = s.active_service_id == .Some(svc.id.clone())
-        let item_st: ui.StyleId = if is_cur { st.svc_item_active } else { st.svc_item_idle }
-        let tag_st: ui.StyleId = if svc.engine == .Postgres { st.pill_pg } else { st.pill_ch }
-        v.row("svc_opt_$si", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: item_st }) { mut v =>
-            v.on_click(host.wrap_msg(Msg.SwitchToService(si)))
-            v.text("svc_title_$si", truncate_text(svc.name, if compact { 14u64 } else { 20u64 }), if is_cur { st.body_semi } else { st.body })
-            v.text("svc_tag_$si", engine_short_tag(svc.engine), tag_st)
-        }
-    }
-}
-
-priv fn draw_service_menu<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, mut v: ui.View<M>, compact: bool, overlay: bool, host: H) {
-    let inset: f32 = if compact { 10.0 } else { 14.0 }
-    let top: f32 = if overlay { TOP_TAB_BAR_H + 4.0 } else { 0.0 }
-    let wrap_st: ui.StyleId = if overlay {
-        v.style(ui.Style {
-            bg: .Some(ui.Color.srgb(26u8, 26u8, 24u8, 0.55))
-            overlay: true
-            blocks_input: true
-        })
-    } else {
-        v.style(ui.Style {})
-    }
-    v.col("svc_dropdown_wrap", ui.Box { w: .Fill, h: if overlay { .Fill } else { .Hug }, pad: ui.Insets { left: inset, top, right: inset, bottom: 6.0 }, style: wrap_st }) { mut v =>
-        if overlay {
-            v.on_click(host.wrap_msg(Msg.ToggleServiceMenu))
-        }
-        v.col("svc_dropdown", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st.svc_menu }) { mut v =>
-            let options_h: f32 = s.services.len().to_f32() * 38.0 - 4.0
-            let options_limit: f32 = s.viewport_h * 0.42
-            if overlay && options_h > options_limit {
-                v.scroll("svc_options", ui.Box { w: .Fill, h: .Fixed { pt: options_limit }, gap: 4.0 }) { mut v =>
-                    draw_service_options(s, st, mut v, compact, host)
-                }
-            } else {
-                draw_service_options(s, st, mut v, compact, host)
-            }
-            v.button_box("svc_add_new", "Manage services", .Fill, .Fixed { pt: 32.0 }, st.svc_new_btn, host.wrap_msg(Msg.OpenConnection))
-        }
-    }
 }
 
 priv fn draw_explorer_content<M, H: NativeHost<M>>(
@@ -3702,9 +3598,6 @@ priv fn draw_explorer_content<M, H: NativeHost<M>>(
     host: H,
 ) {
     draw_service_header(s, ws, st, mut v, compact, host)
-    if s.service_menu_open && !use_slots {
-        draw_service_menu(s, st, mut v, compact, false, host)
-    }
 
     // Underlined Tables | Queries tabs
     let pad_x: f32 = if compact { 10.0 } else { 14.0 }
@@ -3909,12 +3802,19 @@ priv fn draw_editor_pane<M, H: NativeHost<M>>(
 
         v.row("tb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             if !use_slots && !mobile {
-                let conn_lbl: str = if compact {
-                    "${engine_display_name(ws.engine)} ▾"
-                } else {
-                    "${truncate_text(ws.label, 20u64)} ▾"
+                let conn_lbl: str = if compact { engine_display_name(ws.engine) } else { truncate_text(ws.label, 22u64) }
+                let sel_st: ui.StyleId = select_style(s.service_menu_open && s.service_anchor.is_some(), mut v)
+                v.row("btn_conn_sel", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: sel_st }) { mut v =>
+                    v.on_click(host.wrap_msg(Msg.ToggleServiceMenu))
+                    v.text("txt", conn_lbl, st.body)
+                    draw_select_arrow(mut v)
                 }
-                v.button_box("btn_conn_sel", conn_lbl, .Hug, .Hug, st.conn_sel, host.wrap_msg(Msg.OpenConnection))
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => ui.Reply.Send(host.wrap_msg(Msg.OpenServiceMenuAt(ev.rect.x, ev.rect.y, ev.rect.w, ev.rect.h)))
+                        _ => ui.Reply.Pass
+                    }
+                }
             }
             draw_run_button(s, tab, st.btn_run, st.btn_secondary, mut v, host)
             v.button_box("btn_save", if mobile || compact { "Save" } else { "Save Query" }, .Hug, .Hug, st.btn_secondary, host.wrap_msg(Msg.SaveQuery))
@@ -4482,10 +4382,13 @@ priv fn draw_results_pane<M, H: NativeHost<M>>(
             v.row("res_seg", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: st.seg_wrap }) { mut v =>
                 let t_tbl: ui.StyleId = if tab.result_tab == .Table { st.seg_active } else { st.seg_idle }
                 let t_jsn: ui.StyleId = if tab.result_tab == .Json { st.seg_active } else { st.seg_idle }
-                let t_ep: ui.StyleId = if tab.result_tab == .Endpoints { st.seg_active } else { st.seg_idle }
                 v.button_box("rtab_tbl", "Table", .Hug, .Hug, t_tbl, host.wrap_msg(Msg.SetResultTab(.Table)))
                 v.button_box("rtab_json", "JSON", .Hug, .Hug, t_jsn, host.wrap_msg(Msg.SetResultTab(.Json)))
-                v.button_box("rtab_ep", "API", .Hug, .Hug, t_ep, host.wrap_msg(Msg.SetResultTab(.Endpoints)))
+                // The desktop app connects to databases directly, so it has no API to show.
+                if !use_slots {
+                    let t_ep: ui.StyleId = if tab.result_tab == .Endpoints { st.seg_active } else { st.seg_idle }
+                    v.button_box("rtab_ep", "API", .Hug, .Hug, t_ep, host.wrap_msg(Msg.SetResultTab(.Endpoints)))
+                }
             }
             let can_copy: bool = match tab.result_tab {
                 .Table => tab.result.is_some()
@@ -4698,9 +4601,7 @@ priv fn draw_explorer<M, H: NativeHost<M>>(
         v.col("sidebar_content", ui.Box.fill()) { mut v =>
             draw_explorer_content(s, ws, st, mut v, compact, use_slots, host)
         }
-        if use_slots && s.service_menu_open {
-            draw_service_menu(s, st, mut v, compact, true, host)
-        }
+        if !s.is_mobile() { draw_sidebar_handle(s, mut v, host) }
     }
 }
 
@@ -4717,7 +4618,7 @@ priv fn cell_filter_menu_label(op: result_view.FilterOp) -> str {
     }
 }
 
-priv fn draw_cell_menu<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, native: bool, mut v: ui.View<M>, host: H) {
+priv fn draw_cell_menu<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
     let .Some(menu) = s.cell_menu else { return }
     let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
     let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
@@ -4732,63 +4633,12 @@ priv fn draw_cell_menu<M, H: NativeHost<M>>(s: StudioApp, st: ConsoleStyles, nat
     let col_name: str = truncate_text(res.columns[menu.col].name, 20u64)
     let preview: str = truncate_text(cell_to_display(res.rows[menu.row][menu.col]), 16u64)
     let title: str = if menu.is_null { "$col_name = NULL" } else { "$col_name = $preview" }
-    let row_h: f32 = 28.0
-    let card_w: f32 = 228.0
-    let max_h: f32 = 12.0 + 24.0 + ops.len().to_f32() * (row_h + 2.0)
-    let margin: f32 = 8.0
-    let top_inset: f32 = host.content_inset_top()
-    let view_h: f32 = std.num.max(0.0, s.viewport_h - top_inset)
-    let max_x: f32 = std.num.max(margin, s.viewport_w - card_w - margin)
-    let max_y: f32 = std.num.max(margin, view_h - max_h - margin)
-    let local_y: f32 = std.num.max(0.0, menu.y - top_inset)
-    let mx: f32 = std.num.clamp(menu.x, margin, max_x)
-    let my: f32 = std.num.clamp(local_y, margin, max_y)
-
-    let overlay_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
-    let card_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
-        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(6.0)
-        shadow_blur: 16.0
-        shadow_dy: 6.0
-        shadow_alpha: 0.42
-    })
-    let title_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        color: .Some(ui.Color.srgb(168u8, 168u8, 160u8, 1.0))
-        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.5, explicit_face: true }
-        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0 }
-    })
-    let item_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
-        hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
-        radius: 4.0
-        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
-        pad: ui.Insets { left: 8.0, top: if native { 6.0 } else { 2.0 }, right: 8.0, bottom: 2.0 }
-        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
-    })
-
-    v.stack("cell_menu_root", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
-        v.col("cell_menu_backdrop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.on_click(host.wrap_msg(Msg.CloseCellMenu))
-        }
-        v.row("cell_menu_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: my, right: 0.0, bottom: 0.0 }, align: .Start, justify: .Start }) { mut v =>
-            v.col("cell_menu_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
-                v.text("cell_menu_title", title, title_st)
-                for oi in 0u64..ops.len() {
-                    let op: result_view.FilterOp = ops[oi]
-                    v.button_box("cell_menu_item_$oi", cell_filter_menu_label(op), .Fill, .Fixed { pt: row_h }, item_st, host.wrap_msg(Msg.ApplyCellFilter(op)))
-                }
-            }
-        }
-    }
+    let items: Vec<MenuItem> = []
+    for op in ops { items.push(MenuItem { label: cell_filter_menu_label(op), msg: Msg.ApplyCellFilter(op) }) }
+    draw_menu("cell_menu", pointer_menu_rect(s, menu.x, menu.y, ops.len(), host.content_inset_top()), title, items, .None, Msg.CloseCellMenu, mut v, host)
 }
 
-priv fn draw_column_menu<M, H: NativeHost<M>>(s: StudioApp, native: bool, mut v: ui.View<M>, host: H) {
+priv fn draw_column_menu<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, host: H) {
     let .Some(menu) = s.column_menu else { return }
     let wi: u64 = if s.active_ws < s.workspaces.len() { s.active_ws } else { 0u64 }
     let ti: u64 = if s.workspaces[wi].active_tab_idx < s.workspaces[wi].tabs.len() { s.workspaces[wi].active_tab_idx } else { 0u64 }
@@ -4799,57 +4649,8 @@ priv fn draw_column_menu<M, H: NativeHost<M>>(s: StudioApp, native: bool, mut v:
     let col_name: str = truncate_text(res.columns[menu.col].name, 20u64)
     let col_type: str = truncate_text(res.columns[menu.col].data_type, 18u64)
     let title: str = "$col_name · $col_type"
-    let row_h: f32 = 28.0
-    let card_w: f32 = 228.0
-    let max_h: f32 = 12.0 + 24.0 + row_h + 2.0
-    let margin: f32 = 8.0
-    let top_inset: f32 = host.content_inset_top()
-    let view_h: f32 = std.num.max(0.0, s.viewport_h - top_inset)
-    let max_x: f32 = std.num.max(margin, s.viewport_w - card_w - margin)
-    let max_y: f32 = std.num.max(margin, view_h - max_h - margin)
-    let local_y: f32 = std.num.max(0.0, menu.y - top_inset)
-    let mx: f32 = std.num.clamp(menu.x, margin, max_x)
-    let my: f32 = std.num.clamp(local_y, margin, max_y)
-
-    let overlay_st: ui.StyleId = v.style(ui.Style { overlay: true, blocks_input: true })
-    let card_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
-        border: .Some(ui.Color.srgb(66u8, 66u8, 61u8, 1.0))
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(6.0)
-        shadow_blur: 16.0
-        shadow_dy: 6.0
-        shadow_alpha: 0.42
-    })
-    let title_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        color: .Some(ui.Color.srgb(168u8, 168u8, 160u8, 1.0))
-        font: ui.Font { face: ui.FACE_MONO, size_pt: 10.5, explicit_face: true }
-        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0 }
-    })
-    let item_st: ui.StyleId = v.style(ui.Style {
-        overlay: true
-        bg: .Some(ui.Color.srgb(32u8, 32u8, 29u8, 1.0))
-        hover_bg: .Some(ui.Color.srgb(53u8, 53u8, 49u8, 1.0))
-        radius: 4.0
-        color: .Some(ui.Color.srgb(238u8, 238u8, 232u8, 1.0))
-        pad: ui.Insets { left: 8.0, top: if native { 6.0 } else { 2.0 }, right: 8.0, bottom: 2.0 }
-        font: ui.Font { face: ui.FACE_REGULAR, size_pt: 12.0, explicit_face: true }
-    })
-
-    v.stack("col_menu_root", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
-        v.col("col_menu_backdrop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.on_click(host.wrap_msg(Msg.CloseColumnMenu))
-        }
-        v.row("col_menu_pos", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mx, top: my, right: 0.0, bottom: 0.0 }, align: .Start, justify: .Start }) { mut v =>
-            v.col("col_menu_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
-                v.text("col_menu_title", title, title_st)
-                v.button_box("col_menu_item_expr", "Add expression filter…", .Fill, .Fixed { pt: row_h }, item_st, host.wrap_msg(Msg.OpenExpressionEditor(menu.col)))
-            }
-        }
-    }
+    let items: Vec<MenuItem> = [MenuItem { label: "Add expression filter…", msg: Msg.OpenExpressionEditor(menu.col) }]
+    draw_menu("col_menu", pointer_menu_rect(s, menu.x, menu.y, 1u64, host.content_inset_top()), title, items, .None, Msg.CloseColumnMenu, mut v, host)
 }
 
 priv fn draw_expression_dialog<M, H: NativeHost<M>>(s: StudioApp, mut v: ui.View<M>, use_slots: bool, host: H) {
@@ -5104,8 +4905,10 @@ priv fn draw_layout<M, H: NativeHost<M>>(
                 v.button_box("nav_res", res_lbl, .Fill, .Hug, n_res, host.wrap_msg(Msg.SetMobileTab(.Results)))
             }
         }
-        draw_column_menu(s, use_slots, mut v, host)
-        draw_cell_menu(s, st, use_slots, mut v, host)
+        draw_service_menu(s, mut v, host)
+            draw_tree_tip(s, mut v, host)
+            draw_column_menu(s, mut v, host)
+        draw_cell_menu(s, mut v, host)
         draw_expression_dialog(s, mut v, use_slots, host)
         draw_error_toast(s, mut v, host)
         }
@@ -5151,8 +4954,10 @@ priv fn draw_layout<M, H: NativeHost<M>>(
                 }
             }
             }
-            draw_column_menu(s, use_slots, mut v, host)
-            draw_cell_menu(s, st, use_slots, mut v, host)
+            draw_service_menu(s, mut v, host)
+            draw_tree_tip(s, mut v, host)
+            draw_column_menu(s, mut v, host)
+            draw_cell_menu(s, mut v, host)
             draw_expression_dialog(s, mut v, use_slots, host)
             draw_error_toast(s, mut v, host)
             }
@@ -5602,8 +5407,32 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
             .ToggleServiceMenu => {
                 s.dismiss_completion()
                 s.service_menu_open = !s.service_menu_open
+                s.service_anchor = .None
+                s.tree_tip = .None
             }
+            .OpenServiceMenuAt(x, y, w, h) => {
+                s.dismiss_completion()
+                s.service_menu_open = true
+                s.service_anchor = .Some(MenuAnchor { x, y, w, h })
+            }
+            .HoverSidebarEdge(over) => s.sidebar_hot = over
+            .GrabSidebar(x) => {
+                s.sidebar_grab = .Some(s.sidebar_width() - x)
+                s.tree_tip = .None
+            }
+            .DragSidebar(x) => drag_sidebar(mut s, x)
+            .ReleaseSidebar => {
+                s.sidebar_grab = .None
+                s.sidebar_hot = false
+            }
+            .ResetSidebar => {
+                s.sidebar_w = .None
+                s.sidebar_grab = .None
+            }
+            .HoverTreeRow(kind, y) => hover_tree_row(mut s, kind, y)
+            .LeaveTree => s.tree_tip = .None
             .SwitchToService(idx) => {
+                s.service_menu_open = false
                 if idx < s.services.len() {
                     let sid: str = s.services[idx].id.clone()
                     s.connect_to_service(sid)
@@ -5675,8 +5504,12 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.dismiss_completion()
                 s.pending_actions.push(PendingAction { kind: "load_schema" })
             }
-            .ToggleDatabase(index) => toggle_database(mut s, wi, index)
+            .ToggleDatabase(index) => {
+                s.tree_tip = .None
+                toggle_database(mut s, wi, index)
+            }
             .ToggleTable(tidx) => {
+                s.tree_tip = .None
                 if tidx < s.workspaces[wi].tables.len() {
                     let key: str = table_key(s.workspaces[wi].tables[tidx].clone())
                     toggle_table_key_in_active(mut s, key)
@@ -5701,6 +5534,7 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 }
             }
             .PreviewTable(tidx) => {
+                s.tree_tip = .None
                 if tidx < s.workspaces[wi].tables.len() {
                     let tbl: domain.TableMeta = s.workspaces[wi].tables[tidx].clone()
                     let seq: u64 = s.workspaces[wi].next_tab_seq
@@ -5884,7 +5718,10 @@ pub fn StudioApp.dispatch(mut s: StudioApp, msg: Msg) {
                 s.workspaces[wi].tabs[ti].result_tab = rtab
                 s.refresh_json_view()
             }
-            .ScrollTree(dy, height) => scroll_tree(mut s, wi, dy, height)
+            .ScrollTree(dy, height) => {
+                s.tree_tip = .None
+                scroll_tree(mut s, wi, dy, height)
+            }
             .ScrollGridBy(dx) => scroll_grid_by(mut s, wi, ti, dx)
             .GrabGridBar(x) => grab_grid_bar(mut s, wi, ti, x)
             .DragGridBar(x) => drag_grid_bar(mut s, wi, ti, x)

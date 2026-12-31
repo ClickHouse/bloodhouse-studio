@@ -1464,7 +1464,7 @@ async function boot() {
     }, vw, vh);
     const focusCode = ex.studio_focus_state ? (ex.studio_focus_state(handle) >>> 0) : 0;
     const cursorCode = ex.studio_cursor_code ? (ex.studio_cursor_code(handle) >>> 0) : (focusCode === 1 ? 2 : 0);
-    const cursorStyle = cursorCode === 1 ? "pointer" : cursorCode === 2 ? "text" : "default";
+    const cursorStyle = cursorCode === 1 ? "pointer" : cursorCode === 2 ? "text" : cursorCode === 3 ? "col-resize" : "default";
     canvas.dataset.renderer = renderer.name;
     canvas.dataset.viewport = `${vw}x${vh}`;
     canvas.dataset.layout = vw < 640 ? "mobile" : "desktop";
@@ -1902,7 +1902,18 @@ async function boot() {
     return edit;
   }
 
+  // Text boxes sit above the canvas, so cut out the part a menu or tooltip covers.
+  function cutOut({x, y, w, h}, cover) {
+    if (!cover) return "";
+    const left = Math.max(cover[0] - x, 0), top = Math.max(cover[1] - y, 0);
+    const right = Math.min(cover[0] + cover[2] - x, w), bottom = Math.min(cover[1] + cover[3] - y, h);
+    if (left >= right || top >= bottom) return "";
+    return `path(evenodd, "M0 0H${w}V${h}H0ZM${left} ${top}H${right}V${bottom}H${left}Z")`;
+  }
+
   function syncEditors() {
+    const cover = ex.studio_covered_rect(handle, editPtr, 4)
+      ? Array.from(new Float32Array(ex.memory.buffer, editPtr, 4)) : null;
     const n = ex.studio_edit_fields(handle, editPtr, editCap);
     if (!n) return;
     const visible = JSON.parse(dec.decode(new Uint8Array(ex.memory.buffer, editPtr, n)));
@@ -1915,7 +1926,7 @@ async function boot() {
       const edit = editors.get(key);
       const {box, control} = edit;
       const {x,y,w,h} = field;
-      Object.assign(box.style, {left:`${x}px`, top:`${y}px`, width:`${w}px`, height:`${h}px`});
+      Object.assign(box.style, {left:`${x}px`, top:`${y}px`, width:`${w}px`, height:`${h}px`, clipPath:cutOut(field, cover)});
       if (field.kind === 7) continue;
       const previousValue = control.value;
       if (control.value !== field.value) control.value = field.value;
@@ -2129,6 +2140,15 @@ async function boot() {
     }
     render(EV_MOVE, 0, pt16(x), pt16(y));
   });
+  // A press on a text box never reaches the canvas, so pass it on when it should close a menu.
+  document.addEventListener("pointerdown", (e) => {
+    if (dialog.open || !e.target.closest?.(".edit-box") || ex.studio_covered_rect(handle, editPtr, 4) !== 2) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = pt16(e.clientX - rect.left), y = pt16(e.clientY - rect.top);
+    render(EV_MOVE, 0, x, y);
+    render(EV_DOWN, 0, x, y);
+    render(EV_UP, 0, x, y);
+  }, true);
   canvas.addEventListener("pointerup", (e) => {
     if (e.button === 2) return;
     const rect = canvas.getBoundingClientRect();
@@ -2155,7 +2175,13 @@ async function boot() {
     render(EV_UP, rightMods, x, y);
     drainActions();
   });
-  canvas.addEventListener("pointercancel", () => { touchDrag = null; });
+  canvas.addEventListener("pointercancel", () => {
+    touchDrag = null;
+    render(EV_UP, 0, pt16(-100), pt16(-100));
+  });
+  canvas.addEventListener("pointerleave", (e) => {
+    if (!e.buttons) render(EV_MOVE, 0, pt16(-100), pt16(-100));
+  });
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();

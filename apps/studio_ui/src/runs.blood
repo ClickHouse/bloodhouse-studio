@@ -595,7 +595,7 @@ pub fn StudioApp.tick(mut app: StudioApp, now: u64) {
 
 /// Whether the window needs regular updates. False when nothing is loading, so idle costs nothing.
 pub fn StudioApp.needs_tick(app: StudioApp) -> bool {
-    if !app.flash_text.is_empty() {
+    if !app.flash_text.is_empty() || app.tip_waits() {
         return true
     }
     for ws in app.workspaces {
